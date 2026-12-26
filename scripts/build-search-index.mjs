@@ -2,14 +2,16 @@
 /* Builds public/search-index.json — a section-level full-text index of every
  * chapter, used by the client-side search modal. One entry per H2/H3 section
  * (plus an intro entry per chapter), each with a deep-link anchor that matches
- * rehype-slug's output, the heading text, and the stripped section body.
+ * rehype-slug's output, the heading text, and the stripped section body. Each
+ * glossary term has one short entry too.
  *
  *   node scripts/build-search-index.mjs
  */
 import fs from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
-import matter from "gray-matter";
+import matter from "../lib/frontmatter.mjs";
+import { buildGlossary } from "../lib/glossary.mjs";
 import GithubSlugger from "github-slugger";
 
 const here = path.dirname(fileURLToPath(import.meta.url));
@@ -94,11 +96,28 @@ for (const ch of manifest) {
   }
 }
 
+// The chapters above already hold the full text of every definition, so these
+// only need the name and enough of the first meaning to recognise it.
+const glossary = buildGlossary(manifest, contentDir);
+const start = (text) => text.length <= 160 ? text : text.slice(0, 160).replace(/\s+\S*$/, "") + " …";
+for (const { id: anchor, name, meanings } of glossary) {
+  index.push({
+    id: id++,
+    chTitle: "Glossary",
+    href: "/glossary",
+    part: "glossary",
+    type: "course",
+    heading: name,
+    anchor,
+    text: start(meanings[0].shown.text),
+  });
+}
+
 const outDir = path.join(here, "..", "public");
 fs.mkdirSync(outDir, { recursive: true });
 const outFile = path.join(outDir, "search-index.json");
 fs.writeFileSync(outFile, JSON.stringify(index));
 const kb = (fs.statSync(outFile).size / 1024).toFixed(0);
 console.log(
-  `Search index: ${index.length} entries across ${manifest.length} chapters → public/search-index.json (${kb} KB)`
+  `Search index: ${index.length} entries across ${manifest.length} chapters and ${glossary.length} glossary terms → public/search-index.json (${kb} KB)`
 );

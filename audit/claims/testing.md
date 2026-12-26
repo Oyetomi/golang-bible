@@ -56,3 +56,23 @@ coverage, benchmarks, httptest. Every Go-version attribution verified against pr
 
 Frontmatter unchanged: yes (no file edited — report only).
 Flags left for human review: 0 inline {/* ACCURACY */} comments added (REPORT-ONLY mode; all findings are in this log).
+
+---
+
+## Proofread pass (2026-12-25)
+
+| Claim | Verdict | Source |
+|---|---|---|
+| Prior audit rows 1–2 (`synctest` mutex/rwmutex durably blocked) | ALREADY FIXED | Confirmed `content/part-1/09-testing.mdx` lines 1287, 1373, 1408, 1417 explicitly exclude mutex/RWMutex and syscalls; ran `TestTransferTimeout` and `TestTicker` on Go 1.27.4. |
+| Prior audit row 3 (`-asan` Go 1.25 leak detection) | SHARPENED | `https://go.dev/doc/go1.25` (specifies C-allocated memory leaks reported at program exit). |
+| Prior audit row 4 (`testing.AllocsPerRun` panic reason under `t.Parallel`) | IMPRECISE (fixed) | `go doc testing.AllocsPerRun` & `https://go.dev/doc/go1.25` (`AllocsPerRun` sets `GOMAXPROCS` to 1 and measures global runtime allocation counts, so concurrent tests perturb it and make the result flaky). |
+| Stop 1: test function naming rule (`must start with Test`) | IMPRECISE (fixed) | `go help testfunc` (`TestXxx`, where the first character after `Test` cannot be a lowercase letter). |
+| Stop 2: `TestDeposit` CodeWalk had unused `"errors"` import and off-by-one line ranges (`45-46`, `47-48`, `50-61`, `line 56`) | BUG (fixed) | Removed unused `"errors"` import, converted 4-space indentation to tabs, and re-verified every 1-based line range (`9-14`, `15-39`, `41-42`, `43-44`, `46-57`, `line 52`). |
+| Stop 3: `b.ResetTimer()` before `for b.Loop()` | REDUNDANT (fixed) | `go doc testing.B.Loop` ("Loop resets the benchmark timer the first time it is called in a benchmark"). |
+| Stop 4: fuzz demo explanation said "The third is the one that matters" | WRONG (fixed) | Ran `<GoPlayground>` on Go 1.27.4: the `-500` bug is the **second** input, not the third. |
+| Stop 5: `go test` default vet analyzer list omitted `slog` | INCOMPLETE (fixed) | `$GOROOT/src/cmd/go/internal/test/test.go` (`defaultVetFlags` in Go 1.27.4 includes `-slog`; confirms `-waitgroup` and `-hostport` are excluded). |
+| Stop 6: `-covermode=atomic` with `-race` ("Never use the default mode with -race") | IMPRECISE (fixed) | `go help testflag` ("The default is `set` unless `-race` is enabled, in which case it is `atomic`") and `go test -race -covermode=set` fails with `-covermode must be "atomic", not "set", when -race is enabled`. |
+| Stop 6: `t.ArtifactDir()` described as "no-ops in environments that don't support them" | IMPRECISE (fixed) | `go doc testing.T.ArtifactDir` (always returns a unique directory path: under `-outputdir` when `-artifacts` is set, or a temp directory removed after the test completes). |
+| Stop 8: `github.com/golang/mock/gomock` | OUTDATED (fixed) | `https://github.com/golang/mock` archived June 2023; updated to maintained successor `go.uber.org/mock/gomock`. |
+| Exercise 1: `amountCents > math.MaxInt64/2` claimed "no later addition can wrap" | WRONG (fixed) | Adding two values `<= MaxInt64/2` cannot wrap, but three or more deposits can; updated prose to note checking `balance > math.MaxInt64 - amountCents` per deposit. |
+| Exercise 5: claimed returning `TransferRequest` by value allocates on the heap and that calling `ParseTransferRequest` inside `parseIntoPooled` drops `allocs/op` toward 0 | WRONG (fixed) | Benchmarked on Go 1.27.4 (Apple M1): original `ParseTransferRequest` = `115.3 ns/op, 48 B/op, 1 allocs/op` (from `strings.Split`, NOT struct return); old `parseIntoPooled` = `131.2 ns/op, 48 B/op, 1 allocs/op` (slower, same alloc). Rewrote `parseIntoPooled` using `strings.Cut` + `sync.Pool`: measured `85.82 ns/op, 0 B/op, 0 allocs/op` vs `122.1 ns/op, 48 B/op, 1 allocs/op`. |

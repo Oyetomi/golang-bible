@@ -1,11 +1,13 @@
 "use client";
 
-import { useState } from "react";
+import { useEffect, useState } from "react";
 import { Gopher, type GopherRole } from "@/components/course/Gopher";
 import { recordQuickCheck } from "@/lib/gamification";
 import { playBuzzer, playClick, playSuccess } from "@/lib/sound";
 import { triggerConfetti } from "@/lib/confetti";
 import { highlightGo } from "@/lib/highlight";
+import { useTaskKey, useChapterProgress, usePlayerProfile } from "./Progress";
+import { taskSolved } from "@/lib/progress-keys.mjs";
 
 type PredictLabProps = {
   prompt?: string;
@@ -17,7 +19,7 @@ type PredictLabProps = {
   role?: GopherRole;
 };
 
-type Phase = "predict" | "running" | "revealed";
+type Phase = "predict" | "revealed";
 
 export function PredictLab({
   prompt = "What does this print?",
@@ -28,23 +30,26 @@ export function PredictLab({
   explain,
   role = "scientist",
 }: PredictLabProps) {
+  const taskKey = useTaskKey("check", prompt, code);
   const [picked, setPicked] = useState<number | null>(null);
   const [phase, setPhase] = useState<Phase>("predict");
+  const profile = usePlayerProfile();
+  const task = useChapterProgress().tasks.find((item) => item.id === taskKey);
+  useEffect(() => {
+    if (task && taskSolved(task, profile)) { setPicked(answer); setPhase("revealed"); }
+  }, [task, profile, answer]);
 
   const pick = (i: number) => {
     if (phase !== "predict") return;
     setPicked(i);
-    setPhase("running");
-    window.setTimeout(() => {
-      setPhase("revealed");
-      if (i === answer) {
-        recordQuickCheck(prompt);
-        playSuccess();
-        triggerConfetti();
-      } else {
-        playBuzzer();
-      }
-    }, 600);
+    setPhase("revealed");
+    if (i === answer) {
+      recordQuickCheck(taskKey);
+      playSuccess();
+      triggerConfetti();
+    } else {
+      playBuzzer();
+    }
   };
 
   const handleRetry = () => {
@@ -58,7 +63,7 @@ export function PredictLab({
   return (
     <div className="pl">
       <div className="pl-head">
-        <span className="pl-tag">Predict &amp; run</span>
+        <span className="pl-tag">Predict &amp; explain</span>
         <span className="pl-q">{prompt}</span>
       </div>
 
@@ -97,23 +102,14 @@ export function PredictLab({
         })}
       </div>
 
-      {phase === "running" && (
-        <div className="pl-running">
-          <span className="pl-run-gopher" aria-hidden>
-            <Gopher pose="run" state="active" size={34} role={role} title="running" />
-          </span>
-          <span className="pl-run-text">running on the playground…</span>
-        </div>
-      )}
-
       {phase === "revealed" && (
         <div className="pl-reveal">
-          <div className="pl-term" role="img" aria-label="program output">
+          <div className="pl-term" aria-label="Expected program output">
             <div className="pl-term-bar">
               <span className="pl-dot pl-dot-r" />
               <span className="pl-dot pl-dot-y" />
               <span className="pl-dot pl-dot-g" />
-              <span className="pl-term-title">output</span>
+              <span className="pl-term-title">expected output · authored example</span>
             </div>
             <pre className="pl-term-body">{output}</pre>
           </div>

@@ -75,6 +75,39 @@ The job, `statements`, does this for one day:
 
 Step 2 is the interesting one. The Postgres part takes about **0.3 ms** per account; the POST takes **20 to 80 ms**, because it's waiting for someone else's server. You can't batch someone else's webhook endpoint into one SQL query, so this is the kind of work concurrency exists for: lots of independent waiting.
 
+<RuntimeStage
+  title="The nightly statement job, end to end"
+  kicker="one pass · live"
+  zones={[
+    { id: "db", label: "Postgres", sub: "2,000 active accounts", x: 16, y: 16, w: 160, h: 200, kind: "queue" },
+    { id: "accounts", label: "accounts channel", sub: "the generator streams rows", x: 186, y: 16, w: 150, h: 200, kind: "chan" },
+    { id: "workers", label: "64 workers", sub: "build each statement", x: 346, y: 16, w: 190, h: 200, kind: "cpu" },
+    { id: "hooks", label: "customer webhooks", sub: "at most 64 in flight", x: 546, y: 16, w: 198, h: 200, kind: "wait" },
+    { id: "ecb", label: "ECB rates", sub: "one shared fetch", x: 16, y: 236, w: 320, h: 180, kind: "plain" },
+    { id: "results", label: "one consumer owns the count", sub: "results + audit file", x: 346, y: 236, w: 398, h: 180, kind: "exit" }
+  ]}
+  actors={[
+    { id: "a1", label: "acct 1", kind: "value" },
+    { id: "a2", label: "acct 24", kind: "value" },
+    { id: "a3", label: "acct 47", kind: "value" },
+    { id: "w1", label: "worker", role: "worker", tag: "1" },
+    { id: "w2", label: "worker", role: "worker", tag: "2" }
+  ]}
+  events={[
+    { at: 0, id: "a1", to: "db" }, { at: 0, id: "a2", to: "db" }, { at: 0, id: "a3", to: "db" }, { at: 0, id: "w1", to: "workers" }, { at: 0, id: "w2", to: "workers", note: "The whole job in one picture: Postgres streams accounts onto a channel, workers build and deliver statements, and one consumer owns the results." },
+    { at: 0.9, id: "a1", to: "accounts", note: "The generator sends each account as it reads the row. The channel is the queue between the database and the workers." },
+    { at: 1.7, id: "a1", to: "workers", note: "A worker totals the account's transfers in Postgres (0.3 ms) and converts the net to euros with the one shared ECB rate." },
+    { at: 2.5, id: "a2", to: "accounts" }, { at: 2.5, id: "a1", to: "hooks", carry: "POST", note: "Then it POSTs the JSON. That takes 20 to 80 ms, and the worker is parked on someone else's server, costing no CPU. Sixty-four can wait at once." },
+    { at: 3.3, id: "a2", to: "workers" }, { at: 3.3, id: "a3", to: "accounts" },
+    { at: 4.1, id: "a1", to: "results", carry: null, note: "204: the result goes to the single consumer, which counts it and writes the audit file. It owns those counters, so none of them needs a lock." },
+    { at: 4.9, id: "a2", to: "hooks" }, { at: 4.9, id: "a3", to: "workers", note: "With 64 workers, 2,000 statements take about two seconds. With 128, the endpoint's 64-in-flight limit is exceeded and it answers 503." },
+    { at: 5.7, id: "a2", to: "results", note: "A refused request comes back in microseconds, so that worker immediately takes another account and is refused again: overload turns into lost work." },
+    { at: 6.5, id: "a3", to: "hooks" },
+    { at: 7.3, id: "a3", to: "results", beat: "solution", note: "One pass: bounded workers, one rate fetch, one goroutine owning the count. Each stop zooms into one of these boxes." }
+  ]}
+  caption="The job end to end: Postgres streams accounts, 64 workers build and deliver statements, one consumer owns the results."
+/>
+
 ### Step 1: the pieces you run
 
 Everything is real and runs on your machine:
@@ -84,7 +117,7 @@ Everything is real and runs on your machine:
 - **`hooksink`**, an HTTP server that stands in for the customers' endpoints. It answers each POST after 20 to 80 ms, and, like most load balancers, answers **503 Service Unavailable** when more than 64 requests are in flight. It's our own server, not a customer's, but the behaviour is the real thing: a server with finite capacity that says no.
 
 ```sql
--- settlement: 50,000 accounts in six currencies, one day of transfers.
+-- settlement: 50,000 accounts in five currencies, one day of transfers.
 -- createdb settlement && psql -d settlement -f seed.sql
 DROP TABLE IF EXISTS deliveries, transfers, accounts;
 
@@ -133,11 +166,11 @@ ANALYZE;
 <CodeWalk
   title="hooksink: a customer's endpoint, with a hard in-flight limit"
   steps={[
-    {"lines": "18-24", "note": "Three flags set the scene: the listen address, the limit of requests in flight before it answers 503, and one account whose endpoint accepts and then never answers. Four atomic counters (in flight, peak, delivered, refused) need no lock because each is one machine word.", "pose": "run"},
-    {"lines": "26-35", "note": "Each request bumps inFlight on entry and drops it on exit with defer. The for loop on the next lines is a lock-free running maximum: retry the compare-and-swap until peak is at least n.", "pose": "guard", "role": "guard"},
+    {"lines": "18-24", "note": "Three flags set the scene: the listen address, the limit of requests in flight before it answers 503, and one account whose endpoint accepts and then never answers. Four atomic.Int64 counters (in flight, peak, delivered, refused) need no mutex because each is updated independently with hardware atomic operations rather than a lock.", "pose": "run"},
+    {"lines": "26-35", "note": "Each request bumps inFlight on entry and drops it on exit with defer. The for loop is a lock-free running maximum using compare-and-swap: replace peak with n only if peak still holds p; if another goroutine changed it first, re-read and retry until peak is at least n.", "pose": "guard", "role": "guard"},
     {"lines": "36-40", "note": "Past the limit it answers 503 straight away. This is what makes the sink honest: a client that fires more than 64 at once gets refused, exactly as many load balancers behave.", "beat": "problem", "pose": "blocked"},
-    {"lines": "41-48", "note": "Under the limit it drains the body and waits 20 to 80 ms, then answers 204. The hang account instead waits on the request's context and never replies, which is the customer whose server went quiet.", "pose": "run"},
-    {"lines": "51-63", "note": "/stats reports delivered, refused and the peak in flight, and /reset zeroes them, so a test can read exactly what its own run did to the server.", "beat": "solution", "pose": "happy", "state": "ok"}
+    {"lines": "41-48", "note": "Under the limit it drains the body and waits 20 to 80 ms, then answers 204 (No Content — accepted). The hang account instead waits on the request's context and never replies, which is the customer whose server went quiet.", "pose": "run"},
+    {"lines": "51-63", "note": "/stats reports delivered, refused and the peak in flight, and /reset zeroes them, so a test can read exactly what its own run did to the server. Lines 62–63 log the address and start the HTTP server.", "beat": "solution", "pose": "happy", "state": "ok"}
   ]}
   caption="A fake customer endpoint with a real limit, so the fan-out chapter can show what too much concurrency does to it."
 >
@@ -238,7 +271,7 @@ Going from 1 to 64 workers made the job 50 times faster. Going past 64 made it l
 
 ### Step 1: a generator reads Postgres
 
-A **generator** is a function that starts a goroutine to produce values onto a channel, and closes the channel when there are no more. The consumer just ranges over the channel. The job's generator is `activeAccounts`, and it reads straight from a database cursor:
+A **generator** is a function that starts a goroutine to produce values onto a channel, and closes the channel when there are no more. The consumer just ranges over the channel. The job's generator is `activeAccounts`, and it reads straight from a database cursor (pulling rows from Postgres one by one rather than loading all of them into memory up front):
 
 ```go noverify
 package main
@@ -443,6 +476,10 @@ Two more channel shapes you'll see in older code. A **tee** copies one channel i
 
 *Stop 2 of 6.*
 
+<Define term="Bounded parallelism">
+Running at most N items at the same time, however many are waiting. The bound comes from the dependency that runs out first — here the webhook endpoint's 64-in-flight limit — not from how many items you have. In Go it is a fixed worker pool or a semaphore.
+</Define>
+
 ### Step 1: fan out, fan in
 
 **Fan-out** means several goroutines receiving from the same channel. A channel hands each value to exactly one receiver, so the channel itself is the work queue: no locks, no "who takes what" logic. **Fan-in** means merging their results back into one channel, which has one rule: close it only after every sender is finished.
@@ -490,6 +527,16 @@ func (j *job) runPool(ctx context.Context, n int, results chan<- Result) error {
   ]}
   caption="The right number of workers is set by what they're waiting on, not by how many items you have."
 />
+
+<UnderTheHood title="What a worker does when it parks on a channel">
+
+A worker waiting at `for a := range accounts` is not spinning and is not holding an OS thread. The runtime gives it a **sudog** (`runtime/runtime2.go`): a small record holding the goroutine, a pointer to where a received value should land, and the links into the channel's wait list. `chanrecv` takes the channel's lock, appends the sudog to `recvq`, and parks the goroutine (`gopark`, status `_Gwaiting`); the M (OS thread) it was running on returns to the scheduler and runs someone else. Sixty-four parked workers are 64 sudogs on one list plus the channel's internal `hchan` struct — no CPU, and no thread each.
+
+The sender pays for the wakeup. When the generator sends the next account, `chansend` pulls the first sudog off `recvq` and `send` copies the account **directly into the receiver's stack slot** (`sendDirect`), then `goready` marks the goroutine runnable and puts it in the sending P's (logical processor's) `runnext` slot (`runqput` in `runtime/proc.go`), so it runs next, on the core whose cache holds the account. If a goroutine already sits in `runnext`, the runtime kicks it to the tail of that P's local run queue.
+
+That park-and-wakeup pair is the whole price of bounded parallelism: the same order as the ~160 ns channel send measured in stop 4's counter benchmark, against about 52 ms of waiting per delivery. Workers are cheap to start and nearly free while blocked; the bound is paid in wakeups, not in goroutines.
+
+</UnderTheHood>
 
 ### Step 2: the measurements
 
@@ -559,6 +606,10 @@ Now the database queues the goroutines politely, and they all hit the webhook en
 
 A worker pool is one way to bound concurrency. The other keeps "a goroutine per item" and makes each one take a slot first: a **semaphore**. Part 2 chapter 5 built one from a buffered channel. `errgroup` has one built in: after `g.SetLimit(n)`, `g.Go` waits while `n` goroutines are running.
 
+<Define term="Semaphore">
+A counter that hands out at most N permits at once. A goroutine takes a permit before doing the work and gives it back afterwards; when none are free, it waits. The simplest Go version is a buffered channel of capacity N; `errgroup.SetLimit` is the packaged form.
+</Define>
+
 ```go noverify
 // from run.go
 // runLimited: one goroutine per account again, but errgroup's SetLimit
@@ -594,7 +645,7 @@ Same result as the pool. Pools suit a fixed set of long-lived workers (each can 
 
 <Callout kind="pro" title="Pick N from the constraint that binds">
 
-The right limit is a property of your dependencies, not of your input. Here the binding constraint was the endpoint's 64 in flight; the Postgres pool (100 connections, shared with everything else) was next. Set `db.SetMaxOpenConns` below the database's limit in every service, and the worker count at or below whatever the slowest dependency accepts. When you don't control that dependency, it will tell you: 503s and 429s are the signal to slow down, and a real job retries them with backoff rather than dropping them.
+The right limit is a property of your dependencies, not of your input. Here the binding constraint was the endpoint's 64 in flight; the Postgres pool (100 connections, shared with everything else) was next. Set `db.SetMaxOpenConns` below the database's limit in every service — leaving headroom for other services, migrations and admin connections so one busy job cannot lock everyone else out — and set the worker count at or below whatever the slowest dependency accepts. When you don't control that dependency, it will tell you: 503s and 429s (Too Many Requests) are the signal to slow down, and a real job retries them with backoff (waiting longer between each retry instead of hammering an overloaded server) rather than dropping them.
 
 </Callout>
 
@@ -645,7 +696,7 @@ case <-ctx.Done():
 A channel that is never sent on, only closed, to tell every goroutine watching it to stop: closing wakes all receivers at once. `ctx.Done()` is exactly this, with deadlines and a parent-child tree added. Older code passes a `done chan struct{}` around; new code passes a `context.Context`.
 </Define>
 
-When you consume a channel you don't own and still need to stop, the reusable form is **or-done**: a wrapper that forwards values until either the input closes or the context is cancelled. It's pure channel mechanics, so it runs in the browser:
+When you consume a channel you don't own and still need to stop, the reusable form is **or-done**: a wrapper that forwards values until either the input closes or the context is cancelled. Watch the two `select` blocks inside `orDone`: one around receiving from `in` and one around sending to `out`, so its goroutine can exit on `ctx.Done()` no matter which side is blocked. It's pure channel mechanics, so it runs in the browser:
 
 <GoPlayground>
 
@@ -706,6 +757,15 @@ func main() {
 ```
 
 </GoPlayground>
+
+Expected output on Go 1.27 (the value count varies by machine):
+
+```text
+stopped after 12486 values: context deadline exceeded
+goroutines: 2 (main + the producer, which we don't own)
+```
+
+Notice `goroutines: 2`, not 3: `orDone`'s own forwarding goroutine exited as soon as the 5 ms timeout cancelled `ctx`, leaving only `main` and the unowned `ticks` producer.
 
 ### Step 2: errgroup, the whole job stops on the first real error
 
@@ -774,7 +834,7 @@ One goroutine left: `main`. And the run returned in 620 ms instead of hanging.
     { id: "u", label: "USD acct" }, { id: "e", label: "EUR acct", look: "pink" }, { id: "n", label: "acct 1450 (NGN)" }, { id: "q", label: "GBP acct", look: "pink" }
   ]}
   events={[
-    { at: 0, who: "u", to: "w0", say: "POST…", mood: "wait" }, { at: 0, who: "e", to: "w1", say: "POST…", mood: "wait" }, { at: 0, who: "n", to: "w2" }, { at: 0, who: "q", to: "queue", note: "-strict-rates: a currency with no ECB rate is fatal. Workers are delivering; one has just taken account 1450, the first in naira." },
+    { at: 0, who: "u", to: "w0", say: "POST…", mood: "wait" }, { at: 0, who: "e", to: "w1", say: "POST…", mood: "wait" }, { at: 0, who: "n", to: "w2" }, { at: 0, who: "q", to: "queue", note: "-strict-rates: a currency with no ECB rate is fatal. Workers are delivering; one has just taken account 1450, a naira account." },
     { at: 1.4, who: "n", say: "no ECB rate for NGN", mood: "bad", beat: "problem", note: "The ECB publishes no NGN rate. buildStatement returns an error, and the worker returns it from its g.Go function." },
     { at: 2.6, banner: "errgroup: cancel(ctx, cause)", note: "errgroup records the first error and cancels the group's context, with that error as the cause." },
     { at: 3.8, who: "u", to: "street", say: "cancelled", mood: "bad" }, { at: 3.9, who: "e", to: "street", say: "cancelled", mood: "bad" }, { at: 4.0, who: "q", to: "street", say: null }, { at: 4.1, who: "n", to: "street", beat: "solution", note: "In-flight POSTs fail at once (their errors name the naira account as the cause), the generator stops, workers return. g.Wait() returns the error, about half a second in." }
@@ -1035,6 +1095,8 @@ There's no mutex anywhere in that file, and `go run -race` stays quiet, because 
 
 An **actor** is confinement with a request protocol: one goroutine owns some state, and everyone else asks it through a channel, sending a reply channel along. The rates cache makes a good example, because it needs to fetch once and then answer many lookups:
 
+<ActorAnim title="Actor pattern: one goroutine owns private state via a channel mailbox" />
+
 <CodeWalk
   title="RateActor: one goroutine owns the table, everyone else asks it"
   steps={[
@@ -1043,7 +1105,7 @@ An **actor** is confinement with a request protocol: one goroutine owns some sta
     { lines: "33-56", note: "The whole state lives in one local variable, table, declared inside loop — not a struct field, so nothing outside this goroutine can even see it, let alone touch it without going through inbox.", pose: "guard", role: "guard", state: "ok" },
     { lines: "39-47", note: "First request with an empty table: fetch. This runs ON the actor's own goroutine, so every other request sent to inbox in the meantime just queues — they aren't dropped, they wait their turn.", beat: "problem", pose: "blocked" },
     { lines: "58-67", note: "Get is the caller's side. First select: hand the request to the actor, or give up if ctx dies before the actor even accepts it — the actor never sees a request nobody's waiting for.", pose: "run" },
-    { lines: "68-73", note: "Second select: wait for the reply, or bail on ctx again. Because reply is buffered (capacity 1), the actor's send in step 4 never blocks even if we already left — no leak on either side.", beat: "solution", pose: "happy", state: "ok" }
+    { lines: "68-73", note: "Second select: wait for the reply, or bail on ctx again. Because reply is buffered (capacity 1), the actor's send on req.reply never blocks even if we already left — no leak on either side.", beat: "solution", pose: "happy", state: "ok" }
   ]}
   caption="Confinement with a mailbox: the loop goroutine is the only reader or writer of table, so nothing here needs a lock — the channel IS the lock."
 >
@@ -1148,7 +1210,7 @@ The default cache, `Rates`, is a map with a `sync.Mutex` and singleflight (stop 
   title="Three ways to count: mutex, atomic, channel"
   steps={[
     {"lines": "10-27", "note": "BenchmarkMutex: 64 goroutines each increment a shared map under one sync.Mutex. Correct, and every increment queues behind the lock.", "pose": "blocked", "beat": "problem"},
-    {"lines": "29-41", "note": "BenchmarkAtomic: the counter is one atomic.Int64, so an increment is a single hardware instruction and nothing queues.", "pose": "run"},
+    {"lines": "29-41", "note": "BenchmarkAtomic: the counter is one atomic.Int64, so each increment uses an atomic hardware operation and goroutines never park on a lock (cores only contend on that cache line).", "pose": "run"},
     {"lines": "43-66", "note": "BenchmarkChannel: confinement. Workers send a status on a buffered channel and one goroutine owns the map, so there is no lock and no atomic, at the cost of a channel operation per item.", "beat": "solution", "pose": "guard", "role": "guard", "state": "ok"}
   ]}
   caption="Same job, three designs. wg.Go (Go 1.25) starts each worker and tracks it in one call."
@@ -1232,7 +1294,19 @@ BenchmarkAtomic-8    	30909909	        37.89 ns/op
 BenchmarkChannel-8   	 7212703	       160.6 ns/op
 ```
 
-A channel send to a confined owner costs about 160 ns under this contention; a mutex about 120 ns; an atomic add 38 ns. Against 52 ms of waiting per statement, all three are rounding error: 160 ns is three thousandths of a percent. **Choose by what makes the code clearest**, and only let nanoseconds decide when profiling says this is your hot path.
+A channel send to a confined owner costs about 160 ns under this contention; a mutex about 120 ns; an atomic add 38 ns. Against 52 ms of waiting per statement, all three are rounding error: 160 ns is about 0.0003% of the wait. **Choose by what makes the code clearest**, and only let nanoseconds decide when profiling says this is your hot path.
+
+<QuickCheck
+  question="The benchmark says a mutex costs 120 ns, an atomic 38 ns and a confined channel 160 ns per operation. Each delivery waits 52 ms. Which number should decide how the counters are built?"
+  options={[
+    "The atomic: 38 ns is four times faster than the channel",
+    "The channel: correctness beats speed",
+    "None of them: all three are well under 0.001% of the 52 ms wait, so clarity and ownership decide",
+    "The mutex: 120 ns is the best trade-off"
+  ]}
+  answer={2}
+  explain="At 52 ms per delivery, 38 to 160 ns is noise. Choose the design that makes ownership obvious; let profiling decide only when the counter itself is the hot path."
+/>
 
 <ConceptGrid cols={3}>
   <ConceptCard label="Confinement / channel">When data naturally flows from producers to one owner: results, events, a pipeline's output. Ownership moves with the value; nothing is shared.</ConceptCard>
@@ -1264,13 +1338,13 @@ The fastest work is work you don't do twice, and the fastest wait is one you do 
 Every worker needs a rate. When the job starts, the cache is empty, so all 64 workers miss at the same moment. Without anything to stop it, each one fetches the ECB file:
 
 <CodeWalk
-  title="Rates.Get: the check, the shared fetch, and the re-check that makes it safe"
+  title="Rates.Get: the check, the shared fetch, and storing the result"
   steps={[
     { lines: "35-37", note: "table is read under the mutex and copied into a local variable, then the lock is released immediately. The lock's whole job is protecting that one pointer read — nothing slow happens while it's held.", pose: "guard", role: "guard" },
-    { lines: "39", note: "Everything from here down only runs on a cache MISS. Once table is populated, every later Get for the rest of its lifetime returns at line 37 with the lock barely touched, no singleflight involved at all.", beat: "problem", pose: "blocked" },
+    { lines: "39", note: "Everything inside this if block only runs on a cache MISS. Once table is populated, every later Get skips lines 39–56 and goes straight to the map lookup at line 58, with the lock barely touched and no singleflight involved at all.", beat: "problem", pose: "blocked" },
     { lines: "41-49", note: "The fetch itself: 64 workers can call Get at nearly the same instant, and group.Do collapses them onto ONE call to fetch — the other 63 block inside Do, not inside fetch, and all 64 get the same result back.", pose: "run" },
-    { lines: "53-55", note: "fetch returned a NEW map on the stack; here is the one moment r.table (the struct field) is actually written, under the lock again. Anyone who read table as nil moments ago will see it on their next Get.", beat: "solution", pose: "happy", state: "ok" },
-    { lines: "65-78", note: "fetch itself does no locking and no singleflight — it doesn't need to, because Do already guarantees only one caller is inside it at a time. It just does the HTTP GET and checks the status before decoding the XML.", pose: "run" }
+    { lines: "53-55", note: "fetch built a fresh read-only map; here r.table (the struct field) is published under the lock again. Because that map is never mutated afterwards, callers can safely read table[currency] at line 58 outside the lock, and future calls see the populated table.", beat: "solution", pose: "happy", state: "ok" },
+    { lines: "65-78", note: "fetch itself does no locking: with singleflight enabled, Do ensures only one caller runs it at a time, and even without singleflight it builds a fresh local map and updates r.Fetches atomically. It just does the HTTP GET and checks the status before decoding the XML.", pose: "run" }
   ]}
   caption="The lock protects the pointer; singleflight protects the network call. Two different problems, two different tools, one cache."
 >
@@ -1445,7 +1519,11 @@ func buildStatement(ctx context.Context, db *sql.DB, rates RateSource, a Account
 
 ### Step 2: futures, two waits at once
 
-Before the job starts sending, a report header might need two independent things: the day's ECB rates, and the total volume of the ledger (a sum over two million rows). One after the other, you wait for both in turn. As **futures**, you start both and then collect them:
+Before the job starts sending, a report header might need two independent things: the day's ECB rates, and the total volume of the ledger (a sum over the two-million-row `transactions` table from Part 2 chapter 3). One after the other, you wait for both in turn. As **futures**, you start both and then collect them:
+
+<Define term="Future">
+A value that will exist later. Starting the work returns a handle immediately; the caller waits on the handle only when it needs the result. In Go the handle is usually a function returning `(T, error)` backed by a buffered channel — the `async` function below.
+</Define>
 
 <CodeWalk
   title="async: start two slow calls, then collect both"
@@ -1455,7 +1533,7 @@ Before the job starts sending, a report header might need two independent things
     {"lines": "63-76", "note": "The loop runs each way twice, sequential and concurrent. In the concurrent branch both calls are started first (async), and only then collected, so the two waits overlap.", "beat": "solution", "pose": "happy", "state": "ok"},
     {"lines": "84-91", "note": "Each part alone, for reference. The concurrent time should land near the slower of the two, not their sum.", "pose": "run"}
   ]}
-  caption="A future in twelve lines of Go: start now, wait later."
+  caption="A future in fifteen lines of Go: start now, wait later."
 >
 
 ```go noverify
@@ -1567,7 +1645,19 @@ volume alone:   68 ms
 
 (The first run includes Postgres reading the table from disk; after that it's cached.) Sequentially the time is the **sum**, 421 + 68 ≈ 494 ms; concurrently it's the **maximum**, ≈ 437 ms. Futures save the time of every call except the slowest: here 68 ms. With five independent calls of similar length, they'd save four fifths of the wait.
 
-`async` is ten lines, and two of them matter. The channel is **buffered**, so the goroutine can finish and exit even if nobody ever collects the result. And `sync.OnceValues` (Go 1.21) makes the returned function safe to call more than once. In a real service, pass the request's context into `f` so abandoned futures stop too; errgroup is often the better tool when you need all the results and want the first error to cancel the rest.
+`async` is fifteen lines, and two of them matter. The channel is **buffered**, so the goroutine can finish and exit even if nobody ever collects the result. And `sync.OnceValues` (Go 1.21) makes the returned function safe to call more than once: without it, a second call would read from `ch` again and block forever because only one value is ever sent. In a real service, pass the request's context into `f` so abandoned futures stop too; errgroup is often the better tool when you need all the results and want the first error to cancel the rest.
+
+<QuickCheck
+  question="The rates call takes 420 ms and the ledger sum takes 70 ms. Started as two futures and then collected, about how long does the pair take?"
+  options={[
+    "490 ms: the two waits add up",
+    "About 420 ms: the waits overlap, so the slower call sets the pace",
+    "About 70 ms: only the faster call matters",
+    "Zero: both run while the caller does something else"
+  ]}
+  answer={1}
+  explain="Futures turn a sum of waits into the maximum. Measured here: 421 ms and 68 ms ran in 437 ms concurrently, against 494 ms sequentially."
+/>
 
 <QuickCheck
   question="How is singleflight different from sync.Once?"
@@ -1794,7 +1884,7 @@ prod workers=64: 2.08s
 
 `-singleflight` only affects the mutex version. The actor has one goroutine, so while it's fetching, every other request waits in its inbox; by the time it reads the next one, the table is filled. Deduplication comes from serialising.
 
-That serialisation is also the cost. Every lookup is a channel round trip through one goroutine. Here there are 2,000 lookups spread over 2 seconds, so the actor is idle most of the time. With something like a million lookups per second (a pricing service converting every request), the one goroutine becomes the bottleneck, where a mutex or an atomically swapped read-only map would let every core read at once.
+That serialisation is also the cost. Every lookup is a channel round trip through one goroutine. Here there are 2,000 lookups spread over 2 seconds, so the actor is idle most of the time. With something like a million lookups per second (a pricing service converting every request), the one goroutine becomes the bottleneck, where a `sync.RWMutex` or an atomically swapped read-only map would let every core read at once.
 
 </Solution>
 
@@ -1976,7 +2066,9 @@ This is stop 2 and stop 3 in one function. The server, the client and the HTTP r
     { label: "Quick check: pipeline pace", kind: "quiz", points: 10, done: false },
     { label: "Quick check: the 80-worker cliff", kind: "quiz", points: 10, done: false },
     { label: "Quick check: the leaking send", kind: "quiz", points: 10, done: false },
+    { label: "Quick check: nanoseconds vs clarity", kind: "quiz", points: 10, done: false },
     { label: "Quick check: actor reply channel", kind: "quiz", points: 10, done: false },
+    { label: "Quick check: futures timing", kind: "quiz", points: 10, done: false },
     { label: "Quick check: singleflight vs Once", kind: "quiz", points: 10, done: false },
     { label: "Quick check: atomic heartbeats", kind: "quiz", points: 10, done: false },
     { label: "Exercise 1: where the time goes", kind: "exercise", points: 10, done: false },

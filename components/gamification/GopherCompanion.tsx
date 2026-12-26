@@ -169,7 +169,7 @@ export function GopherCompanion() {
           <Gopher
             pose={pose}
             role={role}
-            size={52}
+            size={36}
             title="The Go Bible Companion"
           />
         </button>

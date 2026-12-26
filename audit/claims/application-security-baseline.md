@@ -1,7 +1,25 @@
 # Accuracy audit — application-security-baseline
 
 Chapter: `content/part-2/14-application-security-baseline.mdx`
-Scope: SQL/command/path injection, SSRF, XSS (html/template auto-escaping vs text/template), TLS, security headers, secrets-out-of-logs, govulncheck; Go-version attributions. REPORT ONLY — no content file edited.
+Scope: SQL/command/path injection, SSRF, XSS (html/template auto-escaping vs text/template), TLS, security headers, secrets-out-of-logs, govulncheck; Go-version attributions.
+
+## Proofread pass updates (2026-12-25)
+
+| Claim / item | Verdict | Source / verification (Go 1.27.4) | Status |
+|---|---|---|---|
+| Prior audit: `crypto/tls` "Go 1.24" TLS 1.2 default, `filepath.Clean` "Go 1.24" pin, `html/template` internal state names & "Go 1.24" file pin | Prior chapter text removed in rebuild; verified Go 1.27.4 `$GOROOT/src/crypto/tls/common.go` defaults both client & server to TLS 1.2 (client since Go 1.18, server since Go 1.22, not 1.19) | `$GOROOT/src/crypto/tls/common.go` lines 1239–1241; `go.dev` Go 1.18 / Go 1.22 release notes | ALREADY FIXED |
+| Stop 4 `html/template` JS-context output & prose showed `"<script>alert(1)</script>\""` (literal `</script>`, which would close `<script>` in HTML!) | **WRONG OUTPUT & PROSE** — Go `html/template` escapes `<`/`>` as `\u003c`/`\u003e` via `json.Marshal` inside `<script>` | Ran `TestXSS` on Go 1.27.4 (`"\u003cscript\u003ealert(1)\u003c/script\u003e\""`); verified `$GOROOT/src/html/template/js.go` | FIXED |
+| Exercise 5 Solution claimed implementing `slog.LogValuer` (with `String()`) prevents leaks "even when a caller passes the whole struct to `slog.Info`" | **WRONG** — `slog.NewJSONHandler` marshals struct fields via `encoding/json`, ignoring `LogValue()`/`String()` and leaking `"Pass":"hunter2"` unless `MarshalText()` is also implemented (`%#v` also leaks without `GoString()`) | Ran isolated Go 1.27.4 test with `slog.NewJSONHandler` + `slog.NewTextHandler` + `fmt` `%#v` | FIXED |
+| Stop 1 `ReadFrame` comment claimed "a lie about the length costs only as much memory as bytes actually arrive" despite `buf := make([]byte, n)` | **WRONG COMMENT** — `make([]byte, n)` allocates all `n` bytes up front whenever `n <= max`; only caps at `max` | Inspected `modules/part2-ch14-baseline/input.go` lines 43–56; started excerpt at lines 45–56 and added chunked/`io.LimitReader` caveat in prose | FIXED |
+| `SpacedRecall` attributed HTTP servers to `(part 1, ch16)` | **WRONG REF** — `part-1/16` is HTTP Clients; HTTP Servers is `part-1/19-http-servers.mdx` (ch19) | Checked `content/_manifest.json` | FIXED |
+| `PredictLab` attributed bounded reader's 64-byte allocation to `(the error)` | **WRONG** — `ErrTooLarge` is a package sentinel (0 allocs); the 64 bytes come from `bytes.NewReader` + `binary.Read` prefix read | Measured with `runtime.MemStats` on Go 1.27.4 (`with NewReader inside: 64`, `ErrTooLarge return: 0`) | FIXED |
+| Lab Hint #1 used `'forbidden'` (invalid Go multi-char rune literal) inside `http.Error(...)` | **COMPILE ERROR IN HINT** | Replaced with escaped `\"forbidden\"` in JSX string array | FIXED |
+| HeroCard described SQL test input as `"a wildcard"` | **IMPRECISE** — Stop 2 uses `' OR '1'='1` (quote/tautology), matching Narrator's "A quote" | Checked `baseline_test.go` line 71 & chapter line 1159 | FIXED |
+| Stop 1 `dec.More()` trailing-data check, `http.MaxBytesReader`, `DisallowUnknownFields`, `TestStrictDecode` & `TestAllocationBomb` outputs | Accurate for second JSON object; noted stray `}`/`]` edge case (`Decode(&struct{}{}) != io.EOF`) | Ran `TestStrictDecode`, `TestAllocationBomb`, and `dec.More()` edge cases on Go 1.27.4; `$GOROOT/src/encoding/json/stream.go` | Verified (note added) |
+| Stop 2 `os.OpenRoot` (Go 1.24+), `TestCommand`, `TestTraversal` outputs | Accurate; added symlink caveat in Exercise 2 & Lab body for consistency with Stop 2 | `$GOROOT/api/go1.24.txt` line 187; ran `TestCommand` & `TestTraversal` on Go 1.27.4 | Verified |
+| Stop 3 SSRF `net.Dialer.Control`, `CodeWalk` lines (`1-8`, `9-21`, `24-34`), `CheckRedirect` `< 3` hops, `netip.Addr` unmap behavior, `LookupHost("127.1")`, `TestSSRF` output | All verified accurate; expanded SSRF/DNS rebinding/CGNAT/metadata jargon | `$GOROOT/src/net/netip/netip.go`, `go doc net.Dialer.Control`, `go doc net/http.Client.CheckRedirect`, ran `TestSSRF` & `GODEBUG=netdns=go` on Go 1.27.4 | Verified |
+| Stop 5 `TLSConfig` (`MinVersion: tls.VersionTLS12`), `0x0304` = TLS 1.3, headers (`TestHeadersAndTLS`), Stop 6 `Secret` (`TestRedaction`), Stop 7 `govulncheck` reachability arithmetic (`9+5=14`, `1+13=14`) | All verified accurate; introduced `X-Frame-Options: DENY` before Ex 4 and expanded `DSN` & `CI` | `go doc crypto/tls.VersionTLS13`; ran `TestHeadersAndTLS` & `TestRedaction` on Go 1.27.4; inspected `modules/part2-ch14-baseline/vuln` | Verified |
+| Exercises 1–5 & Lab starter/fixed check | All 5 exercises compile & pass; Lab starter fails (`got 200`/`got 404`), Lab fix prints `ALL CHECKS PASS` | Ran all 5 exercises + Lab starter + Lab fix in temp dir on Go 1.27.4 | Verified |
 
 ## Flagged / touched rows
 

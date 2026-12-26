@@ -55,3 +55,24 @@ No landmines tripped: GC-generational, slice-doubling, map-chaining, "select pic
 ## Tally
 
 19 claims tabled (1 IMPRECISE, 0 WRONG/OUTDATED/UNVERIFIABLE, rest CORRECT) + ~6 silently-confirmed CORRECT; 8 authoritative sources fetched; chapter is technically clean with one stale-quote tightening recommended.
+
+## Proofread pass updates (2026-12-25)
+
+Note: The chapter was rebuilt around the nightly `statements` job after the initial audit above. Prior audit rows #1 (stale memory-model verbatim quote), #7 (receiver-close wording), and #13 (`errgroup.Wait` early-return wording) are all **ALREADY FIXED** in the rebuilt chapter (L316 accurately notes double-close/send-on-closed panics; L763 accurately states `g.Wait()` waits for all goroutines and returns the first error).
+
+| # | Claim / location (rebuilt chapter) | Verdict | Source / verification | Status |
+|---|---|---|---|---|
+| P1 | CodeWalk 1 Step 1 (`hooksink`): "Four atomic counters … need no lock because each is one machine word." | WRONG | `go.dev/ref/mem` — plain 64-bit words still race concurrently; `atomic.Int64` avoids a mutex via hardware atomic operations (`Add`/`Load`/`Store`/`CompareAndSwap`). | FIXED |
+| P2 | `<BankAnim>` #3 (`errgroup`): "one has just taken account 1450, the first in naira." | WRONG | `seed.sql` `generate_series(1, 45978, 23)` with `i % 50 = 0 => 'NGN'` yields 40 active NGN accounts starting at `[300, 1450, 2600, ...]`; 300 is first, 1450 is second (first to hit the rate check under 64 concurrent workers). | FIXED |
+| P3 | CodeWalk 2 Step 6 (`RateActor`): "the actor's send in step 4 never blocks" | IMPRECISE | Actor sends on `req.reply` on lines 43 (step 4), 50 (`!ok`), and 53 (success), not only in step 4. | FIXED |
+| P4 | CodeWalk 3 Step 2 (`BenchmarkAtomic`): "an increment is a single hardware instruction and nothing queues." | IMPRECISE | Under 64 goroutines on 8 cores, goroutines never park on a mutex, but CPU cores still contend on the cache line (37.89 ns/op), and non-LSE ARM64 uses an LL/SC loop. | FIXED |
+| P5 | CodeWalk 4 Step 2 (`Rates.Get`): "every later Get for the rest of its lifetime returns at line 37" | WRONG | Line 37 is `r.mu.Unlock()`; cache hits skip lines 39–56 and look up `table[currency]` at line 58 (returning at lines 60/62). | FIXED |
+| P6 | CodeWalk 4 Step 4 (`Rates.Get`): "fetch returned a NEW map on the stack" | WRONG | Map allocated with `make` and returned from `fetch` escapes to the heap; clarified fresh read-only map published under lock so line 58 can read outside `r.mu` race-free. | FIXED |
+| P7 | CodeWalk 4 Step 5 (`Rates.Get`): `fetch` needs no lock "because Do already guarantees only one caller is inside it at a time." | IMPRECISE | True with `-singleflight=true`, and still race-free with `-singleflight=false` because `fetch` builds a fresh local map and updates `r.Fetches` atomically. | FIXED |
+| P8 | CodeWalk 5 (`async`) caption "twelve lines" vs prose "ten lines" | WRONG (inconsistent) | Actual `async` function spans 15 lines (lines 22–36 of the code block); unified both to "fifteen lines" and added why `sync.OnceValues` prevents a second call from blocking forever on `<-ch`. | FIXED |
+| P9 | Exercise 5 solution: "where a mutex or an atomically swapped read-only map would let every core read at once." | WRONG | Plain `sync.Mutex` is exclusive (one core at a time); changed to `sync.RWMutex`. | FIXED |
+| P10 | `<UnderTheHood>` channel park/wakeup (`sudog`, `recvq`, `chanrecv`, `gopark`/`_Gwaiting`, `sendDirect`, `goready` → `ready` → `runqput(..., next=true)` → `runnext`) | Verified | Checked directly against Go 1.27.4 `/usr/local/go/src/runtime/{runtime2.go,chan.go,proc.go}`. Fixed forward-tense reference to Stop 4's counter benchmark. | Verified |
+| P11 | `sync.WaitGroup.Go` (Go 1.25), `sync.OnceValues` (Go 1.21), `context.WithCancelCause` (Go 1.20), `database/sql.DB.SetMaxOpenConns(0)` unlimited default, `math/big.Rat.FloatString(2)` | Verified | Checked via `go doc` on Go 1.27.4 and Go release notes (`go.dev/doc/go1.20`, `go1.21`, `go1.25`). | Verified |
+| P12 | `errgroup.WithContext` cancels with `context.WithCancelCause`; `net/http` reports `context.Cause(ctx)`; `errgroup.SetLimit` | Verified | Checked against `pkg.go.dev/golang.org/x/sync/errgroup` and Go 1.27.4 `/usr/local/go/src/net/http/transport.go` (`context.Cause`). | Verified |
+| P13 | macOS pending TCP backlog = 128; Postgres default `max_connections` = 100 (SQLSTATE 53300); ECB `eurofxref-daily.xml` omits NGN | Verified | `sysctl kern.ipc.somaxconn` (`128`), PostgreSQL docs, ECB reference currency list. | Verified |
+| P14 | `<GoPlayground>` (`orDone`) and `<Lab>` starter + solution | Verified | Executed on Go 1.27.4 (`orDone` stops cleanly with `goroutines: 2`, sample output added; Lab starter fails all 4 checks without `ALL CHECKS PASS`; fixed pool+select solution prints `ALL CHECKS PASS`). | Verified |

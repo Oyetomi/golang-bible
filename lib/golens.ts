@@ -90,8 +90,17 @@ export const PATTERNS: Pattern[] = [
       `Claims ${m[1]} holds ${an(m[2])} and gives it to you as one. If the claim is wrong, the program panics. Use the v, ok := form when unsure.`,
   },
   {
+    // Before the map lookup: name[Type](...) calls a generic function.
+    id: "as-type",
+    re: new RegExp(`(${IDENT})\\s*,\\s*ok\\s*:?=\\s*errors\\.AsType\\[(\\*?${IDENT}(?:\\.${IDENT})?)\\]\\(`, "g"),
+    title: (m) => `${m[1]}, ok := errors.AsType[${m[2]}](err)`,
+    body: (m) =>
+      `Looks through err and every error it wraps for ${an(m[2])}. ok says whether there is one; if so, ${m[1]} is that error and you can read its fields.`,
+  },
+  {
     id: "comma-ok-map",
-    re: new RegExp(`(${IDENT})\\s*,\\s*ok\\s*:?=\\s*(${IDENT}(?:\\.${IDENT})*)\\[`, "g"),
+    // The index must close without a call after it: f[T](x) is a generic call.
+    re: new RegExp(`(${IDENT})\\s*,\\s*ok\\s*:?=\\s*(${IDENT}(?:\\.${IDENT})*)\\[(?![^\\]\\n]*\\]\\s*\\()`, "g"),
     title: (m) => `${m[1]}, ok := ${m[2]}[key]`,
     body: (m) =>
       `Map lookup. ${m[1]} gets the stored value; ok says whether the key existed, so you can tell a missing key from a stored zero.`,
@@ -105,7 +114,8 @@ export const PATTERNS: Pattern[] = [
   },
   {
     id: "send",
-    re: new RegExp(`(${IDENT}(?:\\.${IDENT})*)\\s*<-\\s*[^\\s-]`, "g"),
+    // "case <-ch" and "return <-ch" receive: a keyword is no channel.
+    re: new RegExp(`(?<![\\w.])(?!(?:case|return|range|if|for|switch|go|defer|else)\\b)(${IDENT}(?:\\.${IDENT})*)\\s*<-\\s*[^\\s-]`, "g"),
     title: (m) => `${m[1]} <- value`,
     body: (m) =>
       `Send into the channel ${m[1]}: the arrow points into it. On an unbuffered channel this line waits until someone receives.`,

@@ -37,3 +37,14 @@ Big-O class table (O(1)/O(log n)/O(n)/O(n log n)/O(n²)/O(2ⁿ)) and the Gotcha 
 ## Tally
 WRONG: 0 · OUTDATED: 0 · IMPRECISE: 2 (#6 "vtable" analogy; #11 generalizable "2×") · version-pin nit: 1 (#1/#6 "as of Go 1.24" conservative for 1.18-era behavior) · UNVERIFIABLE: 0 · CORRECT: ~30 spot-checked + all 11 flagged rows resolve to CORRECT-with-nuance.
 Worst finding: none material — the most notable is that "as of Go 1.24" is attached to behavior that actually predates 1.24 (slice growth: 1.18; GC-shape stenciling: 1.18), which could mislead a reader into thinking these are recent changes. Frontmatter unchanged: yes (report-only).
+
+## Proofread pass updates (Go 1.27.4)
+
+| Claim | Verdict | Source / Verification |
+|---|---|---|
+| Slice growth table (`4->8`, `128->256`, `256->512`, `512->848`, `848->1280`, `2560->3408`, `34816->44032`, `110592->139264`) | True | Re-verified by running append loop on `go1.27.4 darwin/arm64`; every value matches. |
+| `container/heap` prose said "four-method interface" vs comment/CodeWalk/Recap "five methods" | False (fixed) | Fixed prose to "five-method interface" (`Len`, `Less`, `Swap`, `Push`, `Pop`). |
+| `<UnderTheHood>` GC shape stenciling: "dictionary (essentially a vtable) carries type-specific behavior (zero value, ==)" | Imprecise (fixed) | Softened to "per-instantiation table of type metadata and method pointers" and qualified `int`/`int64` shape sharing to 64-bit systems. |
+| Exercise 3 `intersection` comment said `(order may vary)` | False (fixed) | Function iterates slice `b` in order, so output is deterministically `[tx-2 tx-1]`. |
+| Exercise 5 prompt asked for "all four error paths" while `BoundedStack` has three (`Push` full, `Pop` empty, `Peek` empty) and `main` omitted empty `Peek()` | Inconsistent (fixed) | Updated prompt to "all three error paths" and added empty `Peek()` call in `main`. |
+| `<Lab>` ("Build Stack[T] and Set[T]") starter fails to compile; solution prints `ALL CHECKS PASS` | True | Verified on `go1.27.4`. |

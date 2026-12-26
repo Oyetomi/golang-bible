@@ -1,7 +1,20 @@
 # Accuracy audit — watermill
 
 Tier-2 (correctness-critical). Chapter file: `content/part-3/08-watermill.mdx`.
-Mode: REPORT ONLY — no content file was edited. Fixes below are **proposed**, not applied.
+Mode: Proofread verified & updated (2026-12-25, Go 1.27.4).
+
+## Proofread pass updates (2026-12-25)
+
+| Claim / item | Verdict | Source / verification | Status |
+|---|---|---|---|
+| Prior audit WRONG/OUTDATED/IMPRECISE items (#1–#2 `NewPoisonQueue`/`poisonQueue.Middleware`, #3 `Jitter`, #10 deprecated `cqrs.NewFacade`) | ALREADY FIXED before this pass | Chapter was rebuilt on Watermill v1.5.3 + `watermill-sql/v4` v4.1.5: uses `middleware.PoisonQueue`, `router.AddConsumerHandler`, `cqrs.NewEventProcessorWithConfig` / `NewCommandProcessorWithConfig`, and explicitly explains `PoisonQueue` returns a middleware function with no `.Middleware` field. | Verified in file |
+| Prior audit UNVERIFIABLE (#13 `forwarder.NewForwarder` + `ForwarderTopic`) + `watermill-sql/v4` `TxFromPgx`/`BeginnerFromPgx` | VERIFIED | Checked against Watermill & `watermill-sql/v4` docs: `forwarder.NewForwarder(sub, out, logger, forwarder.Config{ForwarderTopic: ...})`, `router.AddConsumerHandler`, `wsql.TxFromPgx`, and `wsql.BeginnerFromPgx` all match exact APIs. | Verified |
+| `<Define term="Middleware">` (line 14) vs `part-1/19:124` | **ALIGNED (cross-chapter harmonization)** | Defined as the shared Go wrapper-function pattern (`func(http.Handler) http.Handler` in Part 1 and `func(message.HandlerFunc) message.HandlerFunc` in Watermill here); `part-1/19:124` will be harmonized to match. | **FIXED** |
+| Stop 6 `<CodeWalk>` line ranges (lines 485–487) | **WRONG (misaligned boundaries)** | Step 1 (`3-15`) cut off `if err != nil` (`16-18`); Step 2 (`19-25`) ended mid-`if`; Step 3 (`30-49`) skipped `case "forward":` (`29`). | **FIXED** — updated to `3-18`, `19-28`, `29-49`. |
+| `BankAnim #2` (`SQL outbox · live`) 390×844 badge clipping (`9.79px` left clip on `"consumers must dedupe"` + `4.89px` queue-border overhang on `"post + publish"`) | **VISUAL BUGS (390px)** | Cleared `say: null` at `at: 1.0` and shortened `"consumers must dedupe"` → `"dedupe"`. | **FIXED** |
+| Lab starter (`Wrap It Right`) & Stop 3 retry math (`898`/`102` vs `999`/`1`/`1104`) | VERIFIED | Executed Lab starter on Go 1.27.4 (failed all 4 checks cleanly); verified `100` timeouts + `1` panic + `1` poison = `102` poisoned / `1104` handler calls. | Verified |
+
+## Prior audit table
 
 Focus: Watermill API shapes (Publisher/Subscriber, Router, middleware, message Ack/Nack, CQRS, Forwarder) against pkg.go.dev / github.com/ThreeDotsLabs/watermill.
 

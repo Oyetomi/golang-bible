@@ -1,6 +1,25 @@
 # Technical Accuracy Audit — test-driven-development (part-1/10-test-driven-development.mdx)
 
-REPORT ONLY. No content file was edited. Verdicts below are proposals for a human/editor to apply.
+## Proofread pass updates (2026-12-25)
+
+| Claim / Item | Verdict | Source / Verification | Status |
+|---|---|---|---|
+| Prior audit: `go test` cache "As of Go 1.26" + "only that package's cache entry" (UnderTheHood) | Previously fixed in chapter; tightened follow-on sentence contradicting plain `go test` local-directory mode and noted cacheable flags / `-count=1` | `go help test` (Go 1.27.4); Go 1.10 release notes | ALREADY FIXED + FIXED |
+| PredictLab `strings.Split("", ",")` explain: "Split never returns length 0 for a non-nil input" | WRONG — Go `string` cannot be `nil`, and `strings.Split("", "")` returns an empty slice (length 0); length ≥ 1 holds only when `sep != ""` | `go doc strings.Split` (Go 1.27.4); executed `len(strings.Split("", ",")) == 1` | FIXED |
+| RuntimeStage `rf` value chip: `"refactor: errors named as constants"` + default 760px width + overflowing side-by-side chips | WRONG Go claim (`errors.New` sentinel errors are `var`, not `const`) + mobile/overlap failure (`step = 96px` vs 16–37 char chips) | Go spec (const vs interface values); `RuntimeStage.tsx` `slot()` math; resized to `width={500}`, `height={400}`, chips ≤ 10 chars (`named errs`, etc.) | FIXED |
+| `"No globals — inject deps" is a Go proverb.` | WRONG attribution — not one of Rob Pike's Go Proverbs | Rob Pike's Go Proverbs; changed to "standard Go idiom" | FIXED |
+| Stop 3 Rule 4 spec & numbering ("Currencies must match" vs `r.Currency == ""` + unused `acc-eur` + swapped Rule 2/Rule 4 comments in `<GoPlayground>`) | INCONSISTENT — spec/heading claimed cross-currency matching while code checked non-empty currency; `<GoPlayground>` swapped Rule 2/Rule 4 labels | Direct code inspection & `<CodeWalk>` 1-based line-range check (lines 8-15, 17-21, 23-51, 53-64, 66-78, 80-123 verified exact) | FIXED |
+| Stop 4 `fakeStore` comment: `"three fields, one method"` | WRONG count — struct has two fields (`balances`, `calls`) | Direct code inspection (`type fakeStore struct`) | FIXED |
+| Stop 5 `<BeforeAfter>` `//go:build integration` placed directly above `func` without blank line or `package` | WRONG Go syntax — build constraints must precede `package` at top of file, followed by a blank line | `go help buildconstraint` (Go 1.27.4) | FIXED |
+| Exercise 2 test table row counts ("one row" / "three rows total") | WRONG count — Cycle 1 has 2 rows, Cycle 2 has 4 rows total | Direct code inspection + `go test -v` (Go 1.27.4) | FIXED |
+| Exercise 3 ("TDD a daily limit") added 1,000,000-cent rows using Stop 4's `acc-rich` (100,000 cents) | BROKEN TEST + NAMING MISMATCH — `exactly at limit` and `under limit` failed on `insufficient balance`, and `over limit` passed before adding the check; rule is per-transfer, not daily | Executed `go test -v` on Go 1.27.4 (failed before fix; passes after bumping `acc-rich` to `2_000_000` cents); aligned title/Scoreboard to "per-transfer limit" | FIXED |
+| Exercise 4 sketch `TransferRequest{...Amount: 100, Currency: "USD"}` | INVALID Go syntax + omitted `From`/`To` would fail `From == To` before calling `store.Balance` | Direct code inspection; replaced with valid distinct `From`/`To` struct literal | FIXED |
+| Standalone `<GoPlayground>` Meridian transfer validator | Accurate output (all 8 cases `PASS`, exits 0) | Executed on Go 1.27.4 (`go run main.go`) | Verified |
+| `<Lab>` starter & reference solution (`DailyCapValidator`) | Starter fails to compile as intended (does NOT print `ALL CHECKS PASS`); solution prints all 5 `PASS` lines + `ALL CHECKS PASS` | Executed on Go 1.27.4 (`go run main.go`) | Verified |
+| Exercises 1 & 2 (`TestCalculateFee`, `TestValidateCoupon`) | All subtests pass; `int64` truncation math verified | Executed `go test -v` on Go 1.27.4 | Verified |
+| Rules without reasons & jargon/acronyms (`TDD`, `escape analysis`, `CI`, `PR`, `build tag`, `E2E`, `accretes`, mock-framework default rationale) | Added plain-English glosses and brief "why" sentences | Editorial review | FIXED |
+
+REPORT ONLY (original Tier-2 audit below). Verdicts below were proposals from the prior pass.
 
 Tier-2 audit. Focus: TDD red-green-refactor + characterization-test claims; the testing
 APIs/version attributions used; Go-mechanics claims (implicit interfaces, escape analysis,

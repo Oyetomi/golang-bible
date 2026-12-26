@@ -1,7 +1,25 @@
 # Accuracy audit — concurrency
 
 Chapter: `content/part-1/04-concurrency.mdx` (Tier 1 — internals; every falsifiable claim audited)
-Mode: REPORT ONLY — no edits applied to the chapter.
+Mode: Proofread pass applied (2026-12-25); prior report-only audit table preserved below.
+
+## Proofread pass updates (2026-12-25)
+
+| Claim / Area | Verdict | Source / Verification (Go 1.27.4) | Status |
+|---|---|---|---|
+| `<Define term="Deadlock">` claimed deadlocks are always "unrecoverable" (conflicted with `part-3/03:456`). | IMPRECISE / CONFLICT | Harmonized with `part-3/03:456`: general circular-wait definition (goroutines, threads, database transactions + single-goroutine self-wait), notes DB victim abort, then Go runtime global deadlock (`fatal error: all goroutines are asleep - deadlock!`, `$GOROOT/src/runtime/proc.go:6519`) vs uncaught partial deadlocks. | FIXED |
+| `<Define term="Goroutine leak">` narrowed to "unbuffered channel, mutex, or network socket" (conflicted with `appendix/17:419`). | IMPRECISE / CONFLICT | Harmonized with `appendix/17:419`: blocked forever on channel send/receive, mutex, I/O, or exitless loop; pins stack (starting at 2 KB, `$GOROOT/src/runtime/stack.go:78`), reachable heap objects, and open resources until exit; clarified `/debug/pprof/goroutineleak` scope. | FIXED |
+| `<Define term="Happens-before">` stated "`wg.Wait` returning happens-before the line after it" and omitted "at least one write" for data races. | IMPRECISE | Go Memory Model (`go.dev/ref/mem`) + `go doc sync.WaitGroup.Go`: worker's `wg.Done()` / return from `wg.Go` synchronizes-before `wg.Wait()` returns; data race requires at least one write. | FIXED |
+| `sync.RWMutex` example declared `var cache map[string]int` (nil map) and wrote `cache[key] = value`. | WRONG (runtime panic) | Writing to a `nil` map panics (`assignment to entry in nil map`). Initialized `var cache = make(map[string]int)`. | FIXED |
+| `goroutineleak` Callout claimed `runtime.GC()` runs the goroutine-leak scan before `WriteTo`. | WRONG | Inspected `$GOROOT/src/runtime/pprof/pprof.go:784-798` and `$GOROOT/src/runtime/mgc.go:594-605` + ran on Go 1.27.4: ordinary `runtime.GC()` leaves `Count() == 0`; `WriteTo` itself invokes `runtime_goroutineLeakGC()`. Replaced `runtime.GC()` with `time.Sleep(10 * time.Millisecond)` (preserving line 12) and corrected prose. | FIXED |
+| Nil-channel comment claimed `ch <- 1` is a "goroutine leak if nobody else is running". | WRONG (inverted) | Blocking with no other runnable goroutines is a runtime deadlock; leak occurs when other goroutines keep running. | FIXED |
+| Channel close Callout said "Two operations panic" (omitted `close(nil)`). | IMPRECISE | Go Spec: closing a `nil` channel also panics (`panic: close of nil channel`). Updated to three operations. | FIXED |
+| Stop 4 prose said "`wg.Go` waits for all 100 goroutines to finish" and "before Stop 4 takes them apart" (inside Stop 4); Stop 2 callout sent readers to "Stop 4" for leak fixes; Step refs said "Stop 2". | WRONG / INCONSISTENT | Corrected to `wg.Wait()`, `Step 5`, `Step 4 (buffered channels) and Stop 3 (done channels)`, and `Step 2` / `Step 3`. | FIXED |
+| `<Define term="Data race">` listed only `concurrent map writes`. | IMPRECISE | `$GOROOT/src/internal/runtime/maps/runtime_faststr.go:132,271` also emits `concurrent map read and map write`. Added parenthetical. | FIXED |
+| Pipeline `<RuntimeStage>` moved `a4` into `applyDiscount` while `b3` was still blocked sending on unbuffered `out`. | WRONG (pipeline semantics) | Delayed `a4 -> disc` to `t = 5.0` when `b3` hands off to `main`. | FIXED |
+| Minor code/prose fixes: `price := p` comment typo, `case out <- v:` shadowing confusion, `unsynchronised` spelling, Lab hints referencing `main`'s select loop instead of `collectPrices`'s, Scoreboard quiz order, undefined acronyms/jargon (`SLA`, `CI`, `program counter`, `user space`, `preempts`, `page tables`, `epoll`/`kqueue`, `backpressure`). | TYPO / CLARITY | Fixed across chapter; verified all 9 `<CodeWalk>` line ranges match exact code lines. | FIXED |
+| All 10 `<RuntimeStage>` diagrams omitted `width` (default 760px) and had vertical overflows in `close(done)` `runq` and `worker pool` `jobs`/`results`/`idle`/`exit`. | LAYOUT / MOBILE 390px | Resized all 10 `<RuntimeStage>` blocks to `width={500}`, `height={300}` or `{400}`, shortened ticket chips (`G1 ticket`), verified 0 collisions/overflows at every timestamp via exact `slot()` simulation. | FIXED |
+| Prior audit #5 (GOMAXPROCS "CPU affinity"), #25 (Mutex strict-FIFO caveat), #27 (`wg.Go` runnability), #8 (`runqgrab` steal-half). | Verified / ALREADY FIXED | #5 already cleaned in L234 (and `go doc runtime.GOMAXPROCS` in Go 1.27.4 actually does list CPU affinity + cgroup quota); #25 already fixed in caption L1519; #27 verified all 16 `<GoPlayground>` blocks (including `wg.Go` and `goroutineleak`) and all 5 Exercise solutions compile & run cleanly on Go 1.27.4 (with `-race` on all Exercise solutions); #8 directly verified in `$GOROOT/src/runtime/proc.go:7718` (`n = n - n/2`); `<Lab>` starter fails 3/3 runs and fixed solution prints `ALL CHECKS PASS` under `-race`. | ALREADY FIXED / Verified |
 
 ## Audit log
 

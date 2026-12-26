@@ -125,3 +125,12 @@ inside the teaching prose, so the facts stay plain and the voice stays his.
 - Mark Linux-only or intentionally non-compiling fences as ` ```go noverify `.
 - Keep the Lab working: a `self-check` lab's starter must NOT print its `expect`
   sentinel, and the intended fix must print it. Test both with `go run`.
+
+## Practice and evidence
+
+- Put a quiz after the concepts it asks about have been introduced. A cold recall quiz may use only an explicitly linked earlier lesson.
+- Prefer explorable models when order or input changes behavior: let the reader change the schedule, capacity or failure and inspect state. Use `SliceWorkbench` and `ConcurrencyWorkbench` for the corresponding mechanisms. Models are not captured runtime traces.
+- Keep author-provided expected output labelled as expected output. Only a sandbox execution may claim to be running code.
+- Use `WorkshopCard` (`checkout`, `fanout`, `expiring-store`) when a lesson has a matching workshop in `exercises/workshops/`. The card shows the practice download and the command that starts it. `exercises/README.md` says how to write exercises.
+- Scoreboards derive tasks from actual chapter components and saved learner events. Do not author points, streaks or `done` flags as a substitute for learner state. Legacy Scoreboard props are retained only so older MDX compiles.
+- Completion is evidence about a specific activity, not a mastery certificate. Asking the reader to explain and rebuild later is part of the workshop.

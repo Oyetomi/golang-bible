@@ -11,10 +11,10 @@ prerequisites: ["caching-redis"]
 
 You've been patient. HTTP, SQL, auth, API design, concurrency, caching: all the pieces are on the board. Now we play the game.
 
-You're building **Gator**: a backend that fetches RSS feeds in the background, stores their posts in Postgres, puts every route behind API-key auth, and serves each user a paginated feed through a Redis cache. It's not a sketch. Every file in this chapter is part of one Go module that was built, run end to end against Postgres (with Redis switched off, to prove it degrades gracefully), and tested with `go test -race` three times in a row. Where the first version of this chapter had bugs, you'll see them and why they mattered.
+You're building **Gator**: a backend that fetches RSS feeds in the background, stores their posts in Postgres, puts every route except account creation behind API-key auth, and serves each user a paginated feed through a Redis cache. It's not a sketch. Every file in this chapter is part of one Go module that was built, run end to end against Postgres (with Redis switched off, to prove it degrades gracefully), and tested with `go test -race` three times in a row. Where the first version of this chapter had bugs, you'll see them and why they mattered.
 
 <Define term="Gator — the blog aggregator">
-**Gator** lets users register, add RSS feeds, and read one merged feed of posts, newest first. A background scraper fetches every feed on a timer, a few at a time, and stores new posts without duplicates. The domain is simple on purpose: the **architecture** is the lesson.
+**Gator** lets users register, add RSS feeds (Really Simple Syndication — a standard XML format sites publish for their latest posts), and read one merged feed of posts, newest first. A background scraper fetches every feed on a timer, a few at a time, and stores new posts without duplicates. The domain is simple on purpose: the **architecture** is the lesson.
 </Define>
 
 Six stops, one layer each. If you get lost, come back here:
@@ -31,6 +31,27 @@ Six stops, one layer each. If you get lost, come back here:
 <Narrator>
 Schema, auth, HTTP, concurrency, caching, tests. Everything, at once, in one service. This is where Part 1 stops being chapters and starts being you.
 </Narrator>
+
+<ExecTimeline
+  title="One minute inside Gator: scrape, store, serve"
+  lanes={[
+    { id: "main", label: "main", role: "maestro" },
+    { id: "http", label: "http server", role: "operator" },
+    { id: "scraper", label: "scraper loop", role: "timekeeper" },
+    { id: "workers", label: "feed workers (≤5)", role: "worker" },
+    { id: "pg", label: "Postgres", role: "librarian" }
+  ]}
+  steps={[
+    { lane: "main", kind: "run", label: "wire: one process", note: "One process, four moving parts: the Postgres store, the Redis cache, the API in front of them, and the scraper behind. main builds each, starts the server, and blocks on the context until a signal ends it." },
+    { lane: "scraper", kind: "run", label: "tick: scrape now", note: "time.NewTicker(time.Minute) fires and the scraper loads the feeds that are due. Between ticks this goroutine is parked on a channel — the schedule costs nothing." },
+    { lane: "workers", kind: "spawn", label: "sem(5): fan out", note: "One goroutine per due feed — but each must take a token from a channel sized for five workers first. Feed number six waits its turn instead of opening a sixth socket; the select also watches ctx, so shutdown never hangs on a full pool." },
+    { lane: "workers", kind: "send", label: "fetch → parse", note: "Each worker fetches its own feed and parses the RSS. A dead or malformed feed logs one warning and returns — its slot goes back and the rest of the scrape never notices." },
+    { lane: "pg", kind: "recv", label: "dedup: ON CONFLICT", note: "UNIQUE (feed_id, url) plus ON CONFLICT DO NOTHING makes the insert idempotent: an already-stored post is a no-op, so the scraper can run every minute forever. When rows are new, the scraper deletes the owning account's cached first page — ch22's delete-after-write." },
+    { lane: "http", kind: "run", label: "serve: cache → keyset", note: "Every route except account creation sits behind API-key middleware, then the handler asks Redis for the account's first page (2-minute TTL, or time to live). On a miss — or a Redis outage, where errors count as misses — Postgres serves one keyset page: ORDER BY published_at DESC, id DESC with one extra row to answer 'is there more?'. No OFFSET, so no page skips or repeats a post." },
+    { lane: "main", kind: "done", label: "SIGINT → drain", note: "Ctrl-C cancels the context: the server stops accepting and finishes in-flight requests (20-second cap), then wg.Wait lets the scrape in progress finish. Nothing is cut off mid-write." }
+  ]}
+  caption="A tick fans out, bounded by five semaphore slots; the schema swallows duplicates; only actually-new posts invalidate a cached page; and the same process serves keyset pages until a signal drains it. Everything at once, in one service."
+/>
 
 <ChapterTabs tabs={["Schema and Layout", "Auth Middleware", "HTTP API", "Concurrent Feed Fetcher", "Caching Layer", "Testing Suite"]} />
 
@@ -85,7 +106,7 @@ fmt.Println(t.Year())`}
   options={["2026", "26", "1", "0"]}
   answer={0}
   output={`2026`}
-  explain={"time.RFC3339 is the layout for feeds and APIs (\"2006-01-02T15:04:05Z07:00\"). Parsing succeeds and Year() returns 2026. Go's reference-time layout (Mon Jan 2 15:04:05 2006) is the thing to memorize — it's not strftime."}
+  explain={"time.RFC3339 is a standard layout for APIs and Atom feeds (\"2006-01-02T15:04:05Z07:00\"). Parsing succeeds and Year() returns 2026. Go's reference-time layout (Mon Jan 2 15:04:05 MST 2006) is the thing to memorize — it doesn't use %Y-%m-%d strftime codes."}
 />
 
 ## Schema and Layout
@@ -149,12 +170,28 @@ CREATE INDEX posts_feed_published_idx ON posts (feed_id, published_at DESC, id D
 
 Every constraint here is doing a job:
 
-- `api_key_hash` stores a SHA-256 of the key, never the key (Stop 2).
+- `api_key_hash` stores a SHA-256 hash (a one-way cryptographic fingerprint) of the key, never the raw key (Stop 2).
 - `UNIQUE (feed_id, url)` makes re-scraping safe: inserting a post that's already there does nothing (`ON CONFLICT DO NOTHING`), so the scraper can run as often as it likes.
 - `published_at` is `NOT NULL`. The first version allowed NULL, never parsed the RSS dates, and so stored every post with no date. Postgres sorts NULLs **first** in a `DESC` order, and `published_at < $1` is never true for NULL, so the feed's order and pagination were both broken for every post. Now the scraper always supplies a date: the item's own, or the fetch time.
 - The index matches the query that reads posts: by feed, newest first, with `id` as a tiebreaker (Stop 3).
 
-In a larger service you'd generate the data-access code from SQL with **sqlc** (ch18). Gator writes it by hand in one small file, so every query is visible in the chapter.
+<Define term="Idempotent writes (dedup)">
+**Idempotent** means running the operation twice leaves the same state as running it once. Gator gets this from the schema, not from code: `UNIQUE (feed_id, url)` plus `INSERT … ON CONFLICT DO NOTHING` makes a repeated post a no-op. No in-memory seen-set to grow, no check-then-insert window to race — the database refuses the duplicate.
+</Define>
+
+<QuickCheck
+  question="The scraper re-fetches the same feed every minute. What actually stops an already-stored post from being stored twice?"
+  options={[
+    "The scraper keeps a set of seen URLs in memory",
+    "UNIQUE (feed_id, url) with ON CONFLICT DO NOTHING — inserting the duplicate succeeds while storing nothing",
+    "RSS feeds only publish each item once",
+    "A mutex serializes writers around InsertPost"
+  ]}
+  answer={1}
+  explain="The constraint lives in the schema, so no code path can forget it: INSERT … ON CONFLICT DO NOTHING turns the duplicate into a no-op, and InsertPost reports false so the scraper knows nothing was new. An in-memory set dies with the process (and grows forever); feeds do republish items; a mutex serializes writers without knowing what's a duplicate."
+/>
+
+In a larger service you'd generate the data-access code from SQL with **sqlc** (ch18 — a tool that compiles `.sql` queries into type-safe Go functions). Gator writes its queries by hand in one small file (`internal/store/store.go`), keeping the database layer plain `database/sql` without a code-generation step.
 
 ### Step 3: `main` wires the graph
 
@@ -163,7 +200,7 @@ Watch lines 65 and 71: the same Postgres store `pg` is handed to both the scrape
 <CodeWalk
   title="cmd/gator/main.go"
   steps={[
-    { lines: "24-33", note: "run() returns an error instead of calling log.Fatal everywhere, so deferred cleanups (closing the pool) actually run. signal.NotifyContext cancels ctx on Ctrl-C or SIGTERM.", pose: "run", role: "operator" },
+    { lines: "24-33", note: "run() returns an error instead of calling log.Fatal everywhere, so deferred cleanups (closing the pool) actually run. signal.NotifyContext cancels ctx on Ctrl-C (SIGINT) or SIGTERM (the stop signal sent by process managers and containers).", pose: "run", role: "operator" },
     { lines: "35-49", note: "One database pool for the process, sized, then pinged with a timeout so a bad DATABASE_URL fails at boot (ch18).", pose: "carry", role: "librarian" },
     { lines: "51-61", note: "Redis with short timeouts and one retry. go-redis's defaults are a 5-second dial timeout and 3 retries, so a dead Redis could stall every request; here a dead cache costs a few hundred milliseconds at most, and the handlers fall back to Postgres.", pose: "blocked", role: "guard", state: "warn" },
     { lines: "63-66", note: "The scraper runs in the background, tracked by a WaitGroup so shutdown can wait for the scrape in progress.", pose: "run", role: "worker" },
@@ -299,7 +336,7 @@ func envOr(k, def string) string {
 
 ### Step 1: an API key you never store
 
-The first version generated keys in SQL with `encode(sha256(random()::text::bytea), 'hex')` and stored them as-is. Two problems. Postgres's `random()` is not a cryptographic generator, so keys could be predictable. And storing the raw key means anyone who reads the table (a backup, a leaked replica, a curious admin) can log in as every user. The fix is ch20's rule for any bearer secret:
+The first version generated keys in SQL with `encode(sha256(random()::text::bytea), 'hex')` and stored them as-is. Two problems. Postgres's `random()` is not a cryptographic generator, so keys could be predictable. And storing the raw key means anyone who reads the table (a backup, a leaked replica, a curious admin) can log in as every user. The fix is ch20's rule for any bearer secret (a token that grants access to whoever presents it):
 
 <RuntimeStage
   title="An API key's life"
@@ -474,9 +511,9 @@ Watch lines 20–33: those two interfaces are the whole boundary between HTTP an
   steps={[
     { lines: "18-33", note: "Store embeds auth.Accounts (so the router can build the middleware from it) and adds the five calls the handlers make. Cache is two methods. Neither mentions Postgres or Redis.", pose: "carry", role: "scribe", beat: "solution" },
     { lines: "42-53", note: "One public route; everything else goes through authed, so a new route is protected unless someone deliberately registers it on mux directly.", pose: "blocked", role: "guard" },
-    { lines: "106-117", note: "Deleting someone else's feed answers 404, the same as a feed that doesn't exist. The store's DELETE is scoped by account, so ownership is checked in the same statement that deletes: no separate lookup to get wrong.", pose: "blocked", role: "detective", state: "warn" },
-    { lines: "119-159", note: "listPosts: decode the cursor, serve the first page from the cache when possible, otherwise ask the store for pageSize+1 rows. If the extra row came back there's a next page, and its cursor is the last row actually returned.", pose: "run", role: "operator", beat: "solution" },
-    { lines: "161-180", note: "Cursors are opaque base64 of 'timestamp|id'. Clients pass them back unchanged and can't construct their own.", pose: "idle", role: "scribe" }
+    { lines: "106-117", note: "Deleting someone else's feed answers 404, the same as a feed that doesn't exist, so a caller can't probe whether another account's feed ID exists. The store's DELETE is scoped by account, so ownership is checked in the same statement that deletes: no separate lookup to get wrong.", pose: "blocked", role: "detective", state: "warn" },
+    { lines: "119-160", note: "listPosts: decode the cursor, serve the first page from the cache when possible, otherwise ask the store for pageSize+1 rows. If the extra row came back there's a next page, and its cursor is the last row actually returned.", pose: "run", role: "operator", beat: "solution" },
+    { lines: "162-178", note: "Cursors are URL-safe base64 of 'timestamp|id', treated as opaque tokens so clients pass them back unchanged and the server can change the format later. Base64 is encoding, not encryption — decodeCursor still validates the input and the query still scopes by account.", pose: "idle", role: "scribe" }
   ]}
   caption="Handlers parse, decide and respond. Storage and caching are behind interfaces the package owns."
 >
@@ -703,6 +740,10 @@ ORDER BY p.published_at DESC, p.id DESC
 
 The row comparison `(a, b) < (x, y)` means "a < x, or a = x and b < y", exactly the order the `ORDER BY` walks. Stop 6's tests page through posts that share timestamps (in pairs in the handler test, in fives against real Postgres) and check that every post appears exactly once.
 
+<Define term="Keyset (cursor) pagination">
+**Keyset pagination** remembers the last row you saw and asks for rows strictly after it — `(published_at, id) < (cursor…)` — instead of using `OFFSET`, which re-reads and re-counts everything it skips, and drifts when rows are inserted mid-scroll. The **cursor** is that remembered position, encoded as URL-safe base64 of the last row's `published_at` and `id`: treated as an opaque token so clients pass it back unchanged and you can evolve the internal format later without breaking callers (base64 is encoding, not security, so the server still validates the cursor and scopes the query to the caller's account).
+</Define>
+
 The cursor itself is just the last row's two values, encoded:
 
 <GoPlayground>
@@ -757,6 +798,12 @@ func main() {
 
 </GoPlayground>
 
+```text
+next_cursor: MTc4NjUyNTIwMDAwMDAwMDAwMHw0M2Q4YjU5YQ
+decoded:     2026-08-12T09:00:00Z 43d8b59a <nil>
+tampered:    illegal base64 data at input byte 12
+```
+
 Against real Postgres, the finished service served a two-post feed as:
 
 ```text
@@ -799,6 +846,10 @@ Fetching a hundred feeds one after another takes as long as all of them added to
 
 </ELI5>
 
+<Define term="Backpressure (bounded concurrency)">
+**Backpressure** is what a fast producer gets from a slow consumer: instead of piling up, the next unit of work waits for a resource to free. Gator's resource is a **counting semaphore** — `sem := make(chan struct{}, s.workers)` — a buffered channel where a token means a slot: send to take one (blocking while the pool is full), receive to give it back. At most `s.workers` fetches run at once, whether ten feeds are due or ten thousand.
+</Define>
+
 ### Step 1: a bounded worker pool
 
 Twelve feeds, three slots, one feed that's broken. Press play:
@@ -836,7 +887,7 @@ Watch lines 74–83 of the scraper: taking a slot, starting the goroutine, and g
     { lines: "18-28", note: "The scraper declares what it needs: three store methods and one cache method. Tests pass fakes.", pose: "carry", role: "scribe" },
     { lines: "37-44", note: "Its own http.Client with a 15-second timeout. The first version used http.DefaultClient, which has none (ch16): one silent server could hold a slot forever.", pose: "blocked", role: "guard", beat: "problem" },
     { lines: "46-59", note: "Run scrapes immediately, then on every tick, until ctx is cancelled. Because ScrapeOnce waits for its goroutines, Run can't return with a fetch half done.", pose: "run", role: "timekeeper" },
-    { lines: "74-83", note: "The semaphore: a send takes a slot (blocking while all 3 are taken), the deferred receive gives it back. The select also watches ctx, so shutdown doesn't wait for a free slot.", pose: "run", role: "worker", beat: "solution" },
+    { lines: "74-83", note: "The semaphore: a send takes a slot (blocking while all s.workers slots are taken), the deferred receive gives it back. The select also watches ctx, so shutdown doesn't wait for a free slot.", pose: "run", role: "worker", beat: "solution" },
     { lines: "84-92", note: "A failed feed is logged and skipped. Totals from several goroutines are added under a mutex.", pose: "carry", role: "worker" },
     { lines: "107-118", note: "RSS dates come in several formats; try each, and fall back to the fetch time rather than storing no date.", pose: "idle", role: "timekeeper" },
     { lines: "120-166", note: "One feed: request with the context, check the status, parse through a 5 MiB LimitReader (ch16), insert each item, and invalidate the owner's cached page only if something new arrived.", pose: "carry", role: "courier", state: "done" }
@@ -1057,6 +1108,18 @@ func main() {
 12 feeds fetched; most ever in flight: 3
 ```
 
+<QuickCheck
+  question="Three hundred feeds are due and every one of the five workers is busy. What happens to the next feed's wg.Go?"
+  options={[
+    "The feed is skipped until the next tick",
+    "The loop blocks taking a semaphore slot — the goroutine hasn't even started — and ctx cancellation can unblock it early",
+    "It starts anyway; the semaphore only limits HTTP requests",
+    "It waits in the Go runtime's global goroutine queue until wg.Wait runs"
+  ]}
+  answer={1}
+  explain="The send on sem happens before wg.Go, so excess work waits at the pool's door instead of in memory. The select also watches ctx.Done(), so a shutdown doesn't sit waiting for a free slot to notice. As workers finish and return their slots, the waiting feeds start in order."
+/>
+
 **Recap.** A buffered channel caps concurrency, a `WaitGroup` waits for completion, a client timeout bounds each fetch, and each failure is logged and isolated. Dates are parsed from several formats with a fallback, so every post can be ordered.
 
 ## Caching Layer
@@ -1186,7 +1249,7 @@ ok  	gator/internal/scraper	2.354s
 ok  	gator/internal/store	3.371s
 ```
 
-Writing them paid off twice: the first run failed because an invalid key's 401 was missing its `WWW-Authenticate` header, which the middleware now always sends.
+Writing them paid off right away: the first run failed because an invalid key's 401 was missing its `WWW-Authenticate` header, which HTTP (RFC 9110) requires on 401 responses so clients know which auth scheme to send — the middleware now always sets it.
 
 ### Step 2: handler tests with an in-memory store
 
@@ -1771,7 +1834,7 @@ The store test is the one place the SQL itself is checked: the unique constraint
 
 <UnderTheHood title="What the race detector adds">
 
-`go test -race` compiles every memory access with instrumentation (ThreadSanitizer) and reports two goroutines touching the same memory without synchronisation, with both stacks. It only sees races that actually happen during the run, which is why the scraper test runs twelve fetches through three workers and the fakes are guarded by mutexes: the test must exercise the concurrency for the detector to check it. Expect 2–20× slower tests and more memory; run it in CI on every change.
+`go test -race` compiles every memory access with instrumentation (ThreadSanitizer) and reports two goroutines touching the same memory without synchronisation, with both stacks. It only sees races that actually happen during the run, which is why the scraper test runs twelve fetches through three workers and the fakes are guarded by mutexes: the test must exercise the concurrency for the detector to check it. Expect 2–20× slower tests and 5–10× more memory; run it in CI (continuous integration — your automated test pipeline) on every change so races caught only under real interleaving never reach production.
 
 </UnderTheHood>
 
@@ -1824,7 +1887,7 @@ func (f pingFunc) Ping(ctx context.Context) error { return f(ctx) }
 // redisPing := pingFunc(func(ctx context.Context) error { return rdb.Ping(ctx).Err() })
 ```
 
- A readiness probe that fails only on the database keeps a Redis outage from pulling every replica out of the load balancer at once.
+A readiness probe (the health check a load balancer or orchestrator polls to decide whether an instance can serve traffic) that fails only on the database keeps a Redis outage from pulling every replica out of the load balancer at once.
 
 </Solution>
 
@@ -1902,7 +1965,7 @@ func (s *Server) loadFirstPage(ctx context.Context, accountID string) ([]store.P
 	v, err, _ := s.group.Do(accountID, func() (any, error) { // key by account: never share across users
 		posts, err := s.store.PostsForAccount(context.WithoutCancel(ctx), accountID, nil, pageSize+1)
 		if err == nil {
-			s.cache.SetFirstPage(ctx, accountID, posts)
+			s.cache.SetFirstPage(context.WithoutCancel(ctx), accountID, posts)
 		}
 		return posts, err
 	})
@@ -1942,7 +2005,7 @@ func TestFirstPageMissesShareOneQuery(t *testing.T) {
 }
 ```
 
-Check the test is worth having: delete the `group.Do` and it fails with 20 queries. The bound is "at most 2", not "exactly 1": a request that arrives after the first query finished but before the cache write lands can legitimately start a second. Tests about concurrency should assert what's guaranteed, not what's typical.
+Using `context.WithoutCancel(ctx)` (Go 1.21+) inside `group.Do` prevents one caller disconnecting from cancelling the shared query for everyone else waiting on it. Check the test is worth having: delete the `group.Do` and it fails with 20 queries. The bound is "at most 2", not "exactly 1": a request that missed the cache before `SetFirstPage` landed, then entered `group.Do` right after the first flight returned, can legitimately start a second. Tests about concurrency should assert what's guaranteed, not what's typical.
 
 </Solution>
 
@@ -1978,7 +2041,7 @@ func (h *hostLimiter) acquire(ctx context.Context, host string) (release func(),
 }
 ```
 
-Add `hosts *hostLimiter` to `Scraper` (initialised in `New` with an empty map). In `scrapeFeed`, parse `feed.URL`, then `release, err := s.hosts.acquire(ctx, u.Host)` before the request and `defer release()`. With every test feed on the same `httptest` host, the recorded peak drops to 1 while the three global workers stay available for other hosts. Real crawlers add a minimum delay between requests to one host and honour `Retry-After` and `robots.txt` too.
+Add `hosts *hostLimiter` to `Scraper` (initialised in `New` with an empty map). In `scrapeFeed`, parse `feed.URL`, call `release, err := s.hosts.acquire(ctx, u.Host)` before the request, return early if `err != nil`, and then `defer release()` (checking `err` first avoids deferring a `nil` release function on cancellation). With every test feed on the same `httptest` host, the recorded peak drops to 1 while the three global workers stay available for other hosts. Real crawlers add a minimum delay between requests to one host and honour `Retry-After` and `robots.txt` too.
 
 </Solution>
 
@@ -2068,8 +2131,8 @@ func parseFeed(raw string) []string {
 	return urls
 }
 
-// fetchPage returns up to limit posts whose URL comes after cursor
-// (lexicographic order, empty cursor = start of list).
+// fetchPage returns up to limit posts starting at cursor
+// (lexicographic order, >= cursor; empty cursor = start of list).
 // BUG: cursor is ignored — always returns the first limit items.
 func fetchPage(posts []string, cursor string, limit int) ([]string, string) {
 	sorted := make([]string, len(posts))

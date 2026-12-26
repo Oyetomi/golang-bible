@@ -1,8 +1,18 @@
 # Accuracy audit — part-3/06-in-process-event-bus
 
-Tier-2 chapter (correctness-critical: in-process pub/sub; claims read directly against Tailscale's production `util/eventbus`). Report-only; no edits applied to the content file.
+Tier-2 chapter (correctness-critical: in-process pub/sub; claims read directly against Tailscale's production `util/eventbus`). Proofread verified & updated (2026-12-25, Go 1.27.4).
 
-## Critical finding (the assigned landmine: Tailscale eventbus internals)
+## Proofread pass updates (2026-12-25)
+
+| Claim / item | Verdict | Source / verification | Status |
+|---|---|---|---|
+| Go 1.27 generic method errors & compiler ICE (lines 333–339): `-lang=go1.26` rejection, interface method rejection, composite-literal `func[T any](ev T) is not assignable to func(string)` ICE | VERIFIED | Executed all 3 minimal reproductions on `go1.27.4`: exact character-for-character match on all 3 compiler diagnostics (the composite-literal ICE still reproduces on `go1.27.4`). | Verified |
+| All 4 `<GoPlayground>` programs, Lab starter (`One Order, No Leaks`), both `<CodeWalk>` line ranges, and prose line refs (lines 137 & 1100) | VERIFIED | Executed on `go1.27.4`: all 4 playgrounds reproduce documented outputs verbatim; Lab starter fails all 3 checks cleanly (`1000` leaked goroutines, `Publish` stuck, `11492/16000` positions differ); both `<CodeWalk>` ranges (`Subscribe and Publish`, `Tailscale's event bus pump`) exact. | Verified |
+| Tailscale `util/eventbus` v1.102.5 unbounded client queues (`#18020`) vs 16-slot pump queue vs outdated doc comment | VERIFIED | Already reconciled honestly in Stop 6 (showing both doc comment and `subscribe.go` + 1M-event measurement). | Verified |
+| `BankAnim #0–#3` 390×844 mobile header overlaps (`6.6–16.8px`) & `BankAnim #1` right-edge payload clipping (`17.9px`) | **VISUAL BUGS (390px)** | Shortened window subtitles (`commit`, `fsync`, `POST`, `in-mem`, `enqueues`, `own goroutine`, `holds lock`, `< 1 µs`) and `PaymentSucceeded`/`RefundIssued` carry pills (`Payment`/`Refund`). Re-verified `0px` header overlaps and `0px` clipping at 390×844. | **FIXED** |
+| `FIFO` acronym on line 882 | CLARIFIED | Expanded `first-in, first-out (FIFO)` on line 499. | **FIXED** |
+
+## Critical finding (prior audit)
 
 **The chapter's read of `util/eventbus` is accurate, and it even self-corrects the subtle part.** The brief flagged the exact tension: doc.go documents *blocking* backpressure, but the current code gives **unbounded per-subscriber queues** with only the **central queue bounded (16)** (issue/PR #18020). The chapter gets this right in two places — the "Backpressure & the Pump" QuickCheck explanation and the "Tailscale's Real Bus" comment block both say: per-subscriber `DeliveredEvent` queues are now **unbounded** (cites #18020), the central queue is **bounded at 16**, and doc.go still documents the blocking model but marks it **"provisional and subject to change."** I confirmed all of this against the live `main` source. No defect on the landmine.
 

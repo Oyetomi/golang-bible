@@ -9,18 +9,12 @@
 import fs from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
-import matter from "gray-matter";
+import matter from "../lib/frontmatter.mjs";
 
 const here = path.dirname(fileURLToPath(import.meta.url));
 const contentDir = path.join(here, "..", "content");
 
-const { compile } = await import(
-  path.join(
-    here,
-    "..",
-    "node_modules/.pnpm/@mdx-js+mdx@3.1.1/node_modules/@mdx-js/mdx/index.js"
-  )
-);
+const { compile } = await import("@mdx-js/mdx");
 const remarkGfm = (await import("remark-gfm")).default;
 const rehypeSlug = (await import("rehype-slug")).default;
 

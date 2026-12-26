@@ -16,6 +16,15 @@ At **Meridian Exchange**, our matching engine processes millions of limit orders
 
 You think Go can't compete with C++ or Rust in sub-microsecond trading? That's what amateurs say when they don't know how to control the machine. When you eliminate heap allocations entirely, pin your data structures to 64-byte CPU cache lines, swap mutex-locked channels for lock-free LMAX-style ring buffers, and batch allocations into scoped memory arenas, **Go transforms into an ultra-low-latency beast**. Today, you're learning how the top 0.1% write Go when nanoseconds are measured in dollars.
 
+Six stops. If you get lost, come back here:
+
+1. **The Latency War & GC Tax.** Why p50 is vanity, and why an allocation on the hot path becomes a tail-latency bill.
+2. **Zero-Copy Byte Manipulation.** Parse a market feed in place instead of copying every field onto the heap.
+3. **Cache Lines & False Sharing.** Two independent counters, one 64-byte line, and a coherence protocol that punishes both.
+4. **Lock-Free Ring Buffers.** Replace channel locks and per-item cursor traffic with one batched publish.
+5. **Memory Arenas & Bump Allocators.** Allocate by moving an offset, then release a whole transaction in one store.
+6. **The Meridian HFT Engine.** Assemble the four pillars into one ingest-to-journal architecture.
+
 </HeroCard>
 
 <Narrator>
@@ -23,6 +32,10 @@ Anyone can write Go that handles ten thousand requests a second. Today we write 
 </Narrator>
 
 <ChapterTabs tabs={["The Latency War & GC Tax", "Zero-Copy Byte Manipulation", "Cache Lines & False Sharing", "Lock-Free Ring Buffers", "Memory Arenas & Bump Allocators", "The Meridian HFT Engine"]} />
+
+<Callout kind="note" title="What you need first">
+Read **Performance Engineering** first. You should already be able to run a benchmark with `go test -bench` and read `ns/op` and `allocs/op`, and you should know what `sync/atomic` does. This chapter also leans on struct layout and `unsafe.Pointer`; if fields, padding, and addresses are still fuzzy, read **Data Semantics & Data-Oriented Design** first. You do not need trading experience — the order-book examples are explained as they appear.
+</Callout>
 
 <SpacedRecall
   role={"operator"}
@@ -74,10 +87,12 @@ func main() {
 
 ## The Latency War & GC Tax
 
+*Stop 1 of 6.*
+
 In standard backend microservices, average response time (p50) is all people brag about. In financial systems and high-frequency trading (HFT), **p50 is a vanity metric; p99 and p99.99 tail latency decide survival**.
 
 <Define term="Zero-Allocation Design">
-**Zero-allocation design** is a systems programming practice where the hot path (the critical execution loop) makes **zero calls to the runtime heap allocator (`runtime.newobject` / `runtime.makeslice`)**. All memory is pre-allocated at startup, recycled via ring buffers, or scoped to memory arenas. This completely starves the Garbage Collector: with no new heap objects created, GC mark cycles never trigger, and mark-assist pauses drop to zero.
+**Zero-allocation design** is a systems programming practice where the hot path (the critical execution loop) makes **zero calls to the runtime heap allocator (`runtime.newobject` / `runtime.makeslice`)**. All memory is pre-allocated at startup, recycled via ring buffers, or scoped to memory arenas. This starves the Garbage Collector on that path: with no new hot-path heap objects to scan, mark-assist pauses stop appearing in the latency profile.
 </Define>
 
 Let's look at why memory allocations destroy low-latency guarantees:
@@ -89,8 +104,13 @@ Let's look at why memory allocations destroy low-latency guarantees:
     { id: "engine", label: "Matching Core", role: "operator" },
     { id: "gc", label: "Go Runtime GC", role: "guard" }
   ]}
-  rows={2}
+  rows={3}
   cols={3}
+  cells={[
+    { id: "A1", state: "idle", label: "" }, { id: "A2", state: "idle", label: "" }, { id: "A3", state: "idle", label: "" },
+    { id: "B1", state: "idle", label: "" }, { id: "B2", state: "idle", label: "" }, { id: "B3", state: "idle", label: "" },
+    { id: "C1", state: "idle", label: "" }, { id: "C2", state: "idle", label: "" }, { id: "C3", state: "idle", label: "" }
+  ]}
   frames={[
     {
       caption: "Normal operation: 50,000 orders/sec stream in. Each order allocates a small struct and a parsed symbol string on the heap. Heap pressure mounts silently.",
@@ -125,6 +145,45 @@ Let's look at why memory allocations destroy low-latency guarantees:
 
 ### Measuring Allocations
 
+<Define term="Escape Analysis">
+**Escape analysis** is the compiler pass that decides whether a value can live on the goroutine's stack or must move to the heap because a pointer to it outlives the function. A value that "escapes" is heap-allocated, where the garbage collector must track it.
+</Define>
+
+<RuntimeStage
+  title="One order, two paths: allocating versus in-place"
+  kicker="hot path · allocations marked"
+  zones={[
+    { id: "ingest", label: "ingress buffer", sub: "reused frame, one read", x: 16, y: 32, w: 158, h: 158, kind: "queue" },
+    { id: "parser", label: "zero-copy parser", sub: "slice fields in place", x: 198, y: 32, w: 166, h: 158, kind: "cpu" },
+    { id: "slot", label: "reused buffer", sub: "ring slot or arena", x: 388, y: 32, w: 166, h: 158, kind: "cpu" },
+    { id: "resp", label: "response buffer", sub: "pre-allocated ack", x: 578, y: 32, w: 166, h: 158, kind: "exit" },
+    { id: "heap", label: "heap + GC", sub: "every allocation becomes work", x: 198, y: 244, w: 356, h: 160, kind: "wait" }
+  ]}
+  actors={[
+    { id: "frame", label: "FIX frame", kind: "value" },
+    { id: "order", label: "parsed Order", kind: "value" },
+    { id: "ack", label: "ack bytes", kind: "value" },
+    { id: "copy", label: "string copy", kind: "value" },
+    { id: "split", label: "split slice", kind: "value" },
+    { id: "escaped", label: "escaped Order", kind: "value" }
+  ]}
+  events={[
+    { at: 0, id: "frame", to: "ingest", state: "value", clock: "ingest", note: "A market-data frame arrives in a reusable read buffer, and the read itself allocates nothing.", beat: "problem" },
+    { at: 1.2, id: "frame", to: "parser", state: "value", note: "The naïve parser starts with string(raw), copying the whole frame onto the heap just to split it.", beat: "problem", hot: ["heap"] },
+    { at: 1.6, id: "copy", to: "heap", state: "value", note: "That conversion is the first allocation, and it becomes garbage the moment the order is matched.", beat: "problem", hot: ["heap"] },
+    { at: 2.2, id: "split", to: "heap", state: "value", note: "strings.Split adds a slice of fields on top, so now the hot path is feeding the collector.", beat: "problem", hot: ["heap"] },
+    { at: 3.0, id: "escaped", to: "heap", state: "value", note: "Returning &Order moves the order itself to the heap, where the GC must trace it on every cycle.", beat: "problem", hot: ["heap"] },
+    { at: 4.0, id: "copy", to: "", state: "value", hot: [], note: "The zero-allocation path keeps the frame where it is and parses each field in place.", beat: "solution" },
+    { at: 4.1, id: "split", to: "", state: "value" },
+    { at: 4.2, id: "escaped", to: "", state: "value", note: "No escaped order: the parser writes into a pre-allocated slot that is reused for the next order.", beat: "solution" },
+    { at: 5.0, id: "order", to: "parser", state: "value" },
+    { at: 5.2, id: "order", to: "slot", state: "value", note: "The matched order lives in the slot, so matching reads memory the program already owns.", beat: "solution" },
+    { at: 6.2, id: "ack", to: "resp", state: "value", note: "The ack is serialized into a pre-allocated response buffer and written straight to the socket.", beat: "solution" },
+    { at: 6.8, id: "ack", to: "resp", state: "done", note: "Heap allocations on this path are zero, so this path adds no new work to the next GC cycle.", beat: "solution" }
+  ]}
+  caption="Mark the allocations: a string copy, a split slice and an escaped order all land on the heap. Parse in place, write into a reused slot and serialize into a reused response buffer instead."
+/>
+
 To hunt down heap escapes, you must use `-gcflags="-m -m"` to inspect compiler escape analysis and `testing.B.ReportAllocs()` inside benchmarks.
 
 <BeforeAfter
@@ -152,14 +211,16 @@ func ParseOrderFast(raw []byte, out *Order) error {
 />
 
 <Callout kind="pro" title="Green Tea GC & testing.B.Loop">
-Since Go 1.26 the runtime defaults to the **Green Tea GC**, which scans small objects page by page for better memory locality. For benchmarks, use `for b.Loop()` (Go 1.24) instead of `for i := 0; i < b.N; i++`: setup before the loop is excluded from the timing automatically, and the compiler is prevented from optimizing away the calls you are trying to measure.
+Since Go 1.26 the runtime defaults to the **Green Tea GC**, which scans small objects page by page for better memory locality. For single-goroutine benchmarks, use `for b.Loop()` (Go 1.24) instead of `for i := 0; i < b.N; i++` so setup before the loop is excluded from timing automatically and calls aren't optimized away. (Multi-goroutine producer/consumer benchmarks still loop over `b.N` so worker goroutines execute the exact same count.)
 </Callout>
 
 ---
 
 ## Zero-Copy Byte Manipulation
 
-High-frequency market feeds (such as NASDAQ ITCH, CME MDP 3.0, or Meridian FIX) transmit binary or ASCII-delimited packets over UDP multicast or TCP.
+*Stop 2 of 6.*
+
+High-frequency market feeds (such as NASDAQ ITCH, CME MDP 3.0, or Meridian's Financial Information eXchange, FIX) transmit binary or ASCII-delimited packets over UDP multicast or TCP.
 
 Converting `[]byte` to `string` normally copies the entire byte array to new heap-allocated memory because Go strings are immutable, whereas slices are mutable. If you convert thousands of incoming message fields to `string`, you swamp the allocator.
 
@@ -222,6 +283,9 @@ func FastAtoiZeroAlloc(b []byte) (int64, error) {
 	if b[0] == '-' {
 		neg = true
 		i++
+		if i == len(b) {
+			return 0, errors.New("missing digits")
+		}
 	}
 	for ; i < len(b); i++ {
 		c := b[i]
@@ -295,10 +359,16 @@ This is why it belongs to profiling rather than to design. It never shows up in 
 
 ## Cache Lines & False Sharing
 
-CPUs don't read single bytes from RAM. Modern CPUs (x86-64 and ARM64) fetch memory in chunks of **64 bytes**, called a **Cache Line**.
+*Stop 3 of 6.*
+
+<Define term="Cache Line">
+A **cache line** is the fixed-size block — 64 bytes on x86-64 (L1D/L2) and ARM64 L1D, or 128 bytes for shared L2 coherency on Apple Silicon (`darwin/arm64`, where Go sets `cpu.CacheLinePadSize = 128`) — that CPU cores synchronize between memory and caches. Cores do not invalidate individual variables; they invalidate whole coherency lines.
+</Define>
+
+CPUs don't read single bytes from RAM. x86-64 fetches memory in chunks of **64 bytes**, while Apple Silicon (`darwin/arm64`) synchronizes **128-byte** L2 coherency lines (`internal/cpu.CacheLinePadSize`), called a **Cache Line**.
 
 <Define term="False Sharing">
-**False sharing** occurs when two distinct goroutines running on separate CPU cores read and write to independent variables that happen to reside within the **same 64-byte CPU cache line**. Even though the variables are logically independent, the hardware cache coherency protocol (such as MESI/MOESI) invalidates the entire cache line across all cores on every write, degrading performance by up to 50x.
+**False sharing** occurs when two distinct goroutines running on separate CPU cores read and write to independent variables that happen to reside within the **same CPU cache coherency line** (64 bytes on x86-64; 128 bytes on Apple Silicon L2). Even though the variables are logically independent, the hardware cache coherency protocol (such as MESI/MOESI) invalidates the entire cache line across all cores on every write, multiplying the cost of each increment (measured below).
 </Define>
 
 <ExecTimeline
@@ -321,16 +391,16 @@ CPUs don't read single bytes from RAM. Modern CPUs (x86-64 and ARM64) fetch memo
 
 ### Preventing False Sharing with Cache Line Padding
 
-To prevent false sharing, every hot concurrent atomic variable or sequence cursor MUST occupy its own dedicated 64-byte cache line.
+To prevent false sharing across both x86-64 (64-byte lines) and Apple Silicon ARM64 (`cpu.CacheLinePadSize = 128`), pad every hot concurrent atomic variable or sequence cursor to its own 128-byte coherency boundary (64 bytes minimum on x86-64).
 
 ```go
-// ❌ Catastrophic: Head and Tail share the same 64-byte cache line
+// BROKEN: Head and Tail share the same 64-byte cache line
 type UnpaddedCursor struct {
 	Head uint64 // 8 bytes
 	Tail uint64 // 8 bytes -> Sits in same 64-byte line!
 }
 
-// ✅ Correct: Padded to guarantee independent 64-byte cache line isolation
+// CORRECT: Padded to guarantee independent 64-byte cache line isolation
 type PaddedCursor struct {
 	Value uint64   // 8 bytes
 	_     [56]byte // 56 bytes padding -> Exactly 64 bytes total
@@ -383,11 +453,11 @@ func main() {
 </GoPlayground>
 
 <ConceptGrid cols={2}>
-  <ConceptCard label="CPU Cache Lines (64 Bytes)">
-    Modern x86 and ARM CPU cores maintain L1/L2 caches with 64-byte lines. Atomic writes invalidate the full 64-byte line across all cores.
+  <ConceptCard label="CPU Cache Lines (64 / 128 Bytes)">
+    x86-64 and most ARM64 L1D caches use 64-byte lines, while Apple Silicon (and Go's `arm64` `CacheLinePadSize`) uses 128-byte L2 coherency lines. Atomic writes invalidate the full coherency line across cores.
   </ConceptCard>
   <ConceptCard label="Padded Structs">
-    Adding `_ [56]byte` or `_ [64]byte` padding forces the Go compiler to place atomic cursors on distinct cache lines, eliminating cache contention.
+    Adding `_ [56]byte` (for 64-byte lines) or `_ [120]byte` (for 128-byte lines) forces the Go compiler to place atomic cursors on distinct cache lines, eliminating cache contention.
   </ConceptCard>
   <Gotcha>
     ⚠ Beware of struct embedding or slice arrays! If you allocate a slice of unpadded structs `[]Cursor`, all elements will sit contiguously and false-share. Always pad the struct definition itself or use an array of padded elements.
@@ -401,11 +471,25 @@ func main() {
 
 ## Lock-Free Ring Buffers
 
+*Stop 4 of 6.*
+
 Why don't high-frequency trading engines use Go standard channels (`chan Order`)?
 
 A Go channel is a **`runtime.hchan`**: a ring buffer guarded by a runtime lock. Every send and receive takes that lock, and a goroutine that has to wait is parked by the scheduler (`gopark`) and woken later (`goready`). Measured on an Apple M1 with one producer and one consumer, passing one value at a time through a 1,024-slot buffered channel cost **33–77 ns per value** across seven runs (13–30 million a second; laptop benchmarks wobble). A padded lock-free ring passing one value at a time was no better, **50–99 ns**: every item still made both cores trade the cursor cache lines. What wins is **batching**: when the consumer reads the producer's cursor once and consumes everything up to it, and the producer publishes its cursor every 64 items, the same ring moved values at **1.1–1.4 ns each**, 30 to 70 times the channel.
 
 The benchmark, so you can run it on your own machine:
+
+<CodeWalk
+  title="Cache-line padding, lock-free SPSC ring, and Disruptor batching"
+  steps={[
+    { lines: "11-19", note: "ring isolates atomic head and tail cursors with 56-byte padding arrays so producer and consumer cores never invalidate each other's L1 cache line.", pose: "guard", role: "guard", state: "ok" },
+    { lines: "21-35", note: "BenchmarkChannelSPSC measures Go's runtime buffered channel baseline under contention.", pose: "run" },
+    { lines: "37-59", note: "BenchmarkRingSPSC replaces channel mutex locks with atomic Load/Store on power-of-two ring slots.", pose: "run" },
+    { lines: "61-77", note: "BenchmarkFalseSharing demonstrates cache-line bouncing directly: adjacent atomics stall both cores whereas 56-byte padding removes coherence traffic.", beat: "problem", pose: "blocked" },
+    { lines: "81-109", note: "BenchmarkRingSPSCBatched amortizes atomic writes by publishing the cursor every 64 items and caching the remote cursor locally.", beat: "solution", pose: "happy", state: "done" }
+  ]}
+  caption="Mechanical sympathy in Go: cache-line alignment and batched atomic publication remove synchronization bottlenecks."
+>
 
 ```go noverify title="hft/hft_test.go"
 package hft
@@ -519,6 +603,8 @@ func BenchmarkRingSPSCBatched(b *testing.B) {
 }
 ```
 
+</CodeWalk>
+
 ```text
 $ go test -bench . -cpu 4
 goos: darwin
@@ -536,7 +622,7 @@ One run is shown; the ranges above are from all the runs, which varied by up to 
 The **LMAX Disruptor pattern** solves this using a **pre-allocated circular ring buffer** with lock-free atomic sequence numbers.
 
 <Define term="LMAX Disruptor Ring Buffer">
-The **Disruptor** is a lock-free inter-thread messaging architecture designed by LMAX Exchange. It uses a fixed-size, power-of-two array of pre-allocated event objects. Producers and consumers coordinate purely through monotonic `atomic.Uint64` sequence counters and bitwise sequence masking `(seq & mask)`, eliminating locks, heap allocations, and scheduler contention to achieve **over 25 million ops/sec**.
+The **Disruptor** is a lock-free inter-thread messaging architecture designed by LMAX Exchange. It uses a fixed-size, power-of-two array of pre-allocated event objects. Producers and consumers coordinate purely through monotonic `atomic.Uint64` sequence counters and bitwise sequence masking `(seq & mask)`, eliminating locks, heap allocations, and scheduler contention.
 </Define>
 
 ### Power-of-Two Bitwise Masking
@@ -634,7 +720,7 @@ func (rb *SPSCRingBuffer) TryConsume(out *MarketOrder) bool {
 	tail := rb.tail.Load()
 	head := rb.head.Load()
 
-	if tail >= head {
+	if tail == head {
 		return false // Buffer empty
 	}
 
@@ -679,22 +765,36 @@ func main() {
 
 </GoPlayground>
 
+<QuickCheck
+  question={"A padded lock-free ring moved one value per cursor update at 50–99 ns per value, but the batched variant hit 1.1–1.4 ns. What changed?"}
+  options={[
+    "The batched ring moved the values themselves off the heap",
+    "The consumer loads the producer's cursor once and drains every item published up to it, so the cores trade cache lines once per batch instead of once per value",
+    "The batched ring removed the atomic operations from the fast path",
+    "The naive ring fell back to modulo indexing while the batched ring used a hash table"
+  ]}
+  answer={1}
+  explain={"Nothing in the data path got faster — the shared cache lines stopped bouncing. Publishing the producer's cursor every 64 items turns hundreds of coherence transactions per batch into a couple, which is why the batched ring stayed near 1 ns on every run."}
+/>
+
 ---
 
 ## Memory Arenas & Bump Allocators
+
+*Stop 5 of 6.*
 
 While ring buffers handle fixed event streams, what happens when a complex matching engine transaction requires variable dynamic data (e.g., building an order tree or trade audit logs)?
 
 Calling `new()` or `make()` during request processing invokes `runtime.mallocgc`, triggering size class lookups, mcache locks, and GC metadata tracking.
 
 <Define term="Memory Arena (Bump Allocator)">
-A **Memory Arena** (also called a **Region-Based Allocator** or **Bump Allocator**) is a large contiguous slice of pre-allocated memory. Allocating an object within an arena is as simple as adding the object's byte size to an integer offset (bumping the pointer). When the transaction or frame finishes, the arena is **reset to offset 0 in $O(1)$ time**, instantly recycling the entire memory chunk without freeing individual objects or involving the Garbage Collector.
+A **Memory Arena** (also called a **Region-Based Allocator** or **Bump Allocator**) is a large contiguous slice of pre-allocated memory. Allocating an object within an arena is as simple as adding the object's byte size to an integer offset (bumping the pointer). When the transaction or frame finishes, the arena is **reset to offset 0 in O(1) time**, instantly recycling the entire memory chunk without freeing individual objects or involving the Garbage Collector.
 </Define>
 
 <UnderTheHood title="Go Heap Allocator vs Arena Bump Allocator">
 Go's standard heap allocator is based on TCMalloc (Thread-Caching Malloc). When you allocate a struct:
 1. `runtime.newobject` inspects type metadata and size.
-2. It requests an open slot from the current `P`'s `mcache` span for that specific size class (67 size classes).
+2. It requests an open slot from the current `P`'s `mcache` span for that specific size class (67 small size classes, 8 B through 32 KiB, plus class 0 for large objects).
 3. If the span is full, it locks `mcentral` to fetch new spans.
 4. GC write barriers and mark bits are initialized.
 
@@ -704,7 +804,7 @@ MOVQ  arena_offset, %rax    // 1. Get current offset
 LEAQ  (%rax, %rdi), %rdx    // 2. Add requested bytes
 MOVQ  %rdx, arena_offset    // 3. Store new offset
 ```
-No size classes, no locks, no GC mark bits. Allocation takes under **1 nanosecond**.
+No size classes, no locks, no GC mark bits. Allocation is a handful of instructions.
 </UnderTheHood>
 
 Let's build and verify a zero-allocation transaction Arena:
@@ -735,7 +835,12 @@ func NewArena(size int) *Arena {
 }
 
 // Alloc reserves `size` bytes aligned to 8-byte boundaries.
+// SAFETY: Only store pointer-free value structs — []byte is marked noscan by Go's GC,
+// so any Go pointers stored inside raw bytes will NOT be traced by the collector.
 func (a *Arena) Alloc(size int) (unsafe.Pointer, error) {
+	if size <= 0 {
+		return nil, errors.New("allocation size must be positive")
+	}
 	// 8-byte memory alignment
 	alignedOff := (a.off + 7) &^ 7
 	if alignedOff+size > len(a.buf) {
@@ -789,9 +894,23 @@ func main() {
 
 </GoPlayground>
 
+<QuickCheck
+  question={"Why can a bump allocator recycle an entire transaction's memory by resetting one integer offset to zero?"}
+  options={[
+    "It runs a background sweep that frees the objects it finds",
+    "It relies on a scoped lifecycle — every object allocated since the last reset is dead at the same moment, so there is nothing to free individually",
+    "It marks the whole region as large-object memory so the garbage collector never scans it",
+    "It returns each object to a per-size-class free list before resetting"
+  ]}
+  answer={1}
+  explain={"That is the bargain arenas make: you give up per-object freeing, and in exchange allocation is a pointer bump and release is a single store. It only works when the lifecycle is scoped — a tick, a request, a transaction — so the whole region dies at once."}
+/>
+
 ---
 
 ## The Meridian HFT Engine
+
+*Stop 6 of 6.*
 
 Let's bring together all four pillars — **Zero-Copy Parsing**, **Cache Line Padding**, **Disruptor Ring Buffers**, and **Memory Arenas** — into Meridian's complete high-frequency matching engine architecture.
 
@@ -846,6 +965,7 @@ func ParseFixedPointPrice(raw []byte) (int64, error) {
 	var dollars int64
 	var cents int64
 	var sawDot bool
+	var sawDigit bool
 	var decimalDigits int
 
 	for i := 0; i < len(raw); i++ {
@@ -860,6 +980,7 @@ func ParseFixedPointPrice(raw []byte) (int64, error) {
 		if c < '0' || c > '9' {
 			return 0, errors.New("invalid character")
 		}
+		sawDigit = true
 
 		if !sawDot {
 			dollars = dollars*10 + int64(c-'0')
@@ -869,6 +990,9 @@ func ParseFixedPointPrice(raw []byte) (int64, error) {
 				decimalDigits++
 			}
 		}
+	}
+	if !sawDigit {
+		return 0, errors.New("no digits")
 	}
 
 	// Normalize decimals (e.g. "149.5" -> 14950 cents)
@@ -979,7 +1103,7 @@ func main() {
 }
 ```
 
-**Explanation**: Because binary addition in CPU registers wraps around modulo $2^{64}$, bitwise masking `(seq & mask)` produces continuous, seamless circular indexing even when monotonic counters overflow.
+**Explanation**: Because binary addition in CPU registers wraps around modulo 2⁶⁴, bitwise masking `(seq & mask)` produces continuous, seamless circular indexing even when monotonic counters overflow.
 </Solution>
 </Exercise>
 
@@ -1004,6 +1128,9 @@ type Arena struct {
 }
 
 func (a *Arena) Alloc(size int) unsafe.Pointer {
+	if size <= 0 {
+		return nil
+	}
 	aligned := (a.off + 7) &^ 7
 	if aligned+size > len(a.buf) {
 		return nil
@@ -1087,13 +1214,14 @@ func main() {
   hintCost={20}
   verify="self-check"
   expect="ALL CHECKS PASS"
-  objective="Meridian's low-latency order gateway is dropping packets during market open spikes. Two critical bugs exist: (1) Unpadded ring buffer cursors cause multi-core false sharing and CPU stalls, and (2) The incoming FIX message parser converts byte slices to strings, triggering heap allocations. Fix both: pad the RingBuffer cursors to 64-byte boundaries and implement a zero-allocation byte parser."
+  objective="Meridian's low-latency order gateway is dropping packets during market open spikes. Two critical bugs exist: (1) Unpadded ring buffer cursors cause multi-core false sharing, and (2) ParseCents allocates a string on the heap and misparses single-decimal prices like '100.5'. Fix both: pad the RingBuffer cursors onto separate cache lines (>= 64 bytes on x86-64; >= 128 bytes for Apple Silicon L2) and implement a zero-allocation byte parser."
   starter={`package main
 
 import (
 	"errors"
 	"fmt"
 	"sync/atomic"
+	"testing"
 	"unsafe"
 )
 
@@ -1139,7 +1267,7 @@ func (rb *RingBuffer) Push(id uint64, price int64, symbol uint32) bool {
 func (rb *RingBuffer) Pop(out *OrderEvent) bool {
 	tail := rb.tail.Load()
 	head := rb.head.Load()
-	if tail >= head {
+	if tail == head {
 		return false
 	}
 	*out = rb.slots[tail&rb.mask]
@@ -1147,12 +1275,16 @@ func (rb *RingBuffer) Pop(out *OrderEvent) bool {
 	return true
 }
 
-// BUG 2: ParseCents parses ASCII "100.50" into cents.
-// FIX: Ensure fast zero-allocation parsing without errors.
+var lastParsedToken string
+
+// BUG 2: ParseCents copies b to an escaping string (heap alloc) and misparses "100.5" or "1.2.3".
+// FIX: Parse b directly in place with zero heap allocations, handle 1 or 2 decimal digits,
+// and reject malformed inputs (empty, non-digits, >1 dot, >2 decimal digits).
 func ParseCents(b []byte) (int64, error) {
 	if len(b) == 0 {
 		return 0, errors.New("empty")
 	}
+	lastParsedToken = string(b) // forces heap allocation until removed
 	var dollars, cents int64
 	var dot bool
 	for _, c := range b {
@@ -1183,19 +1315,23 @@ func main() {
 	diff := uintptr(tailOff) - uintptr(headOff)
 
 	if diff < 64 {
-		fmt.Printf("FAIL: RingBuffer head and tail cursors are only %d bytes apart (must be >= 64 bytes for cache line isolation)\n", diff)
+		fmt.Printf("FAIL: RingBuffer head and tail cursors are only %d bytes apart (must be >= 64 bytes for cache line isolation)\\n", diff)
 		allOK = false
 	} else {
-		fmt.Printf("PASS: RingBuffer cursors cache-line separated by %d bytes\n", diff)
+		fmt.Printf("PASS: RingBuffer cursors cache-line separated by %d bytes\\n", diff)
 	}
 
-	// Check 2: ParseCents correctness
-	parsed, err := ParseCents([]byte("499.95"))
-	if err != nil || parsed != 49995 {
-		fmt.Printf("FAIL: ParseCents failed, expected 49995, got %d (err=%v)\n", parsed, err)
+	// Check 2: ParseCents correctness and zero heap allocations
+	sample := []byte("499.95")
+	parsed, err := ParseCents(sample)
+	pHalf, errHalf := ParseCents([]byte("100.5"))
+	_, errMultiDot := ParseCents([]byte("1.2.3"))
+	allocs := testing.AllocsPerRun(200, func() { _, _ = ParseCents(sample) })
+	if err != nil || parsed != 49995 || errHalf != nil || pHalf != 10050 || errMultiDot == nil || allocs > 0 {
+		fmt.Printf("FAIL: ParseCents got 499.95->%d (err=%v), 100.5->%d (err=%v), 1.2.3 err=%v, allocs=%.0f\\n", parsed, err, pHalf, errHalf, errMultiDot, allocs)
 		allOK = false
 	} else {
-		fmt.Printf("PASS: Zero-alloc parser correct (49995 cents)\n", parsed)
+		fmt.Printf("PASS: Zero-alloc parser correct (%d cents, 0 allocs/call)\\n", parsed)
 	}
 
 	// Check 3: Functional RingBuffer FIFO ordering
@@ -1217,11 +1353,11 @@ func main() {
 		fmt.Println("ALL CHECKS PASS")
 	}
 }`}
-  verifier="Verifies that RingBuffer head and tail cursors are separated by at least 64 bytes in memory and that the zero-alloc ASCII parser produces exact fixed-point price values."
+  verifier="Verifies that RingBuffer head and tail cursors are separated by at least 64 bytes in memory and that ParseCents handles exact decimal prices and invalid inputs with zero heap allocations (testing.AllocsPerRun == 0)."
   hints={[
-    "In struct RingBuffer, add `_ [56]byte` padding right after `head atomic.Uint64` to force `tail` onto the next cache line.",
-    "Ensure `tail atomic.Uint64` is also followed by `_ [56]byte` padding so other struct fields don't share its cache line.",
-    "In ParseCents, handle two decimal places properly (e.g. `dollars*100 + cents`)."
+    "In struct RingBuffer, add _ [56]byte (or _ [120]byte for Apple Silicon L2) right after head atomic.Uint64 so tail lands on a separate cache line.",
+    "Ensure tail atomic.Uint64 is also followed by _ [56]byte padding so subsequent fields don't share its cache line.",
+    "In ParseCents, remove lastParsedToken = string(b), reject multiple dots or >2 fractional digits, and if fracDigits == 1, multiply cents by 10 so \"100.5\" becomes 10050."
   ]}
   flag="GO{zero_alloc_disruptor_cacheline_aligned}"
 >
@@ -1236,9 +1372,9 @@ The matching engine gateway was choking under multi-core contention and allocati
 
 - **Zero-Allocation Imperative**: In sub-microsecond HFT systems, heap allocations trigger GC mark-assist pauses and sweep stalls. Pre-allocating all memory on startup guarantees deterministic tail latency.
 - **Zero-Copy Byte Manipulation**: Use `unsafe.String` and `unsafe.SliceData` (Go 1.20+) to construct string headers without copying underlying byte slices. Parse binary and ASCII protocols directly from slices.
-- **Cache Line Padding (64 Bytes)**: Unpadded concurrent atomic variables residing in the same 64-byte line suffer from false sharing, causing hardware cache thrashing. Pad cursors with `_ [56]byte` to guarantee core isolation.
+- **Cache Line Padding (64 / 128 Bytes)**: Unpadded concurrent atomic variables residing in the same cache line (64 bytes on x86-64; 128 bytes on Apple Silicon L2) suffer from false sharing, causing hardware cache thrashing. Pad cursors with `_ [56]byte` (or `_ [120]byte` on ARM64/Apple Silicon) to guarantee core isolation.
 - **Lock-Free Disruptor Ring Buffers**: Replace mutex-heavy channels with power-of-two circular buffers. Use `(seq & mask)` bitwise indexing for single-cycle modulo operations and atomic sequence advancement.
-- **Memory Arenas (Bump Allocators)**: Replace fine-grained heap allocations with large pre-allocated memory slabs. Bump pointer allocation executes in under 1 nanosecond, and `Reset()` clears all transaction memory in $O(1)$ time without GC involvement.
+- **Memory Arenas (Bump Allocators)**: Replace fine-grained heap allocations with large pre-allocated memory slabs. Bump pointer allocation is a handful of instructions, and `Reset()` clears all transaction memory in O(1) time without GC involvement.
 
 </Recap>
 

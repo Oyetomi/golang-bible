@@ -3,6 +3,7 @@
 import { createElement, useEffect, useId, useMemo, useRef, useState } from "react";
 import { Gopher } from "@/components/course/Gopher";
 import { GOLINGS, type GolingExercise } from "@/components/course/golings-data";
+import { useMounted } from "@/lib/use-mounted";
 
 /* ════════════════════════════════════════════
    Golings — a rustlings-style track for Go, in
@@ -47,6 +48,7 @@ export function Golings({ exercises = GOLINGS }: { exercises?: GolingExercise[] 
   const [ran, setRan] = useState(false);
   const [justPassed, setJustPassed] = useState(false);
   const snippetRef = useRef<HTMLElement | null>(null);
+  const mounted = useMounted();
   const rawId = useId().replace(/[^a-zA-Z0-9_-]/g, "");
 
   const ex = exercises[idx];
@@ -95,7 +97,7 @@ export function Golings({ exercises = GOLINGS }: { exercises?: GolingExercise[] 
     };
     host.addEventListener("result", onResult as EventListener);
     return () => host.removeEventListener("result", onResult as EventListener);
-  }, [ex.id, ex.expect]);
+  }, [ex.id, ex.expect, mounted]);
 
   const go = (n: number) => {
     if (n < 0 || n >= exercises.length) return;
@@ -160,7 +162,7 @@ export function Golings({ exercises = GOLINGS }: { exercises?: GolingExercise[] 
             <code>{ex.code}</code>
           </pre>
           <div className="gol-snippet">
-            {createElement("codapi-snippet", {
+            {mounted && createElement("codapi-snippet", {
               ref: snippetRef,
               sandbox: "go",
               editor: "basic",

@@ -1,14 +1,51 @@
 #!/usr/bin/env node
-/* Validates the manifest and any authored chapter MDX against it.
- * Structural manifest problems are ERRORS (exit 1).
+/* Validates the manifest, any authored chapter MDX against it, and the chapter
+ * counts in README.md. Structural manifest problems are ERRORS (exit 1).
  * Missing files / missing sections are WARNINGS (so it passes pre-fan-out).
  *
  *   node scripts/validate-content.mjs
  */
 import fs from "node:fs";
 import path from "node:path";
+import vm from "node:vm";
 import { fileURLToPath } from "node:url";
-import matter from "gray-matter";
+import { createProcessor } from "@mdx-js/mdx";
+import remarkGfm from "remark-gfm";
+import matter from "../lib/frontmatter.mjs";
+
+const mdxProc = createProcessor({ remarkPlugins: [remarkGfm] });
+
+function jsxProp(node, name) {
+  const attr = node.attributes?.find((a) => a.type === "mdxJsxAttribute" && a.name === name);
+  if (!attr) return undefined;
+  if (typeof attr.value === "string") return attr.value;
+  if (attr.value?.type === "mdxJsxAttributeValueExpression") {
+    try {
+      return vm.runInNewContext("(" + attr.value.value + ")", {});
+    } catch {
+      return undefined;
+    }
+  }
+  return undefined;
+}
+
+function walkAst(node, visit) {
+  visit(node);
+  if (Array.isArray(node.children)) for (const child of node.children) walkAst(child, visit);
+}
+
+function parseWalkLines(spec) {
+  if (Array.isArray(spec)) return spec;
+  const out = [];
+  for (const part of String(spec ?? "").split(",")) {
+    const m = part.trim().match(/^(\d+)(?:-(\d+))?$/);
+    if (!m) continue;
+    const a = +m[1];
+    const b = m[2] ? +m[2] : a;
+    for (let i = a; i <= b; i++) out.push(i);
+  }
+  return out;
+}
 
 const here = path.dirname(fileURLToPath(import.meta.url));
 const contentDir = path.join(here, "..", "content");
@@ -28,6 +65,24 @@ for (const c of manifest) {
   bySlug.set(c.slug, c);
 }
 
+// Where each part lives in content/ and in the URL, in reading order. Keep the
+// keys in the same order as PART_ORDER in lib/manifest.ts.
+const PART_DIRS = new Map([
+  [1, "part-1"], ["redis", "track-redis"], [2, "part-2"], [3, "part-3"],
+  ["disputes", "track-disputes"], [4, "part-4"], ["appendix", "appendix"],
+]);
+const partRank = [...PART_DIRS.keys()];
+
+// "Previous" and "Next" follow the order of the manifest itself, and the sidebar
+// sorts by part and order. They must agree, or a reader is sent the wrong way.
+manifest.forEach((c, i) => {
+  const before = manifest[i - 1];
+  if (!before) return;
+  const step = partRank.indexOf(c.part) - partRank.indexOf(before.part) || c.order - before.order;
+  if (step <= 0) E(`${c.slug}: comes after ${before.slug} in the manifest, but before it in reading order`);
+  if (before.next !== null && before.next !== c.slug) E(`${before.slug}: next is "${before.next}", but "${c.slug}" follows it`);
+});
+
 const hrefs = new Set();
 const partOrder = new Set();
 for (const c of manifest) {
@@ -38,7 +93,11 @@ for (const c of manifest) {
   if (partOrder.has(k)) E(`duplicate part/order ${k} (${c.slug})`);
   partOrder.add(k);
 
-  const dir = c.part === "appendix" ? "appendix" : c.part === "redis" ? "track-redis" : `part-${c.part}`;
+  const dir = PART_DIRS.get(c.part);
+  if (!dir) {
+    E(`${c.slug}: unknown part "${c.part}"`);
+    continue;
+  }
 
   const expectHref = `/${dir}/${c.slug}`;
   if (c.href !== expectHref) E(`${c.slug}: href "${c.href}" should be "${expectHref}"`);
@@ -52,6 +111,26 @@ for (const c of manifest) {
   if (c.next !== null && !bySlug.has(c.next)) {
     E(`${c.slug}: next "${c.next}" not in manifest`);
   }
+}
+
+// ── The counts README.md states ───────────────────────
+const readme = fs.readFileSync(path.join(here, "..", "README.md"), "utf8");
+const inPart = (part) => manifest.filter((c) => c.part === part).length;
+const stated = [
+  ["the badge", /badge\/chapters-(\d+)-/, manifest.length],
+  ["the tracks heading", /^## The tracks \((\d+) chapters\)/m, manifest.length],
+  ["the Part 1 row", /^\| \*\*Part 1:.*\*\*(\d+)\*\* \|$/m, inPart(1)],
+  ["the Part 2 row", /^\| \*\*Part 2:.*\*\*(\d+)\*\* \|$/m, inPart(2)],
+  ["the Part 3 row", /^\| \*\*Part 3:.*\*\*(\d+)\*\* \|$/m, inPart(3)],
+  ["the Part 4 row", /^\| \*\*Part 4:.*\*\*(\d+)\*\* \|$/m, inPart(4)],
+  ["the Redis row", /^\| \*\*Build Your Own Redis\*\*.*\*\*(\d+)\*\* \|$/m, inPart("redis")],
+  ["the disputes row", /^\| \*\*Domain-Driven and Event-Driven Go\*\*.*\*\*(\d+)\*\* \|$/m, inPart("disputes")],
+  ["the specialist row", /^\| \*\*Specialist tracks\*\*.*\*\*(\d+)\*\* \|$/m, inPart("appendix")],
+];
+for (const [where, pattern, count] of stated) {
+  const found = readme.match(pattern)?.[1];
+  if (found === undefined) E(`README.md: can't find ${where}`);
+  else if (Number(found) !== count) E(`README.md: ${where} says ${found} chapters, the manifest has ${count}`);
 }
 
 // ── Authored content checks ───────────────────────────
@@ -113,6 +192,69 @@ for (const c of manifest) {
     if (dead.length) {
       W(`${c.path}: ${dead.length} ChapterTabs label(s) match no heading — ${dead.join(", ")}`);
     }
+  }
+
+  // Structural checks on interactive animation/walkthrough MDX components:
+  // undefined <Scene> cell IDs, overlong >7-step <ExecTimeline>s, and out-of-bounds <CodeWalk> line ranges.
+  try {
+    const ast = mdxProc.parse(body);
+    walkAst(ast, (node) => {
+      if (node.type !== "mdxJsxFlowElement" && node.type !== "mdxJsxTextElement") return;
+      const line = node.position?.start?.line ?? "?";
+      if (node.name === "Scene") {
+        const rows = jsxProp(node, "rows");
+        const cols = jsxProp(node, "cols");
+        const baseCells = jsxProp(node, "cells") ?? [];
+        const frames = jsxProp(node, "frames") ?? [];
+        const defined = new Set();
+        if (typeof rows === "number" && typeof cols === "number") {
+          for (let i = 0; i < rows * cols; i++) {
+            defined.add(`${String.fromCharCode(65 + Math.floor(i / cols))}${(i % cols) + 1}`);
+          }
+        } else if (Array.isArray(baseCells)) {
+          for (const cell of baseCells) if (cell?.id) defined.add(cell.id);
+        }
+        const bad = new Set();
+        if (Array.isArray(frames)) {
+          for (const frame of frames) {
+            for (const fc of frame?.cells ?? []) {
+              if (fc?.id && !defined.has(fc.id)) bad.add(fc.id);
+            }
+          }
+        }
+        if (bad.size > 0) {
+          E(`${c.path}:${line}: <Scene> references undefined cell id(s): ${[...bad].join(", ")}`);
+        }
+      } else if (node.name === "ExecTimeline") {
+        const steps = jsxProp(node, "steps");
+        if (Array.isArray(steps) && steps.length > 7) {
+          E(`${c.path}:${line}: <ExecTimeline> has ${steps.length} steps (max 7)`);
+        }
+      } else if (node.name === "CodeWalk") {
+        const codes = [];
+        walkAst(node, (child) => {
+          if (child.type === "code" && typeof child.value === "string") codes.push(child.value);
+        });
+        const totalLines = codes.reduce((sum, code) => sum + code.replace(/^\n+|\n+$/g, "").split("\n").length, 0);
+        const steps = jsxProp(node, "steps") ?? [];
+        if (Array.isArray(steps)) {
+          for (const s of steps) {
+            const nums = parseWalkLines(s?.lines);
+            if (!nums.length) {
+              E(`${c.path}:${line}: <CodeWalk> step has empty/invalid lines "${s?.lines}"`);
+              continue;
+            }
+            const min = Math.min(...nums);
+            const max = Math.max(...nums);
+            if (min < 1 || max > totalLines) {
+              E(`${c.path}:${line}: <CodeWalk> lines "${s?.lines}" out of bounds [1..${totalLines}]`);
+            }
+          }
+        }
+      }
+    });
+  } catch (err) {
+    W(`${c.path}: AST inspection skipped (${err?.message || "parse error"})`);
   }
 }
 

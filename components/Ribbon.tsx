@@ -108,7 +108,7 @@ export function Ribbon() {
       />
       <div className="ribbon-tools">
         <button className="ribbon-tool" onClick={plant} title={here ? "Move ribbon to this spot" : "Place your ribbon here"}>
-          🔖
+          Pin
         </button>
         {ribbon && (
           <button className="ribbon-tool" onClick={lift} title="Remove your ribbon">
@@ -118,7 +118,7 @@ export function Ribbon() {
       </div>
       {flash && (
         <div className="ribbon-toast">
-          {flash === "placed" ? "🔖 Ribbon placed" : "Ribbon removed"}
+          {flash === "placed" ? "Ribbon placed" : "Ribbon removed"}
         </div>
       )}
     </div>

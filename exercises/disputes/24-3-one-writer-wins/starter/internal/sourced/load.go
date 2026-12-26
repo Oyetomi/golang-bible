@@ -1,0 +1,63 @@
+package sourced
+
+import (
+	"context"
+	"fmt"
+	"time"
+
+	"github.com/jackc/pgx/v5"
+)
+
+// A Recorded event has its place in the list, and says who caused it and when.
+type Recorded struct {
+	Version int
+	At      time.Time
+	Who     string
+	Event   Event
+}
+
+// Load rebuilds a dispute from its events. Its Version is 0 when nobody has opened
+// a dispute with this id.
+func (s *Store) Load(ctx context.Context, id ID) (Dispute, error) {
+	all, err := s.after(ctx, id, 0)
+	if err != nil {
+		return Dispute{}, err
+	}
+	var d Dispute
+	for _, r := range all {
+		d = Apply(d, r.Event)
+	}
+	return d, nil
+}
+
+// History returns everything that has happened to a dispute.
+func (s *Store) History(ctx context.Context, id ID) ([]Recorded, error) {
+	return s.after(ctx, id, 0)
+}
+
+// after returns the events that come later than version.
+func (s *Store) after(ctx context.Context, id ID, version int) ([]Recorded, error) {
+	rows, _ := s.pool.Query(ctx, `
+		SELECT version, at, who, name, form, data FROM dispute_events
+		WHERE dispute_id = $1 AND version > $2
+		ORDER BY version`, id, version)
+	found, err := pgx.CollectRows(rows, func(row pgx.CollectableRow) (Recorded, error) { // this also returns the error of Query
+		var (
+			r    Recorded
+			name string
+			form int
+			data []byte
+		)
+		if err := row.Scan(&r.Version, &r.At, &r.Who, &name, &form, &data); err != nil {
+			return r, err
+		}
+		r.At = r.At.UTC()
+		var err error
+		r.Event, err = decode(name, form, data, r.At)
+		return r, err
+	})
+	if err != nil {
+		return nil, fmt.Errorf("the events of %s: %w", id, err)
+	}
+	return found, nil
+}

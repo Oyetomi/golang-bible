@@ -74,13 +74,17 @@ the new primary has 10 bookings; row B: 0`}
 
 ## The lab bench
 
-Two Postgres 17 containers on a Docker network: `pg-primary` and `pg-replica`, the replica created from the primary with `pg_basebackup` and streaming its WAL. The cinema's `bookings` table (movie, seat, customer, booked_at). For stop 6, three Redis 8.10 containers, each behind its own Toxiproxy proxy so a node can be cut off. The experiments are Go programs in one module, `repl`.
+Two Postgres 17 containers on a Docker network: `pg-primary` and `pg-replica`, the replica created from the primary with `pg_basebackup` and streaming its write-ahead log (WAL). The cinema's `bookings` table (movie, seat, customer, booked_at). For stop 6, three Redis 8.10 containers, each behind its own Toxiproxy proxy (a small TCP proxy that can cut off or delay connections) so a node can be cut off. The experiments are Go programs in one module, `repl`.
 
 ## A Replica
 
 *Stop 1 of 6.*
 
 ### Step 1: how Postgres replicates
+
+<Define term="Primary and replica (leader and follower)">
+The **primary**, or leader, is the one server that accepts writes. A **replica**, or follower, is another server that receives those writes and applies them, keeping a copy it can serve reads from or be promoted from. Why it matters: every guarantee in this chapter is about the distance between the two, and about which one a given client happened to reach.
+</Define>
 
 Postgres writes every change to its **write-ahead log** (WAL) before changing the data files: that's what makes a committed transaction survive a crash. A **streaming replica** is a second server that receives the primary's WAL as it's written and **replays** it, so its data files follow the primary's. It can answer read-only queries while it does (`hot_standby`). Setting one up:
 
@@ -92,7 +96,7 @@ $ docker run --rm --network repl -v pgrepl:/var/lib/postgresql/data postgres:17 
 $ docker run -d --name pg-replica --network repl -v pgrepl:/var/lib/postgresql/data postgres:17
 ```
 
-`pg_basebackup` copies the primary's data files; `-R` writes the settings that make the copy start as a standby that connects back to the primary; `-S replica1` creates a **replication slot**, so the primary keeps any WAL the replica hasn't received yet. On the primary:
+`pg_basebackup` copies the primary's data files; `-R` writes the settings that make the copy start as a standby that connects back to the primary; `-C -S replica1` creates (`-C`) and uses (`-S`) a **replication slot**, so the primary keeps any WAL the replica hasn't received yet. On the primary:
 
 ```text
 $ psql primary -xc "SELECT client_addr, state, sync_state, write_lag, replay_lag FROM pg_stat_replication"
@@ -105,6 +109,20 @@ replay_lag  | 00:00:00.000281
 ```
 
 **async**: the primary commits without waiting for the replica. The lag, 0.28 ms, is on one machine with nothing else to do.
+
+<Define term="Replication lag">
+How far behind the primary a replica is, as time (`write_lag`, `replay_lag`) or as a distance in the WAL, between the primary's last commit and what the replica has received or replayed. Why it matters: it is never zero under asynchronous replication, and it is exactly the window in which a read from the replica returns the past.
+</Define>
+
+<UnderTheHood title="Inside the WAL: records, fsync and torn pages">
+
+Every change first becomes a **WAL record**: a header (the previous record's **LSN**, or log sequence number — its byte offset in the WAL stream — plus the transaction's id, the length, a CRC checksum that catches corruption, and the resource manager that knows how to replay it) followed by the data needed to redo the change. A record's own position in the stream *is* its LSN, and a commit is one more record. The chapter's read-your-writes bug follows: an LSN read inside the transaction points before its commit record, so a replica that has replayed up to it still shows nothing; only replaying the commit record makes the row visible.
+
+Durability is a flush, not a write. With the default `synchronous_commit=on`, Postgres writes the record, then calls `fsync` (flushing OS buffers to durable storage) on the WAL through the commit record's LSN before telling the client `COMMIT` succeeded — the measured 620 µs `local` row is mostly that flush. `off` replies before it (a crash can lose the last commits, never corrupt the data files); when `synchronous_standby_names` is set, `remote_write`, `on` and `remote_apply` additionally wait for a standby to write, flush and replay. WAL-first also protects the data files: a crash mid-page leaves a **torn page**, so after each checkpoint (when Postgres writes dirty data pages to disk and advances the recovery starting point) the first change to a page logs its full 8 KB image (`full_page_writes`, on by default) and replay can rebuild the page instead of trusting it.
+
+Streaming replication ships exactly this byte stream: the `walsender` sends from the position the replica last confirmed, `walreceiver` receives it, and the replica's startup process replays records in order. That physical coupling is why primary and replica must be the same major version and CPU/disk layout — logical replication instead decodes committed changes into row events (`pgoutput`) and can select tables and cross versions. The slot created by `-C -S replica1` is the promise to keep WAL the replica hasn't confirmed yet (preventing the primary from recycling WAL a lagging replica still needs, though an offline replica can let WAL fill the primary's disk unless bounded with `max_slot_wal_keep_size`).
+
+</UnderTheHood>
 
 ## Lag and Stale Reads
 
@@ -236,7 +254,7 @@ $ stale -n 200        # replica applying WAL as fast as it can
 Real replicas fall behind: a long query holds up replay, a burst of writes, a replica in another region. `recovery_min_apply_delay` makes a replica apply each commit a set time late, which reproduces that on purpose:
 
 ```text
-$ psql replica -c "ALTER SYSTEM SET recovery_min_apply_delay = '300ms'"; stale -n 50
+$ psql replica -c "ALTER SYSTEM SET recovery_min_apply_delay = '300ms'" -c "SELECT pg_reload_conf()"; stale -n 50
 50 bookings: 50 reads from the replica didn't show the booking just made (100%)
   time from commit to the read's answer: p50 360µs, p99 3.64ms
   time from commit until the replica showed it: p50 300.87ms, p99 304.18ms, max 305.97ms
@@ -353,15 +371,17 @@ Postgres can make a commit wait for the standby. With `synchronous_standby_names
 - **`on`**: the standby has flushed it to disk. A committed booking now survives losing the primary.
 - **`remote_apply`**: the standby has *applied* it, so a read there sees it.
 
+(Postgres also has a fifth level, `off`, which replies before even the primary flushes WAL to disk — omitted here because a local crash can drop confirmed bookings.)
+
 `synclat` books 100 seats at each level, with the replica still applying 300 ms late, and reads each from the replica straight away:
 
 ```text
 # replica applies WAL 300 ms late; synchronous_standby_names = '*'
-synchronous_  commit p50/p99 stale reads
-local         620µs  /15.49ms 100 of 100
-remote_write  570µs  /7.67ms  100 of 100
-on            710µs  /8.02ms  100 of 100
-remote_apply  305.86ms/313.77ms 0 of 100
+synchronous_commit  p50 / p99        stale reads
+local               620µs / 15.49ms  100 of 100
+remote_write        570µs / 7.67ms   100 of 100
+on                  710µs / 8.02ms   100 of 100
+remote_apply        305.86ms / 313.77ms  0 of 100
 ```
 
 `remote_write` and `on` cost almost nothing here (the standby is on the same machine; across regions they'd add a network round trip to every commit), and they make bookings **durable** on two machines, but they don't make the replica **current**: still 100 of 100 stale. Only `remote_apply` does, and it pays the whole apply delay, **306 ms**, on every commit.
@@ -408,6 +428,10 @@ With the synchronous standby stopped, a commit **waited 135 seconds**, and `stat
 
 ### Step 1: promote the replica
 
+<Define term="Failover" since="The Trouble with Distributed Systems (ch23)">
+Handing leadership to a replica when the primary is gone: the copy becomes the one that accepts writes. Why it matters: with asynchronous replication, promotion also decides that whatever the old primary committed and had not shipped is lost, and nothing in Postgres stops the old primary from coming back and accepting writes too.
+</Define>
+
 When the primary dies, a replica is **promoted**: it stops following and starts accepting writes. With asynchronous replication, anything the primary committed but hadn't sent is gone. `failover.sh` makes that happen deliberately:
 
 ```text
@@ -432,9 +456,9 @@ Read it in order. Ten bookings reached both servers. The replica lost contact, a
 
 ### Step 2: two primaries
 
-Then the old primary was restarted, and it came back **as a primary**: nothing told it that it had been replaced. Seat B1 belongs to `customer-11` there and to `newcomer-1` on the new primary, and the old one accepted a new booking (C1). This is **split brain**: two servers accepting writes for the same data, diverging with every write. Any client still pointed at the old primary (a stale DNS entry, a connection pool that reconnects to the old address) writes into a history that will be thrown away or has to be merged by hand.
+Then the old primary was restarted, and it came back **as a primary** (`pg_is_in_recovery()` returned `f`, meaning it isn't following another server): nothing told it that it had been replaced. Seat B1 belongs to `customer-11` there and to `newcomer-1` on the new primary, and the old one accepted a new booking (C1). This is **split brain**: two servers accepting writes for the same data, diverging with every write. Any client still pointed at the old primary (a stale DNS entry, a connection pool that reconnects to the old address) writes into a history that will be thrown away or has to be merged by hand.
 
-Preventing it takes more than Postgres itself: the failover tooling (Patroni, or a managed database's control plane) must **fence** the old primary, making sure it's stopped, or can't accept connections, before the new one takes writes, and clients must find the primary through something the failover updates. Chapter 23 builds fencing tokens; chapter 24, the consensus that decides who the leader is.
+Preventing it takes more than Postgres itself: the failover tooling (such as Patroni, an open-source Postgres failover manager, or a managed database's control plane) must **fence** the old primary, making sure it's stopped, or can't accept connections, before the new one takes writes, and clients must find the primary through something the failover updates. Chapter 23 builds fencing tokens; chapter 24, the consensus that decides who the leader is.
 
 <CinemaAnim
   title="Failover: ten bookings lost, then two primaries"
@@ -478,7 +502,11 @@ Preventing it takes more than Postgres itself: the failover tooling (Patroni, or
 
 ### Step 1: quorums
 
-Leader-based replication funnels every write through one server. **Leaderless** replication (Amazon's Dynamo, Cassandra, Riak) sends each write to all **N** copies and treats it as done when **W** acknowledge; each read asks the copies and uses the first **R** answers. If **R + W > N**, every read quorum overlaps every write quorum, so some copy in every read has the latest write. `quorum` is a small implementation over three independent Redis servers, each value carrying a **version vector** (which writer wrote how many times) so a read can tell newer from concurrent:
+<Define term="Quorum" since="Consistency & Consensus (ch24)">
+The number of copies that must answer before an operation counts: **W** acknowledgements for a write, **R** answers for a read, out of **N** copies. Why it matters: when R + W > N, every read set overlaps every write set, so at least one answer is current. That overlap is what replaces a leader.
+</Define>
+
+Leader-based replication funnels every write through one server. **Leaderless** replication (Amazon's Dynamo, Cassandra, Riak) sends each write to all **N** copies and treats it as done when **W** acknowledge; each read asks the copies and uses the first **R** answers. If **R + W > N**, every read quorum overlaps every write quorum, so some copy in every read has the latest completed write (assuming the same N nodes serve both — partial failed writes, concurrent writes, or **sloppy quorums** that route around outages onto fallback nodes can still produce stale or conflicting reads, so quorums alone are weaker than full linearizability). `quorum` is a small implementation over three independent Redis servers, each value carrying a **version vector** (which writer wrote how many times) so a read can tell newer from concurrent:
 
 A `Store` is just a list of independent Redis servers and a timeout for each call. None of them knows about the others; the quorum logic lives entirely in this client:
 
@@ -509,7 +537,7 @@ type Store struct {
 Each stored value is a `Version`: the value, a **version vector** (for each writer, how many writes it has made), and a wall-clock time. `descends(a, b)` asks whether `a` has seen everything `b` has: if so, `a` is at least as new. If neither descends from the other, the two were written **concurrently**, without either writer knowing about the other:
 
 ```go noverify title="repl/quorum/quorum.go · lines 23–41"
-// Version is one write: a value, the vector clock it was written with
+// Version is one write: a value, the version vector it was written with
 // (writer → count), and the writer's wall-clock time (for last-writer-wins).
 type Version struct {
 	Value string         `json:"value"`
@@ -663,11 +691,11 @@ last-writer-wins would keep "carol" and silently drop the other hold
 
 With **R=1** (R+W = N, no guaranteed overlap), **116 of 300 reads said nobody holds A7**: whenever node 3 answered first. With **R=2** (R+W > N), **0**: at least one of any two nodes has the hold, and the version vectors pick it.
 
-The first version of this experiment used `docker pause` to cut node 3 off, and saw **no** stale reads at all. The write to the paused node didn't fail: it sat in the connection's buffers, and was applied the moment the node resumed. The client had timed out and counted it as not acknowledged, but the write happened anyway. That's chapter 12's lost reply again, and the reason leaderless stores also need **read repair** and **anti-entropy** (writing newer versions back to stale nodes): "not acknowledged" doesn't mean "not written".
+The first version of this experiment used `docker pause` to cut node 3 off, and saw **no** stale reads at all. The write to the paused node didn't fail: it sat in the connection's buffers, and was applied the moment the node resumed. The client had timed out and counted it as not acknowledged, but the write happened anyway. That's chapter 12's lost reply again, and the reason leaderless stores also need **read repair** (writing newer versions back to stale nodes when a read spots them) and **anti-entropy** (a background process syncing keys nobody is reading): "not acknowledged" doesn't mean "not written".
 
 ### Step 3: concurrent writes
 
-Now a partition splits node 1 from nodes 2 and 3. Bob's server can reach only node 1; Carol's can reach 2 and 3. Both hold B4. Bob's W=2 write fails (only one node answered), so he retries with **W=1**, and it succeeds. After the partition heals, a read of all three returns **a conflict**: two versions, `bob {web-1:1}` and `carol {web-2:1}`, neither of which has seen the other. The version vectors *know* these are concurrent.
+Now a partition splits node 1 from nodes 2 and 3. Bob's server can reach only node 1; Carol's can reach 2 and 3. Both hold B4. Bob's W=2 write fails (only one node answered), so he retries with **W=1**, and it succeeds. After the partition heals, a read of all three returns **a conflict**: two concurrent versions (called **siblings**), `bob {web-1:1}` and `carol {web-2:1}`, neither of which has seen the other. The version vectors *know* these are concurrent.
 
 **Last-writer-wins** (keep the one with the later timestamp) would quietly keep Carol and drop Bob's hold; Cassandra does exactly that by default. A seat can't be held twice, so the cinema must choose, and tell the loser. And the real lesson is one step earlier: with **W=2 on both sides**, only one side of a partition can reach a majority, so only one of Bob and Carol can succeed. Dropping to W=1 bought availability during the partition and paid for it with a conflict.
 
@@ -900,18 +928,18 @@ func main() {
 	}
 
 	// Check 2: reducing replies.
-	alice1 := Version{"alice", Clock{"web-1": 1}}
-	alice2 := Version{"alice", Clock{"web-1": 2}}
-	bob := Version{"bob", Clock{"web-2": 1}}
+	alice1 := Version{"alice-hold", Clock{"web-1": 1}}
+	alice2 := Version{"alice-booked", Clock{"web-1": 2}}
+	bob := Version{"bob-hold", Clock{"web-2": 1}}
 	for _, tc := range []struct {
 		name string
 		in   []Version
 		want []string
 	}{
-		{"one node behind", []Version{alice1, alice2, alice2}, []string{"alice"}},
-		{"the same version twice", []Version{alice2, alice2}, []string{"alice"}},
-		{"concurrent writes", []Version{alice1, bob}, []string{"alice", "bob"}},
-		{"concurrent, and a stale copy", []Version{alice1, bob, alice2}, []string{"bob", "alice"}},
+		{"one node behind", []Version{alice1, alice2, alice2}, []string{"alice-booked"}},
+		{"the same version twice", []Version{alice2, alice2}, []string{"alice-booked"}},
+		{"concurrent writes", []Version{alice1, bob}, []string{"alice-hold", "bob-hold"}},
+		{"concurrent, and a stale copy", []Version{alice1, bob, alice2}, []string{"bob-hold", "alice-booked"}},
 	} {
 		got := latest(tc.in)
 		var vals []string
@@ -939,8 +967,8 @@ func main() {
 		fail("put W=2 with one slow node: %d acked, err=%v, took %v; want 2+, nil, well under 1s", acked, err, took.Round(time.Millisecond))
 	}
 
-	// Check 4: two of three down: W=2 must fail at once with ErrQuorum.
-	nodes = []Node{&memNode{data: map[string]Version{}}, &memNode{data: map[string]Version{}, down: true}, &memNode{data: map[string]Version{}, down: true}}
+	// Check 4: two of three down, one slow (1 s): W=2 must fail at once with ErrQuorum.
+	nodes = []Node{&memNode{data: map[string]Version{}, delay: time.Second}, &memNode{data: map[string]Version{}, down: true}, &memNode{data: map[string]Version{}, down: true}}
 	start = time.Now()
 	_, err = put(context.Background(), nodes, "seat:A7", alice1, 2)
 	if took := time.Since(start); !errors.Is(err, ErrQuorum) || took > 200*time.Millisecond {
@@ -951,10 +979,10 @@ func main() {
 		fmt.Println("ALL CHECKS PASS")
 	}
 }`}
-  verifier="Check 1: eight clock comparisons, including missing writers counting as 0 and a mixed case that's Concurrent. Check 2: reducing four sets of replies (a stale copy, duplicates, concurrent writes, both at once). Check 3: W=2 of 3 with one node taking 1 s must return in well under a second. Check 4: W=2 with two nodes down must return ErrQuorum at once. Prints ALL CHECKS PASS."
+  verifier="Check 1: eight clock comparisons, including missing writers counting as 0 and a mixed case that's Concurrent. Check 2: reducing four sets of replies (a stale copy, duplicates, concurrent writes, both at once). Check 3: W=2 of 3 with one node taking 1 s must return in well under a second. Check 4: W=2 with two nodes down and one slow must return ErrQuorum at once. Prints ALL CHECKS PASS."
   hints={[
     "compare: walk the union of both clocks' writers; note whether a is ahead anywhere and whether b is ahead anywhere. Both: Concurrent. Only a: After. Only b: Before. Neither: Equal. A missing key reads as 0 from a Go map already.",
-    "latest: keep a version unless some other version is After it (compare(v, o) == Before), and skip it if an Equal one is already kept.",
+    "latest: keep a version unless some other version is After it (compare(v.Clock, o.Clock) == Before), and skip it if an Equal one is already kept.",
     "put: start one goroutine per node writing into a buffered channel, then count results as they arrive: return at acked == w, and give up when failed > len(nodes) - w. The buffer lets the slow node's goroutine finish later without anyone waiting for it."
   ]}
   flag="GO{r_plus_w_greater_than_n}"

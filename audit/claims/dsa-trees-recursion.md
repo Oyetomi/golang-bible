@@ -30,3 +30,21 @@ TreeNode zero value `nil` = "no child" = base case — CORRECT per spec (zero va
 ## Tally
 WRONG: 0 · OUTDATED: 0 · UNVERIFIABLE: 0 · IMPRECISE: 2 (#8 already-correct O(h+k) flagged only for completeness; #10 "grow without bound" loaded phrasing) · CORRECT: ~24 spot-checked + all 10 flagged rows resolve CORRECT.
 Worst finding: none material. The most notable positive: the chapter ships the classic local-only BST-validation bug *as the lab's intentional defect* and teaches the correct bound-propagation fix — the one true landmine in this topic is handled correctly. Internals claims (2 KB stacks, contiguous-copying since 1.4, frame size, slices/math versions) all verify. Frontmatter unchanged: yes (report-only).
+
+
+## Proofread pass (2026-12-26)
+
+| Check | Result | Action |
+|---|---|---|
+| `$GOROOT/src/runtime/stack.go:78` (`stackMin = 2048`) | Verified on Go 1.27.4 | Confirmed "~2 KB" stack minimum accurate. |
+| Misplaced visuals between Stop 2 and Stop 3 (`<Scene title="BFS level-order traversal...">` sat at end of DFS Stop 2; `trace:inorder` sat inside BFS Stop 3) | Confirmed layout/topic mismatch | Moved `trace:inorder` into Stop 2 under `### Why in-order of a BST is sorted` and `<Scene>` into Stop 3 under `## BFS by Level`. |
+| `trace:inorder` node states in frames 7–14 (`node 2` reverted to `"hot"` after returning; nodes `4, 2, 6` left `"hot"` on final frame) | Confirmed visual bug | Fixed already-visited popped nodes to `"good"`. |
+| Audit #10 (`<UnderTheHood>` Stop 3 "heap-allocated BFS queues grow without bound") | Confirmed imprecise | Clarified queue is bounded by `O(w)` (widest level) and noted `queue = queue[1:]` backing-array retention. |
+| `deepTree` comment contradiction (line 1097 "n entries go on the heap-allocated stack slice" vs line 1123 "holds at most two entries") | Confirmed internal contradiction | Clarified `O(h)` in general and at most two entries on a right-only chain. |
+| `invertTree` comment ("on the way down") | Confirmed inaccurate | Assignment evaluates recursive calls first (post-order); updated comment. |
+| Exercise 3 recursive short-circuit claim ("can't short-circuit cleanly in Go without a panic or a `done` channel") | Confirmed false | Corrected to note a closure/flag skips remaining work while unwinding pending frames. |
+| Exercise 4 `lcaGeneral` & Stop 4 `lcaOfBST` preconditions | Confirmed missing assumption | Explicitly noted assumption that both target nodes/values exist in the tree. |
+| Lab Hint 1 Go syntax typo (`[](*TreeNode){root}`) | Confirmed typo | Fixed to `[]*TreeNode{root}`. |
+| `<Scoreboard>` typo (`Quick check — BFS right-subtree bound`) | Confirmed typo | Fixed to `Quick check — BST right-subtree bound`. |
+| `<CodeWalk>` line ranges (Stop 2 `13-20`, `22-29`, `31-38`, `43-61`, `78-85`) | Verified exact | None needed. |
+| `<Lab>` starter & solution | Tested on Go 1.27.4 | Starter fails 3 checks; solution prints `ALL CHECKS PASS`. |

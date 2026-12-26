@@ -126,7 +126,8 @@ export function AnimShell({
               <path d="M3 3v5h5" />
             </svg>
           </button>
-          <button className="anim-btn" onClick={onStep} aria-label="Step forward" title="Step forward">
+          <button type="button" className="anim-btn" disabled={cur === 0} onClick={() => onGo(Math.max(0, cur - 1))} aria-label="Step backward" title="Step backward">Back</button>
+          <button className="anim-btn" disabled={cur >= total - 1} onClick={onStep} aria-label="Step forward" title="Step forward">
             <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.2" strokeLinecap="round" strokeLinejoin="round">
               <polygon points="5 4 15 12 5 20 5 4" fill="currentColor" />
               <line x1="19" y1="5" x2="19" y2="19" />
@@ -595,7 +596,7 @@ export function LockAnim({
           {f.holder ? (
             <span className="lck-holder">
               <Gopher pose="run" state="active" size={46} role="guard" title={f.holder} />
-              <span className="lck-name">{f.holder} 🔑</span>
+              <span className="lck-name">{f.holder} [lock]</span>
             </span>
           ) : (
             <span className="lck-empty">unlocked</span>
@@ -1044,9 +1045,83 @@ export function GraphAnim({
 }) {
   const st = useStepper(frames.length, 1600);
   const f = frames[st.cur] ?? frames[0];
-  const pos = Object.fromEntries(nodes.map((n) => [n.id, n]));
+  const wrapRef = useRef<HTMLDivElement>(null);
+  const [boxW, setBoxW] = useState(460);
+
+  useEffect(() => {
+    const el = wrapRef.current;
+    if (!el) return;
+    const sync = (w: number) => {
+      if (w > 0) setBoxW(w);
+    };
+    sync(el.clientWidth);
+    const ro = new ResizeObserver(([entry]) => sync(entry.contentRect.width));
+    ro.observe(el);
+    return () => ro.disconnect();
+  }, []);
+
+  const VB_W = 460;
+  const scale = boxW > 0 ? boxW / VB_W : 1;
+  const narrow = boxW > 0 && boxW < 450;
+  const fs = narrow ? Math.max(12, Math.ceil((11.6 / Math.max(0.5, scale)) * 2) / 2) : 11;
+  const hasLong = nodes.some((n) => (n.label ?? n.id).length > 3);
+  const yScale = narrow ? (hasLong ? 1.38 : 1.16) : 1;
+  const topPad = narrow ? 8 : 0;
+  const radius = narrow ? (hasLong ? 17 : 19) : 15;
+
+  const coords = new Map<string, { x: number; y: number }>();
+  for (const n of nodes) {
+    coords.set(n.id, { x: n.x, y: topPad + n.y * yScale });
+  }
+
+  // Compute tag rects; on narrow screens clamp inside [4, 456] and stagger vertically on overlap.
+  type TagBox = { x: number; y: number; w: number; h: number; cx: number; stem: boolean };
+  const tags = new Map<string, TagBox>();
+  let maxBottom = height * yScale + topPad;
+
+  if (narrow) {
+    const charW = fs * 0.62;
+    const th = Math.ceil(fs * 1.25 + 6);
+    const placed: TagBox[] = [];
+    const ordered = [...nodes]
+      .filter((n) => (n.label ?? n.id).length > 3)
+      .sort((a, b) => coords.get(a.id)!.y - coords.get(b.id)!.y || a.x - b.x);
+    for (const n of ordered) {
+      const p = coords.get(n.id)!;
+      const label = n.label ?? n.id;
+      const tw = Math.min(VB_W - 8, Math.ceil(label.length * charW + 14));
+      const tx = Math.max(4, Math.min(VB_W - 4 - tw, p.x - tw / 2));
+      let ty = p.y + radius + 5;
+      let stem = false;
+      for (let guard = 0; guard < 12; guard++) {
+        const hit = placed.find(
+          (o) => tx < o.x + o.w + 4 && tx + tw + 4 > o.x && ty < o.y + o.h + 4 && ty + th + 4 > o.y,
+        );
+        if (!hit) break;
+        ty = hit.y + hit.h + 5;
+        stem = true;
+      }
+      const tb: TagBox = { x: tx, y: ty, w: tw, h: th, cx: tx + tw / 2, stem };
+      placed.push(tb);
+      tags.set(n.id, tb);
+      if (ty + th + 8 > maxBottom) maxBottom = ty + th + 8;
+    }
+    for (const p of coords.values()) {
+      if (p.y + radius + 8 > maxBottom) maxBottom = p.y + radius + 8;
+    }
+  } else {
+    for (const n of nodes) {
+      const label = n.label ?? n.id;
+      if (label.length <= 3) continue;
+      const tw = label.length * 7.6 + 12;
+      tags.set(n.id, { x: n.x - tw / 2, y: n.y + 18, w: tw, h: 18, cx: n.x, stem: false });
+    }
+  }
+
+  const vbH = narrow ? Math.ceil(maxBottom) : height;
   const lit = new Set(f.edges ?? []);
-  const at = f.at ? pos[f.at] : null;
+  const atPos = f.at ? coords.get(f.at) ?? null : null;
+
   return (
     <AnimShell
       title={title}
@@ -1064,68 +1139,90 @@ export function GraphAnim({
       onGo={st.go}
       caption={caption}
     >
-      <div className="grf">
-        <svg className="grf-svg" viewBox={`0 0 460 ${height}`}>
+      <div
+        className={`grf ${narrow ? "grf-narrow" : ""}`}
+        ref={wrapRef}
+        style={narrow ? ({ "--grf-fs": `${fs}px` } as CSSProperties) : undefined}
+      >
+        <svg className="grf-svg" viewBox={`0 0 ${VB_W} ${vbH}`}>
           {nodes.flatMap(
             (n) =>
-              n.to?.map((t) => (
-                <line
-                  key={`${n.id}-${t}`}
-                  x1={n.x}
-                  y1={n.y}
-                  x2={pos[t]?.x}
-                  y2={pos[t]?.y}
-                  className={`grf-edge ${
-                    lit.has(`${n.id}-${t}`) || lit.has(`${t}-${n.id}`) ? "lit" : ""
-                  }`}
-                />
-              )) ?? []
+              n.to?.map((t) => {
+                const a = coords.get(n.id);
+                const b = coords.get(t);
+                if (!a || !b) return null;
+                return (
+                  <line
+                    key={`${n.id}-${t}`}
+                    x1={a.x}
+                    y1={a.y}
+                    x2={b.x}
+                    y2={b.y}
+                    className={`grf-edge ${
+                      lit.has(`${n.id}-${t}`) || lit.has(`${t}-${n.id}`) ? "lit" : ""
+                    }`}
+                  />
+                );
+              }) ?? []
           )}
           {nodes.map((n) => {
+            const p = coords.get(n.id)!;
             const s = f.nodes[n.id] ?? "idle";
             const label = n.label ?? n.id;
             const isShort = label.length <= 3;
+            const tb = tags.get(n.id);
+            const textDy = narrow ? Math.round(fs * 0.35) : 4;
             return (
               <g key={n.id} className={`grf-node grf-${s}`}>
-                <circle cx={n.x} cy={n.y} r="15" />
+                {tb?.stem && (
+                  <line x1={p.x} y1={p.y + radius} x2={p.x} y2={tb.y} className="grf-stem" />
+                )}
+                <circle cx={p.x} cy={p.y} r={radius} />
                 {isShort ? (
-                  <text x={n.x} y={n.y + 4} textAnchor="middle" className="grf-node-text">
+                  <text x={p.x} y={p.y + textDy} textAnchor="middle" className="grf-node-text">
                     {label}
                   </text>
                 ) : (
                   <>
-                    {/* The full name is in the tag below; inside the 15px circle only a
+                    {/* The full name is in the tag below; inside the circle only a
                         short id fits. Longer ids got clipped ("domain" → "omai"). */}
                     {n.id.length <= 3 ? (
-                      <text x={n.x} y={n.y + 4} textAnchor="middle" className="grf-node-id">
+                      <text x={p.x} y={p.y + textDy} textAnchor="middle" className="grf-node-id">
                         {n.id}
                       </text>
                     ) : (
-                      <circle cx={n.x} cy={n.y} r="4" className="grf-node-dot" />
+                      <circle cx={p.x} cy={p.y} r="4" className="grf-node-dot" />
                     )}
-                    <g className="grf-tag">
-                      <rect
-                        x={n.x - label.length * 3.8 - 6}
-                        y={n.y + 18}
-                        width={label.length * 7.6 + 12}
-                        height="18"
-                        rx="4"
-                        className="grf-tag-bg"
-                      />
-                      <text x={n.x} y={n.y + 31} textAnchor="middle" className="grf-tag-text">
-                        {label}
-                      </text>
-                    </g>
+                    {tb && (
+                      <g className="grf-tag">
+                        <rect
+                          x={tb.x}
+                          y={tb.y}
+                          width={tb.w}
+                          height={tb.h}
+                          rx="4"
+                          className="grf-tag-bg"
+                        />
+                        <text
+                          x={tb.cx}
+                          y={tb.y + tb.h / 2 + (narrow ? fs * 0.34 : 4)}
+                          textAnchor="middle"
+                          className="grf-tag-text"
+                        >
+                          {label}
+                        </text>
+                      </g>
+                    )}
                   </>
                 )}
               </g>
             );
           })}
         </svg>
-        {at && (
+        {atPos && (
           <span
             className="grf-walker"
-            style={{ left: `${(at.x / 460) * 100}%`, top: `${(at.y / height) * 100}%` } as CSSProperties}
+            style={{ left: `${(atPos.x / VB_W) * 100}%`, top: `${(atPos.y / vbH) * 100}%` } as CSSProperties}
           >
             <Gopher pose="run" state="active" size={32} role="scholar" title="walker" />
           </span>
@@ -1893,7 +1990,7 @@ export function OutboxAnim({
         {/* Center: CDC / Poller Relay */}
         <div className="obx-relay">
           <div className={`obx-pipe wire-left ${isRelaying ? "wire-active" : ""}`}>
-            <span className="obx-packet">{isRelaying ? "📦" : "•"}</span>
+            <span className="obx-packet">{isRelaying ? "→" : "•"}</span>
           </div>
 
           <div className="obx-gopher-wrap">
@@ -1912,7 +2009,7 @@ export function OutboxAnim({
           </div>
 
           <div className={`obx-pipe wire-right ${f.phase === "publish" ? "wire-active" : f.phase === "ack" ? "wire-ack" : ""}`}>
-            <span className="obx-packet">{f.phase === "publish" ? "📨" : f.phase === "ack" ? "✓" : "•"}</span>
+            <span className="obx-packet">{f.phase === "publish" ? "→" : f.phase === "ack" ? "ACK" : "•"}</span>
           </div>
         </div>
 
@@ -2277,19 +2374,27 @@ export function RateLimitAnim({
   frames?: RateLimitFrame[];
   caption?: string;
 }) {
-  const [algo] = useState<RateLimitAlgorithm>(algorithm);
   const st = useStepper(frames.length, 1700);
   const f = frames[st.cur] ?? frames[0];
+  const mode = f.algorithm ?? algorithm;
 
   const tokens = f.bucketTokens ?? 0;
   const maxTokens = f.bucketMax ?? 5;
+  const waterLevel = f.waterLevel ?? 0;
+  const waterMax = f.waterMax ?? 5;
+  const windowCount = f.windowCount ?? 0;
+  const windowLimit = f.windowLimit ?? 5;
   const isDropped = f.incomingReq?.action === "drop";
   const isAllowed = f.incomingReq?.action === "allow";
+
+  const meterVal = mode === "leaky-bucket" ? waterLevel : windowCount;
+  const meterMax = Math.max(1, mode === "leaky-bucket" ? waterMax : windowLimit);
+  const meterPct = Math.min(100, Math.round((meterVal / meterMax) * 100));
 
   return (
     <AnimShell
       title={title}
-      kicker="rate limiter"
+      kicker={`rate limiter · ${mode}`}
       note={f.note}
       beat={f.beat ?? (isDropped ? "problem" : isAllowed ? "solution" : "neutral")}
       cur={st.cur}
@@ -2318,36 +2423,64 @@ export function RateLimitAnim({
             <div className={`rtb-req-packet ${f.incomingReq.action}`}>
               <span className="rtb-req-id">{f.incomingReq.id}</span>
               <span className={`rtb-verdict ${f.incomingReq.action}`}>
-                {f.incomingReq.action === "allow" ? "✓ 200 ALLOWED" : "✕ 429 SHED"}
+                {f.incomingReq.action === "allow" ? "OK · 200 ALLOWED" : "DROP · 429 SHED"}
               </span>
             </div>
           )}
         </div>
 
-        {/* Center: Token Bucket Container */}
+        {/* Center: Limiter Container */}
         <div className={`rtb-bucket-wrap ${isDropped ? "rtb-shed" : ""}`}>
           <div className="rtb-faucet">
-            <span className="rtb-drip">💧</span>
-            <span className="rtb-rate">+1 token/sec</span>
+            <span className="rtb-drip">[refill]</span>
+            <span className="rtb-rate">
+              {mode === "token-bucket"
+                ? "+1 token/sec"
+                : mode === "leaky-bucket"
+                ? "steady drain 1 req/tick"
+                : "rolling 60s window"}
+            </span>
           </div>
 
-          <div className="rtb-bucket">
-            <div className="rtb-bucket-hdr">
-              <span className="rtb-b-label">Token Bucket</span>
-              <span className="rtb-b-count">{tokens} / {maxTokens} tokens</span>
-            </div>
+          {mode === "token-bucket" ? (
+            <div className="rtb-bucket">
+              <div className="rtb-bucket-hdr">
+                <span className="rtb-b-label">Token Bucket</span>
+                <span className="rtb-b-count">{tokens} / {maxTokens} tokens</span>
+              </div>
 
-            <div className="rtb-tokens-grid">
-              {Array.from({ length: maxTokens }, (_, i) => {
-                const filled = i < tokens;
-                return (
-                  <div key={i} className={`rtb-token ${filled ? "filled" : "empty"}`}>
-                    {filled ? "🟡" : "○"}
-                  </div>
-                );
-              })}
+              <div className="rtb-tokens-grid">
+                {Array.from({ length: maxTokens }, (_, i) => {
+                  const filled = i < tokens;
+                  return (
+                    <div key={i} className={`rtb-token ${filled ? "filled" : "empty"}`} aria-label={filled ? "token present" : "empty slot"} />
+                  );
+                })}
+              </div>
             </div>
-          </div>
+          ) : (
+            <div className="rtb-bucket">
+              <div className="rtb-bucket-hdr">
+                <span className="rtb-b-label">
+                  {mode === "leaky-bucket" ? "Leaky Bucket Queue" : "Sliding Window Counter"}
+                </span>
+                <span className="rtb-b-count">
+                  {meterVal} / {meterMax} {mode === "leaky-bucket" ? "queued" : "reqs"}
+                </span>
+              </div>
+              <div className="rtb-meter-bar">
+                <div
+                  className={`rtb-meter-fill ${isDropped || meterVal >= meterMax ? "full" : ""}`}
+                  style={{ width: `${meterPct}%` }}
+                />
+              </div>
+              <span className="rtb-mode-meta">
+                {mode === "leaky-bucket"
+                  ? isDropped ? "Overflow: shed above cap" : "Smoothing bursts at constant rate"
+                  : isDropped ? "Threshold hit: reject until window slides" : "Weighted count within window"}
+              </span>
+            </div>
+          )}
         </div>
 
         {/* Right: Protected Downstream Service */}
@@ -2753,7 +2886,7 @@ export function LocksmithAnim({
           {/* Partition indicator */}
           {f.networkPartition && (
             <div className="lks-partition-indicator">
-              <span className="lks-split-icon">⚡</span>
+              <span className="lks-split-icon">[split]</span>
               <span className="lks-split-text">Network Partition / GC Delay</span>
             </div>
           )}
@@ -3130,7 +3263,7 @@ export function StackQueueAnim({
                     <div
                       key={idx}
                       className={`dsa-sq-item ${
-                        idx === 0 && (f.action === "push" || f.action === "peek") ? "hot" : ""
+                        idx === f.items.length - 1 && (f.action === "push" || f.action === "peek") ? "hot" : ""
                       }`}
                     >
                       <span className="dsa-sq-idx">[{idx}]</span>
@@ -3913,7 +4046,7 @@ export function RaceAnim({
             </span>
           )}
           {f.lock !== undefined && (
-            <span className={`rce-lock ${f.lock ? "held" : ""}`}>🔒 {f.lock ? `held by ${f.lock}` : "unlocked"}</span>
+            <span className={`rce-lock ${f.lock ? "held" : ""}`}>{f.lock ? `locked by ${f.lock}` : "unlocked"}</span>
           )}
         </div>
         {f.lanes.slice(1).map((l) => lane(l))}
@@ -5293,7 +5426,7 @@ export function LockLanesAnim({ title, frames, caption }: { title: string; frame
         {f.lanes.map((l) => (
           <div key={l.name} className={`lkl-lane lkl-${l.mode ?? "free"} ${l.bad ? "bad" : ""}`}>
             <div className="lkl-lock">
-              <span className="lkl-icon">{l.mode === "write" ? "🔒" : l.mode === "read" ? "📖" : "🔓"}</span>
+              <span className="lkl-icon">{l.mode === "write" ? "W-Lock" : l.mode === "read" ? "R-Lock" : "Free"}</span>
               <span className="lkl-name">{l.name}</span>
               {l.keys && <span className="lkl-keys">{l.keys}</span>}
             </div>
@@ -5379,9 +5512,9 @@ export function ShutdownAnim({ title, frames, caption }: { title: string; frames
     >
       <div className="sdn" key={st.cur}>
         <div className="sdn-top">
-          <span className={`sdn-door sdn-door-${f.door}`}>{f.door === "open" ? "🚪 accepting" : "⛔ not accepting"}</span>
+          <span className={`sdn-door sdn-door-${f.door}`}>{f.door === "open" ? "door: accepting" : "door: closed"}</span>
           {f.signal && <span className="sdn-signal">{f.signal}</span>}
-          {f.clock && <span className="sdn-clock">⏱ {f.clock}</span>}
+          {f.clock && <span className="sdn-clock">deadline {f.clock}</span>}
         </div>
         <div className="sdn-conns">
           {f.conns.map((c) => (
@@ -6010,7 +6143,7 @@ export function ContextTreeAnim({ title, nodes, frames, caption }: { title: stri
       caption={caption}
     >
       <div className="ctt" key={st.cur}>
-        <div className="ctt-clock">⏱ {f.clock}</div>
+        <div className="ctt-clock">{f.clock}</div>
         <ul className="ctt-root">{kids(undefined).map(render)}</ul>
       </div>
     </AnimShell>

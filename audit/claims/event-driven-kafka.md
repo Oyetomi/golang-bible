@@ -1,7 +1,20 @@
 # Accuracy audit — event-driven-kafka
 
 Tier-2 (correctness-critical). Chapter file: `content/part-3/07-event-driven-kafka.mdx`.
-Mode: REPORT ONLY — no content file was edited. Fixes below are **proposed**, not applied.
+Mode: Proofread verified & updated (2026-12-25, Go 1.27.4).
+
+## Proofread pass updates (2026-12-25)
+
+| Claim / item | Verdict | Source / verification | Status |
+|---|---|---|---|
+| Prior audit WRONG/IMPRECISE items (#1–#4 `segmentio/kafka-go` cooperative-sticky, Hash int32) | ALREADY FIXED before this pass | Chapter was rebuilt on Kafka 4.3.1 (KRaft) + `franz-go` v1.22.0, and includes an explicit Callout noting `segmentio/kafka-go` only ships eager balancers and has no cooperative-sticky assignor. | Verified in file |
+| Exercise 4 solution (line 1295): with 5 replicas and `min.insync.replicas=3`, "every write goes to five brokers and waits for three, so ... latency set by the slowest of the three fastest followers" | **WRONG (classic Kafka `acks=all` misconception)** | Kafka docs & this chapter's own Stop 5 (lines 917, 1060): under `acks=all`, the leader waits for **every replica currently in the ISR** (all 4 followers / 5 replicas when healthy), NOT just `min.insync.replicas` (3); `min.insync.replicas` is only the minimum ISR floor required to accept writes. | **FIXED** — corrected both the replica-survival and latency explanation in Exercise 4. |
+| `relayBatch` (line 1101): missing `defer rows.Close()` | **BUG (cursor/connection leak on `Scan`/`Unmarshal` error)** | `pgx/v5` docs: unclosed `Rows` holds the transaction connection on early return (`conn busy` during rollback). | **FIXED** — added `defer rows.Close()`. |
+| Kafka defaults & KIPs (Kafka 4.0 KRaft / no ZooKeeper, KIP-429 2.4, KIP-848 4.0, KIP-101 0.11, `acks=all` 3.0, `group.min.session.timeout.ms=6s`, `replica.lag.time.max.ms=30s`, `broker.session.timeout.ms=9s`, `delete.retention.ms=24h`, `segment.bytes=1GB`, `murmur2`) | VERIFIED | Checked against Kafka documentation and KIPs; all accurate. | Verified |
+| Stop 4 `<CodeWalk>` line ranges & Lab starter (`Crash-Proof Receipts`) | VERIFIED | All 6 `<CodeWalk>` line ranges exact (`2-14`, `19-24`, `25-38`, `44-52`, `54-61`, `62-72`); Lab starter executed on Go 1.27.4 and failed all 3 checks cleanly (`keys`, `lost`, `order`). | Verified |
+| `BankAnim #1–#3` 390×844 label overlaps & jar-margin crowding | **VISUAL OVERLAPS (390px)** | Shortened jar label (`p2, p3 unread`) and customer labels (`p0/p2/p3`, `4100/4600/4900`, `#4210/#7388/#9950`) and cleared `#4210` at `at: 2.0` in `BankAnim #3`. Re-verified at 390×844 (`0px` label overlap in `#1` & `#3`, `0px` overlap at tick 3 in `#2`). | **FIXED** |
+
+## Prior audit table
 
 Focus areas per brief: Kafka semantics (partitions, offsets, consumer groups, rebalancing, partition-key ordering, ISR/acks, retention), kafka-go API shapes, Go-version attributions.
 

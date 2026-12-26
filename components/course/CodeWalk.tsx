@@ -106,6 +106,7 @@ export function CodeWalk({
         <span className="cwk-title">{title}</span>
         <div className="cwk-ctrls">
           <button
+            type="button"
             className="cwk-btn"
             onClick={() => setSpeed(SPEEDS[(SPEEDS.indexOf(speed as (typeof SPEEDS)[number]) + 1) % SPEEDS.length])}
             aria-label="Playback speed"
@@ -114,6 +115,7 @@ export function CodeWalk({
             {speedLabel(speed)}
           </button>
           <button
+            type="button"
             className="cwk-btn"
             onClick={() => {
               setPlaying(false);
@@ -121,19 +123,23 @@ export function CodeWalk({
             }}
             aria-label="Reset"
           >
-            ⤺
+            Reset
           </button>
+          <button type="button" className="cwk-btn" disabled={cur <= 0} aria-label="Step backward" onClick={() => { setPlaying(false); setCur((c) => Math.max(0, c - 1)); }}>Back</button>
           <button
+            type="button"
             className="cwk-btn"
+            disabled={cur >= steps.length - 1}
             onClick={() => {
               setPlaying(false);
               setCur((c) => Math.min(c + 1, steps.length - 1));
             }}
             aria-label="Step forward"
           >
-            ⏭
+            Step
           </button>
           <button
+            type="button"
             className="cwk-btn cwk-play"
             onClick={() => {
               if (cur >= steps.length - 1) setCur(-1);

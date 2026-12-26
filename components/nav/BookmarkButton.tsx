@@ -11,6 +11,7 @@ import {
   type RibbonMark,
 } from "@/lib/reading";
 import { playClick, playSuccess } from "@/lib/sound";
+import { Icon } from "@/components/ui/Icon";
 
 export function BookmarkButton() {
   const pathname = usePathname();
@@ -62,7 +63,7 @@ export function BookmarkButton() {
       pct: y / max,
       ts: Date.now(),
     });
-    setToast(`Saved bookmark at ${Math.round((y / max) * 100)}%`);
+    setToast(`Bookmark saved at ${Math.round((y / max) * 100)}%`);
     setTimeout(() => setToast(null), 2400);
   }, [chapter, pathname]);
 
@@ -71,7 +72,7 @@ export function BookmarkButton() {
     playClick();
     if (bookmark.href === pathname) {
       window.scrollTo({ top: bookmark.scrollY, behavior: "smooth" });
-      setToast("Scrolled to saved position");
+      setToast("Back at your bookmark");
       setTimeout(() => setToast(null), 2000);
     } else {
       armScrollRestore(bookmark.href, bookmark.scrollY, bookmark.pct);
@@ -92,57 +93,29 @@ export function BookmarkButton() {
   const isHere = bookmark?.href === pathname;
 
   return (
-    <div className="gb-bookmark-wrap">
+    <div className="bookmark">
       {isHere ? (
-        <div className="gb-bookmark-group">
-          <button
-            className="gb-action-pill gb-bookmark-active"
-            onClick={handleBookmark}
-            title="Click to update bookmark to current scroll position"
-            type="button"
-          >
-            <svg className="gb-icon-svg" width="13" height="13" viewBox="0 0 24 24" fill="currentColor" stroke="none">
-              <path d="M19 21l-7-5-7 5V5a2 2 0 0 1 2-2h10a2 2 0 0 1 2 2z" />
-            </svg>
-            <span className="gb-bookmark-text">Bookmarked</span>
+        <div className="btn-pair">
+          <button type="button" className="btn btn-outline is-on" onClick={handleBookmark} title="Move the bookmark to where you are now">
+            <Icon name="bookmark" size={14} fill />
+            Bookmarked
           </button>
-          <button
-            className="gb-bookmark-remove"
-            onClick={handleRemove}
-            title="Remove bookmark"
-            type="button"
-            aria-label="Remove bookmark"
-          >
-            ✕
+          <button type="button" className="btn btn-outline btn-icon" onClick={handleRemove} title="Remove the bookmark" aria-label="Remove the bookmark">
+            <Icon name="close" size={12} />
           </button>
         </div>
       ) : bookmark ? (
-        <button
-          className="gb-action-pill gb-bookmark-remote"
-          onClick={handleJumpToBookmark}
-          title={`Jump back to saved reading position in "${bookmark.title}"`}
-          type="button"
-        >
-          <svg className="gb-icon-svg" width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2">
-            <path d="M19 21l-7-5-7 5V5a2 2 0 0 1 2-2h10a2 2 0 0 1 2 2z" />
-          </svg>
-          <span className="gb-bookmark-text">Resume: {bookmark.title.slice(0, 16)}...</span>
+        <button type="button" className="btn btn-outline" onClick={handleJumpToBookmark} title={`Go back to where you stopped in "${bookmark.title}"`}>
+          <Icon name="bookmark" size={14} />
+          <span className="bookmark-title">Back to {bookmark.title}</span>
         </button>
       ) : (
-        <button
-          className="gb-action-pill gb-bookmark-btn"
-          onClick={handleBookmark}
-          title="Save reading position on this chapter"
-          type="button"
-        >
-          <svg className="gb-icon-svg" width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2">
-            <path d="M19 21l-7-5-7 5V5a2 2 0 0 1 2-2h10a2 2 0 0 1 2 2z" />
-          </svg>
-          <span className="gb-bookmark-text">Bookmark</span>
+        <button type="button" className="btn btn-outline" onClick={handleBookmark} title="Save your place in this chapter">
+          <Icon name="bookmark" size={14} />
+          Bookmark
         </button>
       )}
-
-      {toast && <div className="gb-bookmark-toast">{toast}</div>}
+      <span role="status">{toast && <span className="bookmark-toast">{toast}</span>}</span>
     </div>
   );
 }

@@ -67,6 +67,7 @@ export interface PlayerProfile {
   solvedExercises: string[];
   solvedLabs: string[];
   completedChapters: string[];
+  rewardedChapters: string[];
   codeRuns: number;
   unlockedBadges: Partial<Record<BadgeId, number>>; // id -> timestamp
   soundEnabled: boolean;
@@ -313,6 +314,7 @@ export function getDefaultProfile(): PlayerProfile {
     solvedExercises: [],
     solvedLabs: [],
     completedChapters: [],
+    rewardedChapters: [],
     codeRuns: 0,
     unlockedBadges: {},
     soundEnabled: true,
@@ -342,6 +344,7 @@ export function getProfile(): PlayerProfile {
       solvedExercises: Array.isArray(parsed.solvedExercises) ? parsed.solvedExercises : [],
       solvedLabs: Array.isArray(parsed.solvedLabs) ? parsed.solvedLabs : [],
       completedChapters: Array.isArray(parsed.completedChapters) ? parsed.completedChapters : [],
+      rewardedChapters: Array.isArray(parsed.rewardedChapters) ? parsed.rewardedChapters : Array.isArray(parsed.completedChapters) ? parsed.completedChapters : [],
       unlockedBadges: typeof parsed.unlockedBadges === "object" && parsed.unlockedBadges !== null ? parsed.unlockedBadges : {},
     };
   } catch (e) {
@@ -679,8 +682,9 @@ export function recordChapter(slug: string): void {
 
   if (!profile.completedChapters.includes(slug)) {
     profile.completedChapters.push(slug);
-    profile.xp += 40; // 40 XP per chapter
-    processProfileUpdate(profile, 40, `Finished Chapter: ${slug}`);
+    const earned = !profile.rewardedChapters.includes(slug);
+    if (earned) { profile.rewardedChapters.push(slug); profile.xp += 40; }
+    processProfileUpdate(profile, earned ? 40 : 0, `Finished Chapter: ${slug}`);
   }
 }
 

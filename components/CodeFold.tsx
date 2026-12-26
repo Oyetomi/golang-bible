@@ -2,6 +2,7 @@
 
 import { useEffect } from "react";
 import { usePathname } from "next/navigation";
+import { scheduleIdle } from "@/lib/idle";
 
 /* Makes long example programs readable instead of overwhelming.
 
@@ -28,8 +29,7 @@ export function CodeFold() {
 
   useEffect(() => {
     // Let rehype output and the other enhancers settle first.
-    const t = window.setTimeout(foldAll, 60);
-    return () => window.clearTimeout(t);
+    return scheduleIdle(foldAll, 700);
   }, [pathname]);
 
   return null;

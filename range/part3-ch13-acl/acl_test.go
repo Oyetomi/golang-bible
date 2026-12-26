@@ -9,20 +9,15 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"testing"
-
-	"github.com/jackc/pgx/v5/pgxpool"
 )
 
 func newStore(t *testing.T) (*Store, *httptest.Server) {
 	t.Helper()
-	pool, err := pgxpool.New(context.Background(), "postgres://abbey@127.0.0.1:55432/acl")
-	if err != nil {
-		t.Fatal(err)
-	}
+	pool := testPool(t, ownerDSN())
 	// RLS is on for accounts; the owner bypasses it, so these tests exercise the app-layer checks.
 	s := &Store{Pool: pool}
 	srv := httptest.NewServer(s.Routes())
-	t.Cleanup(func() { srv.Close(); pool.Close() })
+	t.Cleanup(srv.Close)
 	return s, srv
 }
 

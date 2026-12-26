@@ -1,9 +1,31 @@
 # Accuracy audit — http-servers
 
 Chapter: `content/part-1/19-http-servers.mdx`
-Mode: REPORT ONLY (no content file edited). Fixes are proposed, not applied.
+Mode: REPORT ONLY (prior audit below) + proofread pass updates (2026-12-25).
 
-## Flagged rows
+## Proofread pass updates (2026-12-25)
+
+| Claim / item | Verdict | Source / verification | Status |
+|---|---|---|---|
+| Prior audit: `nhooyr.io/websocket` stale import path vs `github.com/coder/websocket` | ALREADY FIXED | Chapter lines 1423, 2041, 2046, 2056–2057, 2108 already use `github.com/coder/websocket` (and `.../wsjson`) and note the former path; verified `CloseNow`, `CloseRead`, `OriginPatterns` on `pkg.go.dev/github.com/coder/websocket`. | ALREADY FIXED |
+| Prior audit: `http.MaxBytesReader` "writes the 413 for you" | ALREADY FIXED | CodeWalk 3 step 1 now accurately says `Read` returns `*http.MaxBytesError` and the server closes the connection after responding; verified via `go doc net/http.MaxBytesReader`. | ALREADY FIXED |
+| Cross-chapter `Middleware` definition alignment (`part-1/19` vs `part-3/08:14`) | ALIGNED | Updated `<Define term="Middleware">` and Recap to state the general handler-wrapper pattern, `func(http.Handler) http.Handler` as the HTTP form here, Part 3 messaging middleware using the same wrapper pattern, and layered execution/error ordering matching `part-3/08-watermill.mdx:14`. | FIXED |
+| Prose line reference before CodeWalk 1 ("Watch lines 30–31: the process waits there for a signal") | WRONG | Counted lines in CodeWalk 1 fenced block: lines 30–31 call `signal.NotifyContext` / `defer stop()`, while line 41 (`<-ctx.Done()`) is where `main` waits for the signal. | FIXED |
+| Prose line reference before CodeWalk 3 ("Watch lines 8–10") | IMPRECISE | Counted lines in CodeWalk 3 fenced block: lines 7–13 contain `var tooBig *http.MaxBytesError`, the 413 branch, and the 400 fallback. | FIXED |
+| `Server.Shutdown` polling explanation ("The extra 100 ms is Shutdown's polling interval") | IMPRECISE | Verified `$GOROOT/src/net/http/server.go:3254-3310` (Go 1.27.4): `Shutdown` polls with exponential backoff from 1 ms up to `shutdownPollIntervalMax = 500ms` (+10% jitter), and the example rounds elapsed time to 100 ms. | FIXED |
+| `sseHandler` negative `Last-Event-ID` bounds guard | HARDENED | Added `&& last >= 0` in `sseHandler` so a negative `Last-Event-ID` header cannot trigger an out-of-range slice index; re-ran example on Go 1.27.4, output unchanged. | FIXED |
+| HTTP/2 WebSocket extended CONNECT (RFC 8441) | IMPRECISE | Verified `$GOROOT/src/net/http/internal/http2/http2.go:44,60` (Go 1.27.4): `disableExtendedConnectProtocol = true` by default (opt-in via `GODEBUG=http2xconnect=1`). Clarified "disables by default". | FIXED |
+| Go 1.27 `encoding/json/v2` + `jsontext` enabled by default, duplicate keys rejected, map keys unsorted | CORRECT | Verified `$GOROOT/src/internal/buildcfg/exp.go:87` (`JSONv2: true` in baseline) and ran live Go 1.27.4 probe (`v1 dup key err: <nil>`, `v2 dup key err: jsontext: duplicate object member name "a"`, v1 sorted vs v2 unsorted map keys). | Verified |
+| Go 1.26 `ServeMux` subtree trailing-slash redirect returns 307 | CORRECT | Verified `$GOROOT/src/net/http/server.go:2747,2763,2772` (`StatusTemporaryRedirect`), `go.dev/doc/go1.26`, and live Go 1.27.4 probe (`GET /assets` and `POST /assets` both return `307 /assets/`). | Verified |
+| Go 1.25 `http.CrossOriginProtection` (`Sec-Fetch-Site`, `Origin` hostname vs `Host`, safe methods GET/HEAD/OPTIONS) | CORRECT | Verified `go doc net/http.CrossOriginProtection` on Go 1.27.4 and `go.dev/doc/go1.25`; added plain-English CSRF/CORS glosses and clarified "hostname of `Origin`". | Verified |
+| Go 1.24 `omitzero`, Go 1.20 `ResponseController`, `ResponseWriter` ~4 KB buffer, `ParseMultipartForm` temp-file cleanup, `ErrAbortHandler`, `http.StatusText(418)` | CORRECT | Verified `go doc net/http.ResponseController`, `go doc net/http.ErrAbortHandler`, `go doc net/http.Request.ParseMultipartForm`, `$GOROOT/src/net/http/server.go:1657-1661,1743-1745` (`conn.bufw` 4 KB, `finishRequest` calls `MultipartForm.RemoveAll()`), and Go 1.27.4 probes (`StatusText(418) == "I'm a teapot"`, `omitzero` + `*string` `omitempty`, `WriteTimeout` vs `SetWriteDeadline`). | Verified |
+| `go-chi/chi/v5@v5.5.0` (`r.PathValue`, `middleware.GetHead`, `r.Use` panic after routes, inline group chain) & RFC 6455 handshake accept hash | CORRECT | Verified `github.com/go-chi/chi` v5.5.0 docs/releases and computed `base64(sha1("dGhlIHNhbXBsZSBub25jZQ==258EAFA5-E914-47DA-95CA-C5AB0DC85B11")) == "s3pPLMBiTxaQ9kYGzzhZRbK+xOo="`. | Verified |
+| All 9 `<GoPlayground>` programs, Exercises 1–4, `<Lab>` starter & solution | CORRECT | Ran all 9 `<GoPlayground>` blocks and Exercises 1–4 on Go 1.27.4 (all matched printed output verbatim; added real captured output block for `<GoPlayground>` #9 `secureHeaders`). Verified `<Lab>` starter fails 4/5 checks (no `ALL CHECKS PASS`) and solution prints `ALL CHECKS PASS`. | Verified / FIXED |
+| Rules without reasons, jargon glosses, stale `RuntimeStage` `hot` highlights | IMPROVED | Added "why" for avoiding `map[string]any` (Stop 2 Step 4) and not buffering multipart uploads in RAM (Stop 6 Step 4); added plain-English glosses for polymorphic payloads, CSRF, CORS, chunked transfer encoding, SSE `retry` units (ms), backpressure, file descriptors, CSP; cleared stale `hot` highlights in 3 RuntimeStages. | FIXED |
+
+---
+
+## Flagged rows (prior audit)
 
 | Claim (as written) | Verdict | Source (quoted) | Proposed fix (NOT applied) |
 |---|---|---|---|

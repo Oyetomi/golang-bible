@@ -1,9 +1,20 @@
 # Accuracy audit — double-entry-ledgers
 
 Chapter: `content/part-3/02-double-entry-ledgers.mdx`
-Tier 2 (correctness-critical, accounting canon). REPORT ONLY — no content file was edited.
+Tier 2 (correctness-critical, accounting canon). Proofread verified & updated (2026-12-25, Go 1.27.4).
 
-## Audit log
+## Proofread pass updates (2026-12-25)
+
+| Claim / item | Verdict | Source / verification | Status |
+|---|---|---|---|
+| Prior audit WRONG items (#1 Venetian 1400s, #9 compile-time check, #14 `~92 quadrillion cents`, #15 Go 1.26 fuzz corpus) | ALREADY FIXED before this pass | Chapter was rebuilt on Go 1.27: attributes early records to Florentine merchants in the late 1200s and Pacioli's 1494 Venice treatise; drops the compile-time/quadrillion/1.26-fuzz claims. | Verified in file |
+| `<CodeWalk>` line ranges for `NewTransaction` (lines 198–203) | **WRONG (off by 1–2 lines across steps 2–4)** | Counted exact lines in the `ledger.go` code fence (54 lines): step 2 highlighted `sums := ...` and `for`, step 3 started inside the `for` and ended on the next `for`, step 4 started inside the second `for`; caption also overstated "makes an unbalanced transaction unrepresentable" despite exported `Transaction` fields. | **FIXED** — updated ranges to `1-17`, `26-32`, `33-47`, `48-54` and tightened caption to "catches an unbalanced transaction in Go before SQL runs." |
+| `Ledger.Reverse` missing `defer rows.Close()` (line 526) | **BUG (connection leak on `Scan` error)** | `pgx/v5` docs (`Rows`): a `Rows` holds its pool connection until `Close()` or full exhaustion; an early `rows.Scan` error in `Reverse` returned without closing `rows` (unlike `TrialBalance` on line 747). | **FIXED** — added `defer rows.Close()`. |
+| `<Define term="Reconciliation">` (line 736) vs `part-3/14:595` | **ALIGNED (cross-chapter harmonization)** | Broad definition ("Comparing two independent records of the same money and listing every difference to investigate") covers both internal cache-vs-postings and external bank/network statement reconciliation (chapters 9 and 14); Ch 14 will be harmonized to match. | **REFINED** |
+| PostgreSQL `EvalPlanQual`, `DEFERRABLE INITIALLY DEFERRED` constraint triggers, sequence gaps on rollback, `SQLSTATE 23505` | VERIFIED | Standard PostgreSQL 14 behavior (`src/backend/executor/execMain.c` EPQ, SQL:2003 / PG 11+ `EXECUTE FUNCTION`, non-transactional `nextval`, error code `23505` = `unique_violation`). | Verified |
+| Lab starter (`Books That Balance`) | VERIFIED | Executed on Go 1.27.4: fails 14 checks cleanly, does not print `ALL CHECKS PASS`. | Verified |
+
+## Audit log (prior audit)
 
 | # | Claim (as written) | Verdict | Source (quoted) | Proposed fix (not applied) |
 |---|---|---|---|---|

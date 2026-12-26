@@ -2,11 +2,12 @@
 
 import React, { useEffect, useMemo, useRef, useState } from "react";
 import { createPortal } from "react-dom";
-import { addXP } from "@/lib/gamification";
+import { recordCodeRun } from "@/lib/gamification";
 import { playClick, playSuccess } from "@/lib/sound";
 import { Gopher } from "@/components/course/Gopher";
 import { formatGo } from "@/lib/gofmt";
 import { highlightGo } from "@/lib/highlight";
+import { useMounted } from "@/lib/use-mounted";
 
 /* The run shortcut differs by platform, so the hint resolves after mount —
    the server render keeps the mac label and the client corrects it. */
@@ -31,68 +32,14 @@ interface StepInsight {
 }
 
 function analyzeSnippet(code: string): StepInsight[] {
-  const steps: StepInsight[] = [
-    {
-      title: "1. Runtime Bootstrap & main()",
-      desc: "The Go runtime initializes memory allocators, starts background GC, and schedules the primary goroutine starting in func main().",
-      tag: "Runtime",
-    },
-  ];
-
-  if (code.includes("defer ")) {
-    steps.push({
-      title: "2. Deferred Call Stack",
-      desc: "Go registers `defer` invocations onto a LIFO call list within the goroutine descriptor, executing them in reverse order upon function return.",
-      tag: "Defer",
-    });
-  }
-
-  if (code.includes("go ") || code.includes("go func")) {
-    steps.push({
-      title: "3. Goroutine Scheduling",
-      desc: "The `go` statement allocates a ~2KB stack and pushes runnable goroutines (G) onto logical processor (P) run queues.",
-      tag: "Concurrency",
-    });
-  }
-
-  if (code.includes("chan ") || code.includes("make(chan") || code.includes("<-")) {
-    steps.push({
-      title: "4. Channel Synchronization",
-      desc: "Channels coordinate data transfer with internal hchan lock & ring buffers, avoiding shared-memory race conditions.",
-      tag: "Channels",
-    });
-  }
-
-  if (code.includes("sync.Mutex") || code.includes("sync.RWMutex") || code.includes("sync.WaitGroup")) {
-    steps.push({
-      title: "5. Synchronization Primitives",
-      desc: "Acquires mutex locks or tracks WaitGroup counter to guarantee mutual exclusion and thread-safe memory barriers.",
-      tag: "Sync",
-    });
-  }
-
-  if (code.includes("for ") || code.includes("range ")) {
-    steps.push({
-      title: "6. Iteration & Flow Control",
-      desc: "Executes loop iterations over slices/maps/channels with branch prediction and loop-invariant optimizations.",
-      tag: "Loops",
-    });
-  }
-
-  if (code.includes("fmt.") || code.includes("print") || code.includes("os.Stdout")) {
-    steps.push({
-      title: "7. Standard I/O Buffer",
-      desc: "Writes formatted byte streams to os.Stdout file descriptor, captured live by the Codapi sandbox runner.",
-      tag: "Stdout",
-    });
-  }
-
-  steps.push({
-    title: `${steps.length + 1}. Clean Termination`,
-    desc: "Main goroutine finishes, unwinds remaining defers, and exits with status 0, terminating any child goroutines.",
-    tag: "Exit",
-  });
-
+  const steps: StepInsight[] = [{
+    title: "Find the entry point", tag: "Read",
+    desc: "Locate main, then follow its calls. Before running, predict the output and which operations can block.",
+  }];
+  if (/\bdefer\b/.test(code)) steps.push({ title: "Inspect deferred calls", tag: "Defer", desc: "A deferred call runs when its surrounding function returns. Several defers in that call execute in reverse registration order." });
+  if (/\bgo\s+(?:func|[a-zA-Z_])/.test(code)) steps.push({ title: "Account for every goroutine", tag: "Concurrency", desc: "The go statement starts concurrent work. Find what waits for it and what lets it stop. Starting a goroutine does not wait for its result." });
+  if (code.includes("<-")) steps.push({ title: "Match channel operations", tag: "Channels", desc: "For each send or receive, find its partner or available buffer space. A channel operation can block; channels do not automatically protect other shared data." });
+  steps.push({ title: "Check the observation", tag: "Run", desc: "Compare the real sandbox output with your prediction. An error, panic, or blocked program needs its own explanation; this checklist does not observe execution." });
   return steps;
 }
 
@@ -116,10 +63,13 @@ export function PlaygroundRunner({ selector }: { selector: string }) {
   const [codeHTML, setCodeHTML] = useState("");
   const [snippetCode, setSnippetCode] = useState("");
   const [gofmtToast, setGofmtToast] = useState(false);
+  const [formatError, setFormatError] = useState("");
+  const [runtimeError, setRuntimeError] = useState("");
 
   const starterCodeRef = useRef<string>("");
   const starterHTMLRef = useRef<string>("");
   const snippetRef = useRef<HTMLElement | null>(null);
+  const mounted = useMounted();
 
   const FONT_MIN = 0.7;
   const FONT_MAX = 2.4;
@@ -129,6 +79,7 @@ export function PlaygroundRunner({ selector }: { selector: string }) {
   const readEl = () => (typeof document !== "undefined" ? document.querySelector(selector) : null);
 
   const clearErrors = () => {
+    setRuntimeError("");
     const el = readEl();
     if (!el) return;
     el.querySelectorAll(".gb-line-error").forEach((node) => {
@@ -141,6 +92,7 @@ export function PlaygroundRunner({ selector }: { selector: string }) {
 
   const renderErrors = (stderr: string) => {
     clearErrors();
+    setRuntimeError(stderr);
     const el = readEl();
     if (!el) return;
 
@@ -157,23 +109,19 @@ export function PlaygroundRunner({ selector }: { selector: string }) {
       if (targetLine) {
         targetLine.classList.add("gb-line-error");
 
-        const diag = document.createElement("div");
-        diag.className = "gb-inline-diagnostic";
-        diag.innerHTML = `
-          <span class="gb-diag-icon">✕</span>
-          <span class="gb-diag-loc">L${lineNum}:${colNum}</span>
-          <span class="gb-diag-msg">${msg.replace(/</g, "&lt;").replace(/>/g, "&gt;")}</span>
-        `;
-        targetLine.insertAdjacentElement("afterend", diag);
+
       }
     }
   };
 
-  const handleGofmt = () => {
+  const handleGofmt = async () => {
     const el = readEl();
     if (!el) return;
     const currentText = (el.textContent ?? "").replace(/\n+$/, "");
-    const { formatted } = formatGo(currentText);
+    const { formatted, error } = await formatGo(currentText);
+    if (error) { setFormatError(error); return; }
+    if ((el.textContent ?? "").replace(/\n+$/, "") !== currentText) { setFormatError("Code changed while formatting. Please format again."); return; }
+    setFormatError("");
     const codeEl = el.querySelector("code") || el;
     codeEl.innerHTML = highlightGo(formatted);
     setSnippetCode(formatted);
@@ -202,7 +150,7 @@ export function PlaygroundRunner({ selector }: { selector: string }) {
     const onRun = () => {
       clearErrors();
       playClick();
-      addXP(10, "Ran code snippet");
+      recordCodeRun();
     };
 
     const onResult = (e: Event) => {
@@ -232,14 +180,14 @@ export function PlaygroundRunner({ selector }: { selector: string }) {
       }
     };
 
-    host.addEventListener("run", onRun);
+    host.addEventListener("execute", onRun);
     host.addEventListener("result", onResult as EventListener);
 
     return () => {
-      host.removeEventListener("run", onRun);
+      host.removeEventListener("execute", onRun);
       host.removeEventListener("result", onResult as EventListener);
     };
-  }, [selector]);
+  }, [selector, mounted]);
 
   // Keyboard shortcuts: Cmd+Enter (Run) & Cmd+S (gofmt)
   useEffect(() => {
@@ -320,14 +268,16 @@ export function PlaygroundRunner({ selector }: { selector: string }) {
 
   return (
     <div className="ply-run">
-      {React.createElement("codapi-snippet", {
+      {runtimeError && <p className="format-error" role="alert">{runtimeError}</p>}
+      {formatError && <p className="format-error" role="status">Formatting left your code unchanged: {formatError}</p>}
+      {mounted && React.createElement("codapi-snippet", {
         ref: snippetRef,
         sandbox: "go",
         selector,
       })}
       {gofmtToast && (
         <div className="gb-gofmt-toast">
-          ⚡ gofmt applied
+          gofmt applied
         </div>
       )}
       <div className="ply-actions">
@@ -339,14 +289,14 @@ export function PlaygroundRunner({ selector }: { selector: string }) {
           }}
           type="button"
           aria-expanded={showExplainer}
-          title="Runtime Execution Trace Explainer"
+          title="Concepts to inspect in this source"
         >
           <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" style={{ display: "inline-block", verticalAlign: "middle", marginRight: "5px" }}>
             <circle cx="12" cy="12" r="10" />
             <path d="M9.09 9a3 3 0 0 1 5.83 1c0 2-3 3-3 3" />
             <line x1="12" y1="17" x2="12.01" y2="17" />
           </svg>
-          {showExplainer ? "Hide Trace" : "Execution Trace"}
+          {showExplainer ? "Hide checklist" : "Reading checklist"}
         </button>
 
         <button
@@ -416,8 +366,8 @@ export function PlaygroundRunner({ selector }: { selector: string }) {
                 <Gopher pose="happy" role="scientist" size={32} title="Explainer Gopher" />
               </span>
               <div>
-                <span className="ply-explainer-kicker">Under The Hood</span>
-                <h4 className="ply-explainer-title">What Happens When This Runs?</h4>
+                <span className="ply-explainer-kicker">Reading checklist</span>
+                <h4 className="ply-explainer-title">Read, predict, run, explain</h4>
               </div>
             </div>
             <button
@@ -430,7 +380,7 @@ export function PlaygroundRunner({ selector }: { selector: string }) {
           </div>
 
           <p className="ply-explainer-lead">
-            Here is the exact step-by-step mechanical lifecycle the Go compiler, runtime, and scheduler execute for this snippet:
+            Use these questions to read the source. Topics are suggested from its text; this is a conceptual checklist, not a measured execution trace.
           </p>
 
           <ol className="ply-explainer-steps">

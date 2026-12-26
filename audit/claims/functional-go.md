@@ -1,5 +1,21 @@
 # Accuracy audit — functional-go
 
+## Proofread pass updates (2026-12-25)
+
+| Claim / Item | Verdict | Source / Verification (Go 1.27.4) | Status |
+|---|---|---|---|
+| Generic methods in Go 1.27 (`golang/go#77273`, `go.mod` `go 1.27` gate, `go 1.26` error) | Verified (prior audit #19/#20 superseded by Go 1.27.4) | Compiled `func (r Result[A]) FlatMap[B any](...)` on `go1.27.4 darwin/arm64`: `go 1.26` fails with exact `generic method requires go1.27 or later (-lang was set to go1.26; check go.mod)`; `go 1.27` succeeds (`val=42 <nil>`). Confirmed `/usr/local/go/doc/go_spec.html` `#Go_1.27` & web search on `golang/go#77273`. | ALREADY FIXED (chapter updated to 1.27); callout title tightened ("accepted for" → "new in") and added Go 1.27 interface exclusion + GC-shape stenciling clarification (`FIXED`) |
+| Generic methods on interfaces (`Monad` interface impossibility) | Incomplete (missing Go 1.27 interface-method ban) | `/usr/local/go/doc/go_spec.html` line 1297 ("Interface methods cannot declare type parameters"); compiled on `go1.27.4`: `interface method must have no type parameters`. | FIXED (noted both interface-method ban and lack of HKT in callout & snippet comment) |
+| Type parameters "only concrete types" wording | Slightly imprecise (Go allows interface types as type arguments) | Go spec: type arguments can be any complete/fully applied type (e.g. `io.Reader`), not just non-interface concrete types. | FIXED (`complete (fully applied) type` in HKT callout & QuickCheck) |
+| Function composition order (`compose(f, g)(x)` = `f(g(x))` vs left-to-right pipeline) | Contradiction (prior audit #8) | `<Define>` stated `compose(f, g)(x)` = `f(g(x))` while its own example (`compose(trim, lower, collapseSpaces)`) and code (`c(b(a(x)))`) ran left-to-right. | FIXED (distinguished math `(f ∘ g)(x)` from pipeline `compose(f, g)(x)`) |
+| `<CodeWalk>` #1 (`Predicate combinators`) line ranges | WRONG (off-by-one) | Line count of Go block: line 24 is `func Or(ps ...Pred) Pred {` (was inside step 2 `"14-24"` instead of step 3 `"25-37"`). | FIXED (`"5-11"`, `"14-23"`, `"24-36"`) |
+| Middleware comment & QuickCheck calling `http.Handler` "(a function)" | Imprecise (`http.Handler` is an interface; `Middleware` is a function) + missing reason for reverse loop | `net/http`: `Handler` is an interface; `Chain` takes/returns `Middleware` functions and wraps backward so `mws[0]` is outermost. | FIXED |
+| Exercise 3 function name & title (`Filter` vs `FilterOpt`) | Inconsistency | Prompt asked for `Filter[T any]` while solution (`FilterOpt`) and Scoreboard (`Option.OrElse & FilterOpt`) used `FilterOpt`. | FIXED |
+| Lab prose ("Four checks") vs Lab objective/starter (3 predicates) | Inconsistency | Lab `Transfer` has 2 fields and 3 predicates (`positive`, `knownCurrency`, `underLimit`) tested on 4 transfer cases. | FIXED (`Three checks`) |
+| All 8 `<GoPlayground>` programs, `<PredictLab>`, `-gcflags=-m`, Exercises 1–5, and `<Lab>` starter/solution | Verified | Ran all on `go1.27.4 darwin/arm64`: all 8 playground outputs match; `-gcflags=-m` prints `moved to heap: count` and `func literal escapes to heap` for `adder`/`counter`; `<PredictLab>` prints `012`; Lab starter prints `FAIL ...` (not `ALL CHECKS PASS`) and solved Lab prints `ALL CHECKS PASS`; Exercises 1–5 pass. | Verified |
+| Jargon / acronyms (`GC`, `HKT`, `TCO`, `free variables`, `fixed-arity`, Haskell `return`, `never float money`) | Undefined acronyms / rule without reason | Expanded `GC`, `HKT`, `TCO` on first use; glossed `free variables`, `fixed-arity`, `return`, and float rounding reason. | FIXED |
+| Mobile 390px `<RuntimeStage>` diagrams (all 5) | Missing `width` (default 760px) + unused `gone` zone in diagram 1 | Checked `RuntimeStage.tsx` (`width = 760` default, `slot()` `step = 96` for value chips). | FIXED (all 5 resized to `width={500}`, `height={300}`/`{400}`, verified zero label/chip overflow) |
+
 Chapter: `content/part-1/06-functional-go.mdx`
 Mode: REPORT ONLY (no edits applied). Audited every falsifiable claim: closures + escape analysis, the Go 1.22 loop-var fix, range-over-func iterators (Go 1.23, `iter.Seq`), no-HKT, no-TCO, and the **generic-methods "~Go 1.27" preview** (the prompt specifically asks whether this is correctly hedged as accepted-but-not-shipped).
 

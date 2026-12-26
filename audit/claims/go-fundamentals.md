@@ -1,6 +1,24 @@
 # Accuracy audit — go-fundamentals
 
 Chapter: `content/part-1/01-go-fundamentals.mdx`
+
+## Proofread pass updates (2026-12-25)
+
+| Item | Claim / Check | Verdict | Source / Verification | Status |
+|---|---|---|---|---|
+| 1 | Prior audit #12 (stylized `29.9700…0004` Scene) & #16 (Go 1.26 `new(1499)` callout) | N/A (replaced in earlier chapter rewrite) | Current chapter uses exact Go 1.27.4 float outputs (`3.3000000000000003`, `114.99999999999999`, `0.9999999999999999`) and no longer has the `new()` callout | ALREADY FIXED |
+| 2 | All 8 `<GoPlayground>` programs + 4 `<Exercise>` solutions + `<PredictLab>` outputs | CORRECT | Executed every program directly on `go1.27.4 darwin/arm64`; all printed outputs match expected output blocks verbatim | Verified |
+| 3 | `<FloatCentsAnim>` IEEE-754 bits & 30-digit decimals for `1.15` and `price*100` | CORRECT | Verified bit-for-bit on `go1.27.4` with `math.Float64bits` and `%.30f` (`0 01111111111 00100110...0110` / `1.149999999999999911182158029987`; `0 10000000101 11001011...1111` / `114.999999999999985789145284797996`) | Verified |
+| 4 | Constant arithmetic `0.1+0.2 == 0.3` (`true`) vs `float64` vars (`false`, `0.30000000000000004`), `uint(2)-3` compile overflow vs `uint` variable wrap (`18446744073709551615`), `-7/2 == -3`, `-7%2 == -1`, `splitPayment(80)` bare-return bug (`2 0`), unused import/var compiler error messages | CORRECT | Verified directly on `go1.27.4` in temp directory; clarified `uint` wrap-around result (`18446744073709551615` on 64-bit) in `ConceptCard` | Verified / FIXED |
+| 5 | All 4 `<CodeWalk>` step `lines` ranges | CORRECT | Counted exact line numbers inside every fenced Go block (`1-3/5/6/7`, `5-10/12-14/16-18`, `6-8/10-11/13-17/19-20`, `14-15/5-7/8-10/15-16`); all aligned | Verified |
+| 6 | `<Lab>` starter (`Make the checkout total correct`) | CORRECT | Ran starter on `go1.27.4`: fails to compile with signature mismatch errors as documented (does not print `ALL CHECKS PASS`). Ran fixed solution: prints `ALL CHECKS PASS` | Verified |
+| 7 | `café` UTF-8 encoding & `len("café") == 5`, `RuneCountInString == 4`, `s[3] == 195`, `range` offsets `0:c 1:a 2:f 3:é` | CORRECT | Verified raw file bytes (`[99, 97, 102, 195, 169]` NFC) and ran on `go1.27.4` | Verified |
+| 8 | Cross-links & references (`/appendix/mistakes-functions-methods-errors#named-results--defer`, `basics/13-name-the-results`, `FundamentalsWorkbench` scenarios, ch0 lab, Part 2 Ch 2 errors) | CORRECT | Checked `_manifest.json`, `16-mistakes-functions-methods-errors.mdx`, `exercises/basics/13-name-the-results`, `lib/fundamentals-model.mjs`, `00-preflight.mdx`, `02-error-handling-at-scale.mdx` | Verified |
+| 9 | Three `<RuntimeStage>` diagrams missing `width={500}` (defaulting to `760`px, cramped on 390px mobile; `s := "café"` also wrapped 5th byte chip onto row 2) | LAYOUT ISSUE | Checked `RuntimeStage.tsx` `slot()` math (`step = 96` for `value`); resized all 3 diagrams to `width={500}`, `height={300}` (`From ./checkout to exit 0` 2×2 at `w: 235`; `s := "café"` 3 rows at `x: 4, w: 492` so all 5 bytes sit in one ordered row; `splitPayment(3997)` top `w: 480` + 3 bottom columns `w: 153/154/153`) | FIXED |
+| 10 | Rules without reasons, undefined jargon & minor inconsistencies (`init` cannot be called directly; `:=` invalid at package level; `GC`, Unicode `code point`, and `panic` definitions; nil-map write panics at runtime; "three uses of total" vs 4 statements in workbench; `behavior` vs UK `behaviour`) | CLARITY / POLISH | Checked Go spec & `lib/fundamentals-model.mjs` & Ch 2 `SpacedRecall` | FIXED |
+
+---
+
 Mode: REPORT ONLY (no edits applied). Tier-1-adjacent fundamentals chapter — audited every falsifiable claim (types, zero values, control flow, the float-money claim, `len("café")`, the Go 1.26 `new` feature).
 
 Very clean chapter. Types, zero values, control-flow rules, and the string-is-bytes / `len` semantics are all spec-confirmed. The one version-attributed feature — `new()` taking an initializer in Go 1.26 — is CORRECT against the 1.26 release notes. No WRONG findings.

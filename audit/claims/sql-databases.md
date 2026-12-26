@@ -40,3 +40,16 @@ No WRONG claims. Worst item is **UNVERIFIABLE**: the internal pool-history attri
 - CORRECT (verified): ~24
 - WRONG: 0 · OUTDATED: 0 · IMPRECISE: 0 · UNVERIFIABLE: 1
 - Content file edited: NO (report-only)
+
+---
+
+## Proofread pass (2026-12-25)
+
+| Claim | Verdict | Source |
+|---|---|---|
+| Prior audit row 8 (Go 1.1 / Go 1.5 `connRequests` internal history) | ALREADY REMOVED | No longer present in `content/part-1/18-sql-databases.mdx`. |
+| `pgx` `default_query_exec_mode=exec` and `simple_protocol` for PgBouncer | CORRECT | `https://pkg.go.dev/github.com/jackc/pgx/v5` (`QueryExecModeExec` / `QueryExecModeSimpleProtocol` are valid `default_query_exec_mode` values). |
+| `ADD CONSTRAINT ... CHECK (...) NOT VALID` followed by `VALIDATE CONSTRAINT` in one SQL migration file | BUG (fixed) | PostgreSQL docs (`https://www.postgresql.org/docs/17/sql-altertable.html`): `ADD CONSTRAINT ... CHECK NOT VALID` acquires `ACCESS EXCLUSIVE` for the transaction; if `VALIDATE CONSTRAINT` runs in the same transaction, the `ACCESS EXCLUSIVE` lock is held across the table scan, blocking all traffic. Split into separate transactions/migrations in Stop 4 and Exercise 5. |
+| `CountTransactionsFrom`: `WHERE from_account = ANY($1)` with `[]string` against `from_account UUID` | BUG (fixed) | PostgreSQL strict typing (`uuid = text` fails with `operator does not exist: uuid = text` without `::uuid[]`); updated SQL to `ANY($1::uuid[])` and noted `pgx` native slice encoding vs `lib/pq`'s `pq.Array`. |
+| MongoDB Go Driver v2 (`go.mongodb.org/mongo-driver/v2`, v2.9 mentioned) | CORRECT | Confirmed `go.mongodb.org/mongo-driver/v2` reached v2.9+ (latest v2.11.x) and `mongo.Connect(options.Client().ApplyURI(uri))` takes no context in v2. |
+| All 3 `<GoPlayground>` outputs & Lab starter check | CORRECT | Ran all 3 playgrounds (`sql.DB` pool stats, leaked `*sql.Rows` pool exhaustion, relational vs document JSON) and Lab starter (confirmed fails placeholder and N+1 checks) on Go 1.27.4. |

@@ -1,0 +1,191 @@
+package messaging
+
+import (
+	"cmp"
+	"context"
+	"errors"
+	"fmt"
+	"log"
+	"sync"
+	"time"
+
+	"github.com/nats-io/nats.go"
+	"github.com/nats-io/nats.go/jetstream"
+)
+
+// streams are what the broker keeps for us. Events stay for everybody who wants
+// them, also for a listener that doesn't exist yet.
+var streams = []jetstream.StreamConfig{
+	{
+		Name:      "EVENTS",
+		Subjects:  []string{"event.>"},
+		Storage:   jetstream.FileStorage,
+		Retention: jetstream.LimitsPolicy,
+		MaxAge:    90 * 24 * time.Hour,
+	},
+}
+
+// Options sets how patient a Broker is. The zero value is right for production.
+type Options struct {
+	// AckWait is how long a handler may take. Then the broker thinks that it died,
+	// and hands the message out again. 30 seconds when zero.
+	AckWait time.Duration
+	// RetryAfter is the pause after a handler failed. One second when zero.
+	RetryAfter time.Duration
+}
+
+// inHand is how many messages a listener takes at once. The time to answer runs
+// for all of them, also for those that still wait for their turn.
+const inHand = 10
+
+// A Broker carries messages through NATS JetStream. It can restart, and so can we,
+// and messages are still there. They may come more than once.
+type Broker struct {
+	nc   *nats.Conn
+	js   jetstream.JetStream
+	opts Options
+
+	mu        sync.Mutex // guards taking
+	taking    []jetstream.MessagesContext
+	listeners sync.WaitGroup
+}
+
+// Connect connects to the broker at url and creates the streams that are missing.
+func Connect(ctx context.Context, url string, o Options) (*Broker, error) {
+	o.AckWait = cmp.Or(o.AckWait, 30*time.Second)
+	o.RetryAfter = cmp.Or(o.RetryAfter, time.Second)
+	// By default the client gives up for good after 60 tries to reconnect.
+	nc, err := nats.Connect(url, nats.Name("meridian"), nats.MaxReconnects(-1))
+	if err != nil {
+		return nil, fmt.Errorf("the broker doesn't answer: %w", err)
+	}
+	js, err := jetstream.New(nc)
+	if err != nil {
+		nc.Close()
+		return nil, err
+	}
+	for _, s := range streams {
+		if _, err := js.CreateOrUpdateStream(ctx, s); err != nil {
+			nc.Close()
+			return nil, fmt.Errorf("stream %s: %w", s.Name, err)
+		}
+	}
+	return &Broker{nc: nc, js: js, opts: o}, nil
+}
+
+// Publish sends m and waits for the broker's receipt. A nil error means that the
+// message is in the stream. An error means that we don't know, so send the same
+// message again: the broker keeps a second one with the same ID out for two
+// minutes.
+func (b *Broker) Publish(ctx context.Context, m Message) error {
+	if _, err := b.js.PublishMsg(ctx, toNATS(m)); err != nil {
+		return fmt.Errorf("no receipt for %s %s: %w", m.Subject, m.ID, err)
+	}
+	return nil
+}
+
+// Subscribe starts a listener. See Subscriber. The broker remembers under name
+// how far the listener has got. So a listener that comes back goes on where it
+// stopped, and two with the same name share the work.
+func (b *Broker) Subscribe(ctx context.Context, name string, subjects []string, handle Handler) error {
+	if len(subjects) == 0 {
+		return fmt.Errorf("%s listens to nothing", name)
+	}
+	stream, err := b.js.StreamNameBySubject(ctx, subjects[0])
+	if err != nil {
+		return fmt.Errorf("no stream has %s: %w", subjects[0], err)
+	}
+	consumer, err := b.js.CreateOrUpdateConsumer(ctx, stream, jetstream.ConsumerConfig{
+		Durable:        name,
+		FilterSubjects: subjects,
+		AckPolicy:      jetstream.AckExplicitPolicy,
+		AckWait:        b.opts.AckWait,
+	})
+	if err != nil {
+		return fmt.Errorf("%s can't listen to %v: %w", name, subjects, err)
+	}
+	messages, err := consumer.Messages(jetstream.PullMaxMessages(inHand), jetstream.WithMessagesErrOnMissingHeartbeat(false))
+	if err != nil {
+		return err
+	}
+	b.mu.Lock()
+	b.taking = append(b.taking, messages)
+	b.mu.Unlock()
+	b.listeners.Go(func() {
+		for {
+			msg, err := messages.Next()
+			if err != nil {
+				if !errors.Is(err, jetstream.ErrMsgIteratorClosed) {
+					log.Printf("messaging: %s stopped listening: %v", name, err)
+				}
+				return
+			}
+			b.deliver(name, msg, handle)
+		}
+	})
+	return nil
+}
+
+// deliver gives one message to handle, and then answers the broker. The order
+// matters: a message that has been answered never comes again.
+func (b *Broker) deliver(name string, msg jetstream.Msg, handle Handler) {
+	m, err := fromNATS(msg)
+	if err == nil {
+		err = handle(context.Background(), m)
+	}
+	if err != nil {
+		log.Printf("messaging: %s failed on %s %s: %v", name, msg.Subject(), m.ID, err)
+		err = msg.NakWithDelay(b.opts.RetryAfter)
+	} else {
+		err = msg.Ack()
+	}
+	if err != nil {
+		// The message comes again after AckWait, also when its work is done.
+		log.Printf("messaging: %s couldn't answer for %s %s: %v", name, msg.Subject(), m.ID, err)
+	}
+}
+
+// Close lets every listener finish what it has in hand, and disconnects.
+func (b *Broker) Close() {
+	b.mu.Lock()
+	for _, messages := range b.taking {
+		messages.Drain()
+	}
+	b.mu.Unlock()
+	b.listeners.Wait()
+	b.nc.Close()
+}
+
+// The names of our headers. The message's ID has a name that JetStream knows.
+const (
+	timeHeader        = "Meridian-Time"
+	correlationHeader = "Meridian-Correlation-Id"
+	causationHeader   = "Meridian-Causation-Id"
+)
+
+func toNATS(m Message) *nats.Msg {
+	msg := nats.NewMsg(m.Subject)
+	msg.Data = m.Data
+	msg.Header.Set(jetstream.MsgIDHeader, m.ID)
+	msg.Header.Set(timeHeader, m.Time.Format(time.RFC3339Nano))
+	msg.Header.Set(correlationHeader, m.CorrelationID)
+	msg.Header.Set(causationHeader, m.CausationID)
+	return msg
+}
+
+func fromNATS(msg jetstream.Msg) (Message, error) {
+	h := msg.Headers()
+	m := Message{
+		ID:            h.Get(jetstream.MsgIDHeader),
+		Subject:       msg.Subject(),
+		CorrelationID: h.Get(correlationHeader),
+		CausationID:   h.Get(causationHeader),
+		Data:          msg.Data(),
+	}
+	at, err := time.Parse(time.RFC3339Nano, h.Get(timeHeader))
+	if err != nil {
+		return m, fmt.Errorf("its time can't be read: %w", err)
+	}
+	m.Time = at
+	return m, nil
+}

@@ -31,3 +31,16 @@ Min-heap = parent ≤ both children, root = min; max-heap flips `Less` to `>` �
 ## Tally
 WRONG: 0 · OUTDATED: 0 · UNVERIFIABLE: 0 · IMPRECISE: 2 (#1/#10 — #1 "as of Go 1.24" conservative for behavior present since Go 1.0; #10 vestigial dead variables in Exercise 5) · CORRECT: ~26 spot-checked + all 11 flagged rows resolve CORRECT.
 Worst finding: none material. Every hard, falsifiable heap claim — index arithmetic, sift invariants, O(log n) ops, O(n) heapify, O(N log K) merge-K, O(1) median query — is correct and matches the `container/heap` docs. The only blemish is cosmetic dead code (`loSz`/`hiSz`) in the hardest exercise. Notably the Lab uses a backwards `Less` as its *intended* bug, teaching the exact min-vs-max landmine. Frontmatter unchanged: yes (report-only).
+
+
+## Proofread pass (2026-12-26)
+
+| Check | Result | Action |
+|---|---|---|
+| Prior audit #10 (`loSz`/`hiSz` dead vars in Exercise 5) | Already fixed in current MDX | Verified rewritten `medianSlidingWindow` with `loSize`/`hiSize` and lazy deletion works cleanly. |
+| Stop 5 "Why it's hard" (`Maintaining a fully sorted structure is O(log n) per insert but requires sorting`) | Confirmed muddled/inaccurate | Replaced with exact costs: O(n log n) re-sort, O(n) slice shift after binary search, and no stdlib order-statistic BST. |
+| Exercise 3 `NodeHeap.Pop()` (`[]*ListNode`) & Stop 2 generic `MinHeap[T].Pop()` | Missing pointer/slot zeroing despite `<Define>` rule | Added `old[n-1] = nil` to `NodeHeap.Pop()` and `var zero T; old[n-1] = zero` to `MinHeap[T].Pop()`. |
+| Top-K complexity table (`Sort` space, `Quickselect` capability) | Slightly imprecise | Updated Sort to `O(log n) stack` and Quickselect to note unsorted top-k / non-streaming. |
+| Stop 5 `<ExecTimeline>` labels (`lo=[1,5]`, `lo=[1,3,5]`) | Looked like heap array with root `1` instead of set | Changed to set notation (`lo={1,5}`, `lo={1,3,5}`, `lo={1,3} hi={5,15}`). |
+| `<CodeWalk>` line ranges (Stop 4 & Stop 5) | Verified exact | None needed. |
+| `<Lab>` starter & solution | Tested on Go 1.27.4 | Starter fails checks (max-heap + no eviction); solution prints `ALL CHECKS PASS`. |

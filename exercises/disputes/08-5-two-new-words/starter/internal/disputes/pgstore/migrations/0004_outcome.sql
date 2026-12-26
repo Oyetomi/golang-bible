@@ -1,0 +1,2 @@
+-- The table learns the words won and lost here. Look at 0001 and 0002: three rules
+-- depend on the status. The program of chapter 5 is still running.

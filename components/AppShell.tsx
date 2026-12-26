@@ -2,17 +2,15 @@
 
 import { useEffect, useState } from "react";
 import { Sidebar } from "@/components/nav/Sidebar";
-import { CodeEnhancer } from "@/components/CodeEnhancer";
-import { CodeFold } from "@/components/CodeFold";
-import { GoLens } from "@/components/GoLens";
 import { Search } from "@/components/Search";
-import { GamificationHeader } from "@/components/gamification/GamificationHeader";
+import { StatusBar } from "@/components/nav/StatusBar";
+import { Topbar } from "@/components/nav/Topbar";
 import { GopherCompanion } from "@/components/gamification/GopherCompanion";
 import { QuickScratchpad } from "@/components/course/QuickScratchpad";
 import { StickerToast } from "@/components/gamification/StickerToast";
 
-/* Collapsible app shell. Collapsing the sidebar hands the whole viewport to the
-   content column so code, animations, and playgrounds get maximum width.
+/* The frame: sidebar, top bar, status bar. Closing the sidebar hands its width
+   to the content column.
    State persists in localStorage; ⌘\ / Ctrl+\ toggles. */
 export function AppShell({ children }: { children: React.ReactNode }) {
   const [collapsed, setCollapsed] = useState(false);
@@ -47,16 +45,8 @@ export function AppShell({ children }: { children: React.ReactNode }) {
       data-ready={ready ? "1" : "0"}
     >
       <Sidebar />
-      <button
-        className="rail-toggle"
-        onClick={toggle}
-        aria-label={collapsed ? "Open sidebar" : "Collapse sidebar"}
-        title={`${collapsed ? "Open" : "Collapse"} sidebar (⌘\\)`}
-      >
-        {collapsed ? "»" : "«"}
-      </button>
       <main className="content">
-        <GamificationHeader />
+        <Topbar collapsed={collapsed} onToggle={toggle} />
         {children}
         <footer className="site-foot">
           Gopher mascot inspired by the Go gopher, designed by{" "}
@@ -66,12 +56,10 @@ export function AppShell({ children }: { children: React.ReactNode }) {
           (CC BY 4.0).
         </footer>
       </main>
+      <StatusBar />
       <GopherCompanion />
       <StickerToast />
       <QuickScratchpad />
-      <CodeEnhancer />
-      <CodeFold />
-      <GoLens />
       <Search />
     </div>
   );

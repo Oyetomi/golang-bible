@@ -27,7 +27,10 @@ pnpm verify
 pnpm typecheck        # TypeScript
 pnpm validate         # manifest structure & prerequisites
 pnpm lint-mdx         # MDX syntax across all chapters
-pnpm verify:snippets  # compile every stdlib Go snippet
+pnpm verify:snippets  # compile standalone stdlib Go programs
+pnpm test             # learning-tool regressions (requires Go/gofmt)
+pnpm verify:workshops # verify every practice starter and reference (requires Go)
+pnpm verify:labs      # check that shipped self-check starters do not pass
 pnpm build            # full production build
 ```
 
@@ -93,3 +96,15 @@ All course chapters must adhere to the standards outlined in [`content/_AUTHORIN
 - **Visuals**: Pair complex algorithms and state transitions with an interactive animation component (`AlgoGrid`, `LinkedListAnim`, `TreeAnim`, `GraphAnim`, `DPTableAnim`, `OutboxAnim`, `SagaAnim`, etc.).
 - **Typography & Tone**: Clean typography with zero unicode emojis in prose and headers. Code snippets must be `gofmt`-clean and runnable.
 - **Labs & Self-Checks**: End each chapter with an interactive `<Lab>` providing a self-check verification harness.
+
+## Teaching for understanding
+
+Follow `content/_REBUILD_STANDARD.md`: one idea per step, picture before code, a small runnable example before the realistic one, and a real task afterwards. Keep unfamiliar syntax out of cold-start quizzes. Separate authored expected output from sandbox execution and conceptual models from captured runtime traces.
+
+Use the slice and concurrency workbenches as examples of explorable models: a learner can choose an action, inspect the state, and explain a failure. Existing shared animations support stepping backward; use that to make a causal explanation repeatable. Check layouts on narrow screens and honor reduced-motion preferences.
+
+Task identity is chapter-scoped. `lib/course-facts.mjs` reads literal MDX attributes without evaluating them; the outline and scoreboard use the same extracted tasks. Exercises are explicitly self-reported. A solution disclosure never records completion.
+
+Practice exercises live in `exercises/`, and [`exercises/README.md`](exercises/README.md) says how to write one. `pnpm verify:workshops` runs the same acceptance tests on the starter, which must compile and fail readably, and on the reference, which must pass with `-race` on one CPU and on several. The practice page and its download pick up a new track by themselves. Do not run infrastructure tests against an existing personal database: use an explicitly disposable fixture.
+
+`pnpm verify:record` records source hashes only after a successful strict compilation run. Changing any MDX source invalidates that chapter's badge until it is checked again. It does not certify the chapter's prose, outputs, race freedom, or skipped examples.

@@ -78,7 +78,7 @@ export function SpacedRecall({ items, role = "scientist" }: SpacedRecallProps) {
                       disabled={revealed}
                       onClick={() => pick(idx, i)}
                     >
-                      <span className="sr-mark">
+                      <span className="sr-badge">
                         {revealed && i === it.answer
                           ? "✓"
                           : revealed && i === picked

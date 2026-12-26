@@ -92,9 +92,13 @@ type MemoryStore struct {
 
 A cinema shows *Inception* in a hall of 40 seats (rows A to E, seats 1 to 8) and *Dune* in one of 24. A customer's journey is three calls:
 
-1. **Hold**: "reserve A7 for me while I pay." It fails if anyone else holds or has booked A7. A hold expires on its own after a couple of minutes, so a customer who closes the tab doesn't lock the seat forever.
+1. **Hold**: "reserve A7 for me while I pay." It fails if anyone else holds or has booked A7. A hold expires on its own after a couple of minutes (a **TTL**, or time to live — a built-in expiry timer), so a customer who closes the tab doesn't lock the seat forever.
 2. **Confirm**: "I've paid, make A7 mine." It must succeed only if *this* customer still holds A7.
 3. **Release**: "I changed my mind." It must free the seat only if *this* customer holds it.
+
+<Define term="Seat invariant">
+The rule the whole service exists to keep: at any instant a seat has at most one holder, a booking is permanent, and only the customer currently holding a seat can book it. Why it matters: every store version below is judged by this one rule, and a store can pass a load test and still break it.
+</Define>
 
 The service is a Go module, `cinema`:
 
@@ -250,13 +254,13 @@ func validSeat(movie, seat string) bool {
 
 Three things to notice:
 
-- **The errors are the API.** `ErrTaken` means "someone else got there first" and `ErrNotHolder` means "you're not (or no longer) the one holding it". The handlers turn both into HTTP 409, and anything else into 500. `errors.Is`, not string comparison.
+- **The errors are the API.** `ErrTaken` means "someone else got there first", `ErrNotHolder` means "you're not (or no longer) the one holding it", and `ErrNoSeat` means "no such movie or seat". The handlers turn the first two into HTTP 409 (Conflict), `ErrNoSeat` into 404 (Not Found), and anything else into 500 (Internal Server Error). Check them with `errors.Is`, not string comparison, because `errors.Is` still matches if an error is wrapped with extra context and won't break if you reword a message.
 - **`Store` is the whole contract.** Four methods, each taking the customer's identity, each atomic with respect to the others. The handlers depend on this interface; `main` decides which implementation to pass in. That's **dependency injection**: swapping the in-memory store for Redis is a flag, not a rewrite, and tests can pass whichever store they like.
 - **The hall layout is fixed.** Seat IDs come from `Halls`, so `Seats` never has to search for keys (which matters in Redis, stop 5).
 
 ### Step 2: why the interface is shaped like this
 
-A simpler design would be one method, `Book(seat)`. Real checkouts don't work like that: the time between "I want this seat" and "my card went through" is seconds to minutes, and during that time nobody else may take the seat, *and* the seat must come back if the customer disappears. That's why there are three operations and why each one names the user: `Confirm` and `Release` are only valid for the customer who holds the seat, and enforcing that is the store's job, not the handler's. The late-customer bug in stop 5 is exactly what happens when a store forgets it.
+A simpler design would be one method, `Book(seat)`. Real checkouts don't work like that: the time between "I want this seat" and "my card went through" is seconds to minutes, and during that time nobody else may take the seat, *and* the seat must come back if the customer disappears. That's why there are three operations and why each one names the user: `Confirm` and `Release` are only valid for the customer who holds the seat, and enforcing that is the store's job, not the handler's — if a handler checked ownership first and then told the store to write, another request could slip in between the check and the write. The late-customer bug in stop 5 is exactly what happens when a store forgets it.
 
 <QuickCheck
   question="The HTTP handlers depend on booking.Store, not *booking.RedisStore. What does that buy?"
@@ -267,7 +271,7 @@ A simpler design would be one method, `Book(seat)`. Real checkouts don't work li
     "Nothing; it's a style preference"
   ]}
   answer={1}
-  explain="That's dependency injection: main builds the store and hands it over. This chapter uses it to run the same server with four stores and compare them, and the handler test in stop 6 uses a MemoryStore with no Redis at all."
+  explain="That's dependency injection: main builds the store and hands it over. This chapter uses it to run the same server with four store modes (unsafe, locked, redis, and redis-naive) and compare them, and the handler test in stop 6 uses a MemoryStore with no Redis at all."
 />
 
 ## Store v1: a map without a lock
@@ -277,6 +281,10 @@ A simpler design would be one method, `Book(seat)`. Real checkouts don't work li
 ### Step 1: the store
 
 The in-memory store keeps every seat in a map, keyed `"movie/seat"`. Each method does a **check** ("is this seat free?", "does this user hold it?") and then an **act** (write the map):
+
+<Define term="Pessimistic locking (a mutex)">
+Take a lock before the check and hold it until the act is finished, so no other goroutine can run between the two; Go's `sync.Mutex` is one implementation. Why it matters: it makes the seat invariant true inside one process, but it cannot protect state that another process also holds.
+</Define>
 
 ```go noverify title="cinema/booking/memory.go"
 package booking
@@ -416,7 +424,6 @@ func main() {
 	urls := strings.Split(*replicas, ",")
 
 	var won, taken, other atomic.Int64
-	var winners sync.Map
 	start := make(chan struct{})
 	var wg sync.WaitGroup
 	for i := range *users {
@@ -435,7 +442,6 @@ func main() {
 			switch resp.StatusCode {
 			case http.StatusCreated:
 				won.Add(1)
-				winners.Store(user, base)
 			case http.StatusConflict:
 				taken.Add(1)
 			default:
@@ -584,7 +590,7 @@ The runtime's check catches *some* concurrent writes, cheaply, so programs fail 
   options={[
     "It's correct enough for production",
     "Nothing: network timing hid a nanosecond race window. Test the store directly from many goroutines, with -race",
-    "The Go runtime serialises map access",
+    "The Go runtime serializes map access",
     "HTTP handlers run one at a time"
   ]}
   answer={1}
@@ -617,7 +623,7 @@ Five rounds of 1,000 goroutines, one winner each, no race reports.
 
 ### Step 2: three replicas
 
-One process is a single point of failure, so services run several copies behind a load balancer. Three replicas of the correct mutex store, with `rush` spreading customers round-robin across them:
+One process is a single point of failure, so services run several copies behind a **load balancer** (a front-door proxy that splits traffic across replicas). Three replicas of the correct mutex store, with `rush` spreading customers **round-robin** (taking turns across each replica):
 
 ```text
 $ for p in 8091 8092 8093; do go run ./cmd/cinema -store locked -addr 127.0.0.1:$p & done
@@ -667,6 +673,10 @@ Three customers were each told A7 is theirs, and each replica is sure it's right
 ### Step 1: one key per seat, one command per decision
 
 Move the seat state to a place every replica shares. **Redis** fits well: it keeps keys in memory, runs commands one at a time (so a single command can't be interleaved with another), and can expire a key by itself. Each seat is one key, `seat:inception:A7`, whose value says who holds or booked it: `held:alice` or `booked:alice`.
+
+<Define term="Optimistic locking (compare-and-set)">
+Don't hold a lock at all: send one command that makes the write conditional on the value you expect, such as "set this key only if it doesn't exist" or "only if it still says `held:alice`". Why it matters: Redis runs that check and the write as one indivisible step, so every replica agrees on the winner without a lock that any of them owns.
+</Define>
 
 ```go noverify title="cinema/booking/redis.go"
 package booking
@@ -779,9 +789,9 @@ Each operation is **one** Redis command, so the check and the act can't be separ
 | Hold | `SET seat:… held:<user> NX PX 120000` | the key doesn't exist (**N**ot e**X**ists), and it expires in 2 minutes |
 | Confirm | `SET seat:… booked:<user> IFEQ held:<user>` | the value is still this user's hold; no expiry option, so the TTL is removed |
 | Release | `DELEX seat:… IFEQ held:<user>` | the value is still this user's hold |
-| Seats | `MGET` of all 40 seat keys | (a read; one round trip) |
+| Seats | `MGET` (multi-get) of all the hall's seat keys (40 for *Inception*) | (a read; one round trip) |
 
-`SET … IFEQ` and `DELEX` were added in Redis 8.4 (`COMMAND DOCS DELEX` says "since 8.4.0"); on older versions, the same compare-and-act runs as a short Lua script, shown in exercise 5. Note what `Seats` doesn't use: `KEYS seat:inception:*`, which scans every key in Redis and blocks all other clients while it does. The hall layout gives us the key names, so one `MGET` reads them all.
+`SET … IFEQ` and `DELEX` were added in Redis 8.4 (`COMMAND DOCS DELEX` says "since 8.4.0"); on older versions, the same compare-and-act runs as a short Lua script (a tiny scripting language Redis runs atomically inside the server), shown in exercise 5. Note what `Seats` doesn't use: `KEYS seat:inception:*`, which scans every key in Redis and blocks all other clients while it does. The hall layout gives us the key names, so one `MGET` reads them all.
 
 Three replicas, now backed by one Redis:
 
@@ -798,7 +808,7 @@ $ redis-cli PTTL seat:inception:A7
 119807
 ```
 
-(The `redis-cli` lines are from the second run, won by `user-0565`.) One winner, and all three replicas agree who. The key has 119,807 ms of its 2-minute hold left.
+(The `redis-cli` lines are from the second run, won by `user-0565`.) One winner, and all three replicas agree who. `PTTL` returns the remaining time to live in milliseconds: the key has 119,807 ms of its 2-minute hold left.
 
 <CinemaAnim
   title="Three replicas, one seat map in Redis"
@@ -842,9 +852,9 @@ Alice held A7, didn't pay, and 5 seconds later Redis deleted the key: A7 was fre
 
 ### Step 3: the customer who comes back late
 
-The TTL has a consequence. Alice holds A7, and her bank's 3-D Secure page takes longer than the hold. Her hold expires; Bob holds A7; then Alice's payment succeeds and her browser calls confirm. What happens depends on whether `Confirm` checks who holds the seat.
+The TTL has a consequence. Alice holds A7, and her bank's 3-D Secure check (the extra card-verification step) takes longer than the hold. Her hold expires; Bob holds A7; then Alice's payment succeeds and her browser calls confirm. What happens depends on whether `Confirm` checks who holds the seat.
 
-`late.sh` runs exactly that against a real server with 1-second holds. First against `NaiveRedisStore`: the `Confirm` (plain `SET` + `PERSIST`) and `Release` (plain `DEL`) that most "seat booking with Redis" tutorials show, and that an earlier edition of this chapter used:
+A short shell script (`late.sh`) runs those `curl` calls against a real server with 1-second holds. First against `NaiveRedisStore`: the `Confirm` (plain `SET` + `PERSIST`) and `Release` (plain `DEL`) that most "seat booking with Redis" tutorials show, and that an earlier edition of this chapter used:
 
 ```text
 $ go run ./cmd/cinema -store redis-naive -hold 1s &
@@ -913,7 +923,11 @@ Alice gets a 409, which the checkout turns into "your hold expired, we've refund
 
 Redis executes commands on one thread, one at a time. Since Redis 6 it can use extra threads to read requests from sockets and write replies, but command execution stays single-threaded, so `SET … NX`, `SET … IFEQ` and `DELEX … IFEQ` each run start to finish with no other command in between. That's why each store method is exactly one command: a `GET` followed by a `SET` from Go would be the check-then-act race again, just with a network hop in the middle.
 
-It doesn't make Redis a perfect lock service. With a single primary, a crash can lose the last writes that weren't persisted (`appendonly yes` with `appendfsync everysec` loses up to a second). With replication, a failover can promote a replica that hadn't received the latest hold. For seat holds that's an acceptable, rare, recoverable problem, and the payment step is where money is protected (by idempotency keys, Part 1 chapter 24). If a double booking must be impossible even across failures, the booking belongs in a database transaction with a unique constraint on (show, seat).
+It doesn't make Redis a perfect lock service. With a single primary, a crash can lose the last writes that weren't persisted (`appendonly yes` with `appendfsync everysec` — Redis's append-only disk log, flushed once per second — loses up to a second). With replication, a failover can promote a replica that hadn't received the latest hold. For seat holds that's an acceptable, rare, recoverable problem, and the payment step is where money is protected (by **idempotency keys** — a unique token per payment attempt so retries don't charge twice — Part 1 chapter 24). If a double booking must be impossible even across failures, the booking belongs in a database transaction with a unique constraint on (show, seat).
+
+<Define term="Transaction">
+A group of writes that a database applies as one all-or-nothing unit: either every write commits, or none of them does. Why it matters: a unique constraint checked inside a transaction is what makes "one seat, one booking" impossible to violate even when a process or Redis fails mid-request.
+</Define>
 
 </UnderTheHood>
 
@@ -1063,7 +1077,7 @@ The shape worth copying:
 - **`newMux` is separate from `main`**, so a test can build the same routes around any store.
 - **The page is embedded.** `//go:embed index.html` compiles the file into the binary, and `http.FileServerFS(static)` serves it: one file to deploy.
 
-`X-User` stands in for authentication here; in a real service the user comes from a verified session or token (Part 1 chapter 16), never from a header the client chooses (Part 1 chapter 20, Auth & API Design).
+`X-User` stands in for authentication here; in a real service the user comes from a verified session or token, never from a header the client chooses (Part 1 chapter 20, Auth & API Design), because any client can forge `X-User` and confirm or release someone else's hold.
 
 ### Step 2: the seat map
 
@@ -1152,7 +1166,7 @@ setInterval(refresh, 1000); // everyone else's holds appear within a second
 
 </CodeWalk>
 
-It polls `GET /movies/inception/seats` every second and redraws the grid: green free, amber held, grey booked, with an outline on your own hold. Each browser tab invents a guest name in `sessionStorage`, so two tabs are two customers. Polling is the simplest thing that works; for thousands of viewers of one hall, server-sent events or WebSockets (Part 1 chapter 19) push changes instead of 40-seat snapshots every second per tab.
+It polls `GET /movies/inception/seats` every second and redraws the grid: green free, amber held, grey booked, with an outline on your own hold. Each browser tab invents a guest name in `sessionStorage` (per-tab browser storage), so two tabs are two customers. Polling is the simplest thing that works; for thousands of viewers of one hall, server-sent events or WebSockets (Part 1 chapter 19) push changes instead of 40-seat snapshots every second per tab.
 
 ### Step 3: testing the API
 
@@ -1259,7 +1273,7 @@ Stop one customer holding the whole hall: at most 4 held seats per user in `Memo
 
 <Solution>
 
-In `Hold`, after the seat check, still under the lock:
+Add `const MaxHolds = 4` and `ErrTooManyHolds = errors.New("too many holds")` to `booking.go`. Then in `Hold`, after the seat check, still under the lock:
 
 ```go
 holds := 0
@@ -1280,7 +1294,8 @@ func TestHoldLimit(t *testing.T) {
 	var wg sync.WaitGroup
 	for i := range 20 { // one customer, 20 tabs, 20 different seats at once
 		wg.Go(func() {
-			err := s.Hold(context.Background(), "inception", fmt.Sprintf("B%d", i%8+1), "greedy", time.Minute)
+			seat := fmt.Sprintf("%c%d", 'A'+i/8, i%8+1) // A1..A8, B1..B8, C1..C4
+			err := s.Hold(context.Background(), "inception", seat, "greedy", time.Minute)
 			switch {
 			case err == nil:
 				ok.Add(1)
@@ -1290,8 +1305,9 @@ func TestHoldLimit(t *testing.T) {
 		})
 	}
 	wg.Wait()
-	if ok.Load() != MaxHolds {
-		t.Errorf("customer got %d holds, want %d (%d refused by the limit)", ok.Load(), MaxHolds, limited.Load())
+	if ok.Load() != MaxHolds || limited.Load() != 20-MaxHolds {
+		t.Errorf("customer got %d holds (%d refused by the limit), want %d and %d",
+			ok.Load(), limited.Load(), MaxHolds, 20-MaxHolds)
 	}
 }
 ```
@@ -1303,7 +1319,7 @@ $ go test -race -count=3 -run TestHoldLimit -v ./booking/
 --- PASS: TestHoldLimit (0.00s)
 ```
 
-The count and the new hold must happen under the same lock, or 20 concurrent requests could all count 3 and all succeed. For `RedisStore` the same rule needs the count and the `SET` in one atomic step: a Lua script, or a per-user set updated in a `MULTI`/`EXEC` transaction with `WATCH`.
+The count and the new hold must happen under the same lock, or 20 concurrent requests could all count 3 and all succeed. For `RedisStore` the same rule needs the active-hold count and the `SET` in one atomic step: a Lua script that tracks each user's holds (for example in a sorted set scored by expiry time, pruning expired entries first) and runs `SET NX` only while under the limit — or a `WATCH`/`MULTI`/`EXEC` retry loop watching both the user's holds key and the seat key (since `MULTI`/`EXEC` doesn't roll back if `SET NX` fails).
 
 </Solution>
 
@@ -1329,7 +1345,7 @@ With the correct store, Alice's late confirm gets 409. Her card was charged. Des
 
 1. **Hold** the seat, then **authorize** the card (reserve the money, don't capture it).
 2. **Confirm** the seat with `SET … IFEQ`.
-3. If confirm succeeded, **capture** the payment. If it returned 409 (the hold expired and the seat may be someone else's), **void** the authorization and tell Alice her hold ran out, offering the next best seat.
+3. If confirm succeeded, **capture** the payment (actually collect the reserved funds). If it returned 409 (the hold expired and the seat may be someone else's), **void** the authorization (cancel the reservation) and tell Alice her hold ran out, offering the next best seat.
 
 Capture and void must be idempotent (keyed by the booking attempt) because the service can crash between steps and retry, which Part 1 chapter 24 measured going wrong without an idempotency key. Ordering it this way means money is only taken once the seat is certainly hers. Charging first and hoping confirm succeeds is how the naive store charged both customers.
 
@@ -1367,7 +1383,7 @@ $ redis-cli PTTL seat:inception:A7
 -1
 ```
 
-In Go, `redis.NewScript(L)` and `script.Run(ctx, rdb, []string{key}, "held:"+user)` load the script once and call it by its SHA afterwards. The plain `SET` inside the confirm script has no expiry option, so it removes the TTL (`PTTL` −1), as `SET … IFEQ` does.
+In Go, `redis.NewScript(L)` and `script.Run(ctx, rdb, []string{key}, "held:"+user)` load the script once and call it by its SHA-1 hash afterwards. The plain `SET` inside the confirm script has no expiry option, so it removes the TTL (`PTTL` −1), as `SET … IFEQ` does.
 
 </Solution>
 

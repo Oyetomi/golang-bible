@@ -3,6 +3,7 @@
 import { useEffect, useMemo, useRef, useState } from "react";
 import { AclServer, FLAGS, USERS, type LabId, type Res } from "@/lib/range/acl";
 import { recordLab } from "@/lib/gamification";
+import { RANGE_LAB_TITLES, rangeLabChapter } from "@/lib/progress-keys.mjs";
 import { playFlag } from "@/lib/sound";
 import { triggerConfetti } from "@/lib/confetti";
 
@@ -18,7 +19,6 @@ import { triggerConfetti } from "@/lib/confetti";
    ════════════════════════════════════════════ */
 
 type LabDef = {
-  title: string;
   goal: string;
   hints: string[];
   starter: { method: string; path: string; user: string; body: string };
@@ -30,7 +30,6 @@ type LabDef = {
 
 const LABS: Record<LabId, LabDef> = {
   bola: {
-    title: "One login, every account",
     goal: "You are logged in as acme-u3, who owns 250 of the 3,000 accounts. Account 3999 belongs to somebody else and its memo holds a flag. Read it, and submit the flag.",
     hints: [
       "Send GET /v0/accounts/1001, then look at owner_id. Which account ids are yours?",
@@ -43,7 +42,6 @@ const LABS: Record<LabId, LabDef> = {
     fixCode: "WHERE id = $1 AND tenant_id = $2 AND owner_id = $3",
   },
   list: {
-    title: "The list that lists everything",
     goal: "One account in the system has a memo that isn't yours, and you never have to guess its id. Find the memo in a list response and submit the flag.",
     hints: ["GET /v0/accounts returns a list.", "The response is long. Search it for \"memo\".", "Then compare with GET /v1/accounts."],
     starter: { method: "GET", path: "/v0/accounts", user: "acme-u3", body: "" },
@@ -52,7 +50,6 @@ const LABS: Record<LabId, LabDef> = {
     fixCode: "WHERE tenant_id = $1 AND owner_id = $2",
   },
   tenant: {
-    title: "Whose tenant is it?",
     goal: "As acme-u3 (a customer of Acme), make Globex account 1005 hold exactly 1,337 more cents than it started with. Then press Check my work.",
     hints: ["POST /v0/credits takes {\"tenant_id\", \"account_id\", \"amount\"}.", "Whose tenant_id does the service believe?", "Try the same body on /v1/credits."],
     starter: { method: "POST", path: "/v0/credits", user: "acme-u3", body: '{"tenant_id":"acme","account_id":1001,"amount":1}' },
@@ -61,7 +58,6 @@ const LABS: Record<LabId, LabDef> = {
     fixCode: "s.Credit(ctx, Who(r).TenantID, c.AccountID, c.Amount)  // not c.TenantID",
   },
   window: {
-    title: "The permission change in flight",
     goal: "The admin has locked the email field: other users may not edit it. As acme-u3, change acme-u4's email anyway, without the admin ever leaving the field open for you. Use the Admin panel tab to act as the admin (open the field, then lock it), and watch the rule cache. Then press Check my work.",
     hints: [
       "PUT /v0/profiles/acme-u4 with {\"email\":\"x@example.com\"} is refused (403).",
@@ -93,6 +89,7 @@ function prettyBody(res: Res): { text: string; count?: number; bytes: number } {
 
 export function RangeLab({ lab }: { lab: LabId }) {
   const def = LABS[lab];
+  const title = RANGE_LAB_TITLES[lab];
   const server = useRef<AclServer | null>(null);
   if (!server.current) server.current = new AclServer();
   const [, bump] = useState(0);
@@ -131,7 +128,7 @@ export function RangeLab({ lab }: { lab: LabId }) {
   const win = () => {
     if (solved) return;
     setSolved(true);
-    recordLab(`Range: ${def.title}`, FLAGS[lab]);
+    recordLab(rangeLabChapter(title), FLAGS[lab]);
     playFlag();
     triggerConfetti();
   };
@@ -173,7 +170,7 @@ export function RangeLab({ lab }: { lab: LabId }) {
     <div className="rlab">
       <div className="rl-head">
         <span className="rl-tag">practice range</span>
-        <span className="rl-title">{def.title}</span>
+        <span className="rl-title">{title}</span>
         {solved && <span className="rl-solved">✓ solved</span>}
         <button className="rl-reset" onClick={reset}>reset lab</button>
       </div>

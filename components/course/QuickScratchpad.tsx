@@ -9,9 +9,12 @@ import { highlightGo } from "@/lib/highlight";
 export function QuickScratchpad() {
   const [isOpen, setIsOpen] = useState(false);
   const [gofmtToast, setGofmtToast] = useState(false);
+  const [formatError, setFormatError] = useState("");
+  const [runtimeError, setRuntimeError] = useState("");
   const wrapRef = useRef<HTMLDivElement | null>(null);
 
   const clearErrors = () => {
+    setRuntimeError("");
     const wrap = wrapRef.current;
     if (!wrap) return;
     wrap.querySelectorAll(".gb-line-error").forEach((el) => el.classList.remove("gb-line-error"));
@@ -20,42 +23,20 @@ export function QuickScratchpad() {
 
   const renderErrors = (stderr: string) => {
     clearErrors();
-    const wrap = wrapRef.current;
-    if (!wrap) return;
-
-    const regex = /(?:(?:\.\/)?[\w\-./\\]+\.go|main|prog):(\d+)(?::(\d+))?:\s*(.+)/g;
-    let match: RegExpExecArray | null;
-    const codeEl = wrap.querySelector("code");
-    if (!codeEl) return;
-
-    // For plain textarea/pre without data-line, we can show a diagnostic banner at top/bottom of code
-    const diag = document.createElement("div");
-    diag.className = "gb-inline-diagnostic";
-    diag.style.margin = "8px 0";
-
-    const errorList: string[] = [];
-    while ((match = regex.exec(stderr)) !== null) {
-      errorList.push(`L${match[1]}:${match[2] || "1"}: ${match[3]}`);
-    }
-
-    if (errorList.length > 0) {
-      diag.innerHTML = `
-        <span class="gb-diag-icon">✕</span>
-        <span class="gb-diag-loc">Compiler Error</span>
-        <span class="gb-diag-msg">${errorList.join(" | ").replace(/</g, "&lt;").replace(/>/g, "&gt;")}</span>
-      `;
-      codeEl.insertAdjacentElement("beforebegin", diag);
-    }
+    setRuntimeError(stderr);
   };
 
-  const handleGofmt = () => {
+  const handleGofmt = async () => {
     const wrap = wrapRef.current;
     if (!wrap) return;
     const codeEl = wrap.querySelector("code");
     if (!codeEl) return;
 
     const currentText = codeEl.textContent ?? "";
-    const { formatted } = formatGo(currentText);
+    const { formatted, error } = await formatGo(currentText);
+    if (error) { setFormatError(error); return; }
+    setFormatError("");
+    if ((codeEl.textContent ?? "") !== currentText) { setFormatError("Code changed while formatting. Please format again."); return; }
     codeEl.innerHTML = highlightGo(formatted);
     clearErrors();
     setGofmtToast(true);
@@ -142,9 +123,8 @@ export function QuickScratchpad() {
       >
         <div className="scratchpad-header">
           <div className="scratchpad-title">
-            <span className="scratchpad-badge">SANDBOX</span>
-            <span>Quick Go Scratchpad</span>
-            <span className="scratchpad-hint">Press [S] or [Esc] to dismiss</span>
+            <span>Scratchpad</span>
+            <kbd className="kbd">S</kbd>
           </div>
           <button
             className="scratchpad-close"
@@ -162,9 +142,11 @@ export function QuickScratchpad() {
           </p>
 
           <div className="codapi-wrap gb-ide-window" ref={wrapRef} style={{ position: "relative" }}>
-            {gofmtToast && (
+            {runtimeError && <p className="format-error" role="alert">{runtimeError}</p>}
+            {formatError && <p className="format-error" role="status">Formatting left your code unchanged: {formatError}</p>}
+          {gofmtToast && (
               <div className="gb-gofmt-toast">
-                ⚡ gofmt applied
+                gofmt applied
               </div>
             )}
             <div className="gb-ide-bar">
@@ -175,8 +157,8 @@ export function QuickScratchpad() {
                   <i className="gb-dot-g"></i>
                 </span>
                 <div className="gb-ide-tab">
-                  <span className="gb-ide-folder">📁 scratchpad / </span>
-                  <span className="gb-ide-file">📄 main.go</span>
+                  <span className="gb-ide-folder">scratchpad / </span>
+                  <span className="gb-ide-file">main.go</span>
                 </div>
               </div>
               <div className="gb-ide-right">
@@ -187,7 +169,7 @@ export function QuickScratchpad() {
                   title="Format with gofmt (⌘S / Ctrl+S)"
                   style={{ marginRight: "4px" }}
                 >
-                  ⚡ Format
+                  Format
                 </button>
                 <KbdHint />
                 <span className="gb-ide-lang">GO 1.27</span>
@@ -205,7 +187,7 @@ import (
 )
 
 func main() {
-	fmt.Println("🚀 Testing Go at", time.Now().Format("15:04:05"))
+	fmt.Println("Testing Go at", time.Now().Format("15:04:05"))
 	
 	// Quick slice & goroutine experiment
 	ch := make(chan string, 1)

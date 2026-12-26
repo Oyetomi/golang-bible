@@ -1,7 +1,28 @@
 # Accuracy audit — networking-web-fundamentals
 
 Chapter: `content/part-1/15-networking-web-fundamentals.mdx`
-Mode: REPORT ONLY (no content file edited). Fixes are proposed, not applied.
+Mode: Proofread pass applied (2026-12-25).
+
+## Proofread pass updates (2026-12-25)
+
+| Claim / item checked | Verdict | Source / verification | Status |
+|---|---|---|---|
+| Post-quantum `X25519MLKEM768` enabled by default in Go 1.24 (`tlsmlkem=0`); Go 1.26 adds `SecP256r1MLKEM768` and `SecP384r1MLKEM1024` (`tlssecpmlkem=0`) | Confirmed against Go 1.27.4 | `go doc crypto/tls.Config.CurvePreferences` & `/usr/local/go/src/crypto/tls/defaults.go` | ALREADY FIXED (1.24) + UPDATED (added 1.26 SecP hybrids & `tlssecpmlkem=0`) |
+| HTTP/1.1 RFC references: RFC 9110 (semantics) + RFC 9112 (HTTP/1.1 messaging, 2022) obsoleting RFC 7230 (2014), RFC 2616 (1999), and RFC 2068 (1997) | Updated for exact history + Define sync | RFC 9110 / RFC 9112 (June 2022), RFC 2616 (1999), RFC 2068 (1997) | ALREADY FIXED (9110/9112) + FIXED (synced `<Define>` & added RFC 2068) |
+| HTTP/2 RFC reference: originally RFC 7540 (2015), obsoleted by RFC 9113 (June 2022); HTTP/3 is RFC 9114 (June 2022) | Stale live-RFC pointer fixed | RFC 9113 / RFC 9114 (June 2022) | FIXED |
+| `<HttpAnim>` `Content-Length` headers: request was `42` for 39-byte JSON body `{"cart_id":"abc123","total_cents":4999}`; response was `27` for 32-byte JSON body `{"order_id":"ord-xyz","ok":true}` | WRONG byte counts | Python `len()` verification (`39` and `32`) | FIXED |
+| `<RuntimeStage>` #2 (echo teardown): claimed `io.Copy(conn, conn)` returns `0 bytes` on EOF after echoing `"checkout: $99.00"` (16 bytes) | WRONG return count | Go `io.Copy` semantics: returns total bytes copied (`16, nil`) on `io.EOF` | FIXED |
+| HTTP/3 / QUIC: called `golang.org/x/net/quic` "standard-library QUIC support" | WRONG (extended repo, not stdlib) | `go list std \| grep -i quic` (only internal vendoring; public package is `golang.org/x/net/quic`) | FIXED |
+| `net.Dialer.DialTCP/DialUDP/DialIP/DialUnix` (Go 1.26) | Verified; `DialTCP`/`DialUDP` take `netip.AddrPort` | `go doc net.Dialer.DialTCP` (Go 1.27.4) | Verified + clarified (`netip.AddrPort`) |
+| `net` DNS resolver selection (pure Go vs cgo) | Verified + clarified macOS/Unix behavior | `go doc net` ("Name Resolution", Go 1.27.4) | FIXED |
+| DNS `<RuntimeStage>` intro said `payments.example.com` while stage resolved `api.meridian.com`, and cache hit said "skips all four hops" | Inconsistency + imprecise count | Direct file comparison (lines 558 vs 561, 588) | FIXED |
+| TLS Confidentiality card claimed "Only the IP address and port are visible" contradicting SNI card 3 cards later | Internal contradiction | Direct file comparison (lines 619 vs 622) & RFC 6066 | FIXED |
+| TLS 1.3 `<RuntimeStage>`: server key share uses *ephemeral* private key; `Finished` is a keyed MAC, not a plain checksum; TLS 1.3 ciphers include AEADs like AES-GCM and ChaCha20-Poly1305; key exchange includes DHE/ECDHE/hybrids | Imprecise wording | RFC 8446 (Sections 4.2.7, 4.4.4, Appendix B.4) | FIXED |
+| `<ExecTimeline>` #3 (Response): HTTP/2 response frame order listed as `DATA + HEADERS` instead of `HEADERS + DATA` | Backwards frame order | RFC 9113 Section 8.1 | FIXED |
+| Exercise 2 explanation claimed `Connection: close` prevented `scanner.Scan()` (1-line read) from hanging | Imprecise (only reading to EOF hangs) | Direct inspection of Exercise 2 solution | FIXED |
+| Exercise 4 prompt said `net.DefaultResolver.LookupHost` looks up "the A records" | Imprecise (returns both A and AAAA IPs) | `go doc net.Resolver.LookupHost` (Go 1.27.4) | FIXED |
+| `<Lab>` intro still described an external verifier connecting to a real server ("Get the handshake right... magic response"); Hint 1 said "two lines" before giving 1 line; objective vs Go 1.22+ ServeMux 405 behavior | Stale prose + typo + contradiction | Direct run of Lab starter & solution on Go 1.27.4 (`httptest.NewRecorder`) | FIXED |
+| `<CodeWalk>` lines (`11-16`, `18-35`, `40-54`), `<GoPlayground>` #1 & #2, `<Lab>` starter (fails 5/6) & solution (`ALL CHECKS PASS`), `runtime.stackMin = 2048`, `netpoll` in `proc.go`, `Server.ServeTLS` HTTP/2 ALPN | Verified | Direct line count, `go run` on Go 1.27.4, `$GOROOT/src/runtime/stack.go`, `proc.go`, `net/http/server.go` | Verified |
 
 ## Flagged rows
 

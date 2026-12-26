@@ -146,7 +146,7 @@ function Report({
       <p>{impact}</p>
       {flag && (
         <div className={`hl-flag ${solved ? "got" : ""}`}>
-          {solved ? <>🚩 Flag captured: <code>{flag}</code></> : "Solve the Lab tab to capture the flag."}
+          {solved ? <>Flag captured: <code>{flag}</code></> : "Solve the Lab tab to capture the flag."}
         </div>
       )}
     </div>
@@ -310,7 +310,7 @@ function XssLab({ solved, onSolve }: { solved: boolean; onSolve: (v: boolean) =>
           <div className="hl-pane-h">Vulnerable app — <code>text/template</code> / raw</div>
           <div className="hl-pane-body">
             Business name: {fires ? (
-              <span className="hl-fired">💥 alert(document.domain) — XSS executed</span>
+              <span className="hl-fired">alert(document.domain) — XSS executed</span>
             ) : (
               <span className="hl-rendered">{payload}</span>
             )}

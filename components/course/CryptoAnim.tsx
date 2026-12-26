@@ -59,6 +59,10 @@ function useSteps(total: number, ms: number) {
       setPlaying(false);
       setCur((c) => Math.min(total - 1, c + 1));
     },
+    back: () => {
+      setPlaying(false);
+      setCur((c) => Math.max(0, c - 1));
+    },
     toggle: () => {
       if (cur >= total - 1) setCur(0);
       setPlaying((p) => !p);
@@ -104,7 +108,13 @@ function Shell({
               <path d="M3 3v5h5" />
             </svg>
           </button>
-          <button className="anim-btn" onClick={st.step} aria-label="Step forward" title="Step forward">
+          <button className="anim-btn" onClick={st.back} disabled={st.cur === 0} aria-label="Step backward" title="Step backward">
+            <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.2" strokeLinecap="round" strokeLinejoin="round">
+              <polygon points="19 4 9 12 19 20 19 4" fill="currentColor" />
+              <line x1="5" y1="5" x2="5" y2="19" />
+            </svg>
+          </button>
+          <button className="anim-btn" onClick={st.step} disabled={st.cur >= total - 1} aria-label="Step forward" title="Step forward">
             <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.2" strokeLinecap="round" strokeLinejoin="round">
               <polygon points="5 4 15 12 5 20 5 4" fill="currentColor" />
               <line x1="19" y1="5" x2="19" y2="19" />
@@ -333,7 +343,7 @@ export type SignFrame = {
 export function SignAnim({
   title,
   kicker = "signed requests",
-  client = "Acme's server",
+  client = "Partner API",
   server = "Meridian API",
   clientRole = "operator",
   clientLook,

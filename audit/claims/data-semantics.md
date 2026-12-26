@@ -5,6 +5,22 @@ Mode: REPORT ONLY (no edits applied). Tier-1 chapter — audited every falsifiab
 
 This chapter is unusually clean. It is a value/pointer-semantics + struct-alignment + data-oriented-design chapter and it stays inside the part of Go that is spec-guaranteed and easy to verify empirically. Every concrete struct-size number was recompiled with a real Go toolchain (go1.24.0) and every one matched. No WRONG findings. A handful of IMPRECISE / UNVERIFIABLE phrasings around cache behavior and a version-pin nuance on the Green Tea GC.
 
+## Proofread pass updates (2026-12-25)
+
+| Claim / item | Verdict | Source / verification (Go 1.27.4 `darwin/arm64`) | Status |
+|---|---|---|---|
+| `<Define term="Cache line">` said "(128 on Apple's M-series performance cores)" — conflicted with `appendix/41:361` and hardware/Go constants | IMPRECISE | `sysctl hw.cachelinesize` = `128`; `/usr/local/go/src/internal/cpu/cpu_arm64.go` (`CacheLinePadSize = 128`); harmonized with `appendix/41:361` to "64 bytes on most CPUs (x86-64 and most ARM64) and 128 bytes on Apple Silicon (`darwin/arm64`)"; clarified 64-byte vs 128-byte counts in nearby `<RuntimeStage>` notes | FIXED |
+| Struct copy prose called maps, pointers, and channels "little headers" | IMPRECISE | Maps and channels are single pointers (not multi-word headers); slices are 3-word headers containing a pointer. Reworded to "hold a pointer to data stored elsewhere ... copy that pointer (or slice header)" | FIXED |
+| Step 3 field-ordering rule called strings/slices/interfaces "8-byte fields" | IMPRECISE | Empirically verified on Go 1.27.4: `string` = 16 B (align 8), `interface` = 16 B (align 8), `slice` = 24 B (align 8). Changed to "8-byte-aligned fields" | FIXED |
+| Lab prose said "Three booleans and two int64s ... sat between the int64s and cost 14 bytes of padding" (omitted `[3]byte` and 18 B total vs 2 B packed padding) | IMPRECISE | Empirically measured on Go 1.27.4: starter offsets `0, 8, 16, 24, 32, 35` = 40 B (14 B interior + 4 B trailing = 18 B padding); packed offsets `0, 8, 16, 19, 20, 21` = 24 B (2 B trailing padding). Updated summary to state exact counts | FIXED |
+| `<Scoreboard>` listed only 2 of the chapter's 3 `<QuickCheck>` quizzes | INCONSISTENT | Lines 392, 579, 713 contain 3 `<QuickCheck>` components; added missing "Quick check — nil vs zero with new" item to `<Scoreboard>` | FIXED |
+| "Then be consistent" card gave rule without a reason; minor jargon (`hexadecimal`, `indirection`, `cgo`/`syscall`, `pprof`) and `sumLocal` escape phrasing | CLARITY | Added why mixing value/pointer receivers breaks method sets and causes lost updates; added plain-English glosses and tightened `sumLocal` explanation | FIXED |
+| All 6 `<RuntimeStage>` diagrams lacked `width={500}` (defaulting to 760px) and several had wide side-by-side labels/chips | MOBILE 390px | Resized all 6 `<RuntimeStage>` diagrams to `width={500}` (`height={300}` or `{400}`), verified `slot()` geometry and shortened `"Flags @16–18"` → `"Flags 16–18"`, `"5000 · ACC-1"` → `"5000 · A1"`, `"used when the pointer is nil"` → `"used when nil"` | FIXED |
+| All 7 `<GoPlayground>` outputs, `-gcflags=-m` lines (`./main.go:17:2`, `./main.go:21:14`, `new(int64) does not escape`), Go 1.26 `new(expr)` diagnostics, and `unsafe` alignment table (including `complex64` = size 8, align 4) | CORRECT | Executed directly on Go 1.27.4 (`darwin/arm64`) + `go doc builtin.new` + `go doc testing.B.Loop`; every printed output and compiler message matched verbatim | Verified |
+| Both `<CodeWalk>` line ranges (lines 604–609 and 768–775) | CORRECT | Counted exact lines inside both fenced Go blocks (`8-14`, `16-22`, `24-28`, `29-32`; `9-16`, `19-26`, `27-29`, `31-39`, `40-57`, `58-63`) — all aligned | Verified |
+| All 5 Exercise solutions + `<Lab>` starter & fixed solution | CORRECT | Executed on Go 1.27.4: all 5 exercise solutions pass and match comments; Lab starter prints `FAIL size 40 > 24 bytes` (does not print `ALL CHECKS PASS`); fixed solution prints `Transaction size: 24 bytes` and `ALL CHECKS PASS` | Verified |
+| Prior audit items #21–#23 (earlier draft's "2-3 vs ~2" wording, bare "3x the throughput", "10-50x faster") | ALREADY FIXED | Chapter rewrite replaced all three with real Apple Silicon benchmark measurements (0.44 / 0.80 / 0.64 / 3.14 ms; 1.8× SoA vs AoS, 4–7× shuffled pointers) | ALREADY FIXED |
+
 ## Audit log
 
 | # | Claim (as written) | Verdict | Source (fetched) | Proposed fix (NOT applied) |

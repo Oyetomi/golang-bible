@@ -1,9 +1,21 @@
 # Accuracy audit — representing-money
 
 Chapter: `content/part-3/01-representing-money.mdx`
-Tier 2 (correctness-critical). REPORT ONLY — no content file was edited.
+Tier 2 (correctness-critical). Proofread verified & updated (2026-12-25, Go 1.27.4).
 
-## Audit log
+## Proofread pass updates (2026-12-25)
+
+| Claim / item | Verdict | Source / verification | Status |
+|---|---|---|---|
+| Prior audit WRONG items (#1 `5 credits != 0.50`, #9 `±92 trillion`, #17 FX `Float64()` rounding) | ALREADY FIXED before this pass | Chapter was rebuilt on Go 1.27: float drift uses 10M × `$0.10`, `int64` range says `~$92 quadrillion`, FX conversion uses exact `big.Int` + `MulRat`. | Verified in file |
+| `mulRatInt64` fast path: `case 2*r > d, 2*r == d && ...` (line 624) | **WRONG (signed `int64` overflow)** | Verified on Go 1.27.4: when `d > math.MaxInt64/2` and `r > math.MaxInt64/2` (e.g. `mulRatInt64(5e18, 1, 6e18, HalfEven)` or `(MaxInt64-1)/MaxInt64`), `2*r` overflows signed `int64` negative and returns `0, true` instead of `1, true`. | **FIXED** — compare in `uint64` (`twice, ud := uint64(r)*2, uint64(d)`). |
+| Exercise 3 (`Store it in Postgres`): "Write a `Money` column pair (`amount_minor bigint`, `currency char(3)`) and implement `sql.Scanner` and `driver.Valuer` on a type that reads and writes both." | **WRONG (`database/sql` API)** | `go doc database/sql.Scanner` & `database/sql/driver.Valuer`: each binds a **single** column value, not two separate columns. | **FIXED** — revised prompt & solution to put `Scanner`/`Valuer` on `Currency` alongside `amount_minor` (or map `Money` to a PostgreSQL composite column). |
+| Line 203 prose float total `$999,999.99983897` vs printed `999999.9998389754` and QuickCheck `$999,999.99983898` | **IMPRECISE (truncated)** | Executed `floats` on Go 1.27.4: prints `999999.9998389754`. | **FIXED** — updated prose to `$999,999.9998389754`. |
+| Council Regulation (EC) No 1103/97, Article 5 (half-up euro rounding) | VERIFIED | Official EU text: "If the application of the conversion rate gives a result which is exactly half-way, the sum shall be rounded up." | Verified |
+| PostgreSQL `round(double precision)` vs `round(numeric)` | VERIFIED | PostgreSQL docs: `round(double precision)` uses IEEE 754 / C-lib half-to-even; `round(numeric)` rounds ties away from zero. | Verified |
+| `floats`, `jsonnum`, `fx` round-trip count (`1230/10,000`), Lab starter | VERIFIED | Executed on Go 1.27.4 + Node v26.8.1: outputs match verbatim (`649` VAT wrong cents, `9007199254740993` → `9007199254740992`, `1230` round trips); Lab starter fails 11 checks cleanly. | Verified |
+
+## Audit log (prior audit)
 
 | # | Claim (as written) | Verdict | Source (quoted) | Proposed fix (not applied) |
 |---|---|---|---|---|

@@ -1,7 +1,23 @@
 # Accuracy audit — file-servers-cdns
 
 Chapter: `content/part-1/21-file-servers-cdns.mdx`
-Mode: REPORT ONLY (no content file edited). Fixes are proposed, not applied.
+Mode: REPORT ONLY (prior audit below) + Proofread pass updates applied (2026-12-25).
+
+## Proofread pass updates (2026-12-25)
+
+| Claim / item checked | Verdict | Source / verification (Go 1.27.4) | Status |
+|---|---|---|---|
+| Prior audit: Exercise 3 "`ServeContent` derives ETag from modTime and size" | Previously WRONG, fixed in chapter rebuild | Verified in `/usr/local/go/src/net/http/fs.go` (`ServeContent` uses caller-set `ETag` only; `checkIfNoneMatch`/`etagWeakMatch`) and ran Exercise 3 on Go 1.27.4 (`first: 200 "42fca659fdb259e4"`, `second: 304 body bytes: 0`). | **ALREADY FIXED** |
+| Prior audit: `Accept-Ranges: bytes` emitted by `ServeContent` | CORRECT (previously UNVERIFIABLE) | Verified directly in `/usr/local/go/src/net/http/fs.go:398` (`w.Header().Set("Accept-Ranges", "bytes")`) and empirically via Stop 1 `GoPlayground` + `embed.FS` probe on Go 1.27.4. | **Verified** |
+| Prior audit: `embed.FS` `.rodata` layout, sorted index binary search, zero `ModTime` | CORRECT (build-time ModTime already replaced with zero `ModTime` in rebuild) | Verified in `/usr/local/go/src/cmd/compile/internal/staticdata/embed.go:167` (`obj.RODATA\|obj.LOCAL`) and `/usr/local/go/src/embed/embed.go:220,258` (`ModTime()` returns `time.Time{}`, binary search via `sortSearch`); empirically verified `ModTime().IsZero() == true` on Go 1.27.4. Softened "can't fail with 'file not found'" to "can't go missing on disk in production". | **Verified / FIXED** |
+| Prior audit: Go version attributions (`//go:embed` Go 1.16, `FileServerFS`/`ServeFileFS` Go 1.22, `os.OpenRoot`/`os.Root` Go 1.24, `io/fs.ReadLinkFS` Go 1.25) | CORRECT | Verified against `/usr/local/go/api/go1.22.txt`, `go1.24.txt`, `go1.25.txt`, and `go doc embed` / `go doc os.Root`. Added explicit Go 1.22 note for `http.ServeFileFS` alongside `http.FileServerFS`. | **Verified** |
+| Stop 1 Step 4: "`http.FileServer` cleans paths and rejects `..`" | IMPRECISE / WRONG | Verified in `/usr/local/go/src/net/http/fs.go:79-89,822-867,1002` and tested on Go 1.27.4: `http.FileServer` cleans `..` via `path.Clean` (yielding 404 inside root), whereas `http.ServeFile`/`ServeFileFS` explicitly reject `..` with 400 (`containsDotDot`); `http.Dir` also still follows symlinks outside the root (measured `200 TOP_SECRET` vs `os.Root.FS()` refusing it). | **FIXED** |
+| Stop 2 `<RuntimeStage>`: `immutable` described as "'use your copy for a year'" and load 3 after deploy labeled `"2 KB"` while note says new 400 KB bundle is fetched | WRONG | RFC 8246 (`immutable` skips conditional revalidation on reload while fresh; `max-age=31536000` sets the 1-year freshness lifetime) + internal arithmetic (2 KB HTML + 400 KB new bundle = 402 KB). Also defined `immutable` in Stop 2 `<Define>`. | **FIXED** |
+| Stop 3 Step 3 `staticHandler`: unconditional `etags["/"] = etags["/index.html"]` | BUG | Tested on Go 1.27.4: when `staticHandler` is reused in Step 4 on a `static/` tree with no `index.html`, `etags["/"]` gets `""` (`ok == true`), causing `GET /static/` to return a `200` HTML directory listing. Fixed with `if tag, ok := etags["/index.html"]; ok` and updated CodeWalk #2 line ranges + prose line refs. | **FIXED** |
+| Stop 3 Step 1 `//go:embed` rules (`**` failure, `.env` exclusion, `import _ "embed"`) | Verified + enhanced | Tested on Go 1.27.4: `static/**/*.css` fails with `no matching files found` two levels deep; `//go:embed static` excludes `static/.env`. Added `import _ "embed"` rule from `go doc embed` and "why" for `..` and `all:`. | **Verified / FIXED** |
+| Stop 4 Step 3 signed URLs: "`// a separator no path can contain`" and private CDN phrasing + missing output block | IMPRECISE | Tested on Go 1.27.4: `url.Parse` decodes `%0A` into `u.Path` containing `\n`; fixed comment without shifting line numbers. Clarified that `private, no-store` downloads aren't edge-cached (CDN/object store offloads origin + TLS/streaming). Added measured Go 1.27.4 output block after CodeWalk #4. | **FIXED** |
+| Internal consistency: Hero `<RoundTripAnim>` `ETag: "9c9c…"`, `<Scoreboard>` Lab label `"Lab — Embedded FS with 304 + Cache-Control"`, UK/US spelling (`honour`/`behavior`) | INCONSISTENT | Aligned Hero ETag to `"a1e1…"` (matching Stop 2 stage & Stop 3 real SHA-256 output `"a1e17b476bf140ed"`), aligned Scoreboard flag label to actual `<Lab>` title, standardized to US `honor`/`honors`. | **FIXED** |
+| All 9 standalone snippets, 4 `<CodeWalk>` line maps, `<PredictLab>`, and `<Lab>` starter + solution | Verified | Ran all 9 standalone programs, `<PredictLab>`, `<Lab>` starter (fails 3/5 checks, no `ALL CHECKS PASS`), and `<Lab>` solution (passes 5/5 checks, prints `ALL CHECKS PASS`) on Go 1.27.4. All printed outputs and `<CodeWalk>` line numbers match. | **Verified** |
 
 ## Flagged rows
 

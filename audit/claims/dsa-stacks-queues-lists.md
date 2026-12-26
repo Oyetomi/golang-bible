@@ -26,3 +26,15 @@ Slice-as-stack: push `append` O(1) amortized, pop `s[:len-1]` O(1) exact, peek O
 ## Tally
 WRONG: 0 (mechanism) · WRONG-detail: 1 (#1 inbox `[:0]` reset doesn't match the code) · OUTDATED: 0 · IMPRECISE: 1 (valid-parens "≤ n/2" stack bound; minor) · UNVERIFIABLE-but-hedged: 1 (10–50× cache figure) · CORRECT: ~22 spot-checked + flagged rows #2–#6 CORRECT.
 Worst finding: #1 — the UnderTheHood claims the two-stack queue resets inbox to `inbox[:0]`, but the chapter's own code never does that (it drains via `inbox[:n-1]`). The asymptotic claim (amortized O(1)) is still correct; only the described mechanism is wrong, which could confuse a careful reader cross-referencing the code. Frontmatter unchanged: yes (report-only).
+
+## Proofread pass updates (Go 1.27.4)
+
+| Claim | Verdict | Source / Verification |
+|---|---|---|
+| Previous audit #1: `<UnderTheHood>` claimed `TwoStackQueue` resets inbox to `inbox[:0]` | False (fixed) | Updated to match code (`inbox[:n-1]` element-by-element drain retaining capacity). |
+| Valid Parentheses space bound said "up to n/2 openers" | Imprecise (fixed) | Clarified "up to n openers in the worst case, or n/2 for valid strings". |
+| Middle of linked list said "adjust by stopping when `fast.Next == nil` for the first middle" | False (fixed) | Loop already checks `fast.Next != nil`; landing on first middle requires `fast.Next != nil && fast.Next.Next != nil` (after nil-head check). |
+| `<MentalModel>` for monotonic stacks said "values only ever increase" when popping smaller elements for next-greater | False (fixed) | Popping smaller elements maintains a monotonically **decreasing** stack bottom-to-top. Fixed. |
+| Exercise 4 (`decodeString`) claimed `O(n × max_repeat)` time and `O(n)` space | False (fixed) | Nested repeat counts multiply (e.g. `2[2[2[a]]]`); both time and space are `O(len(output))`. Fixed. |
+| `<Recap>` called slice pop and ring-buffer ops "O(1) amortized" | Imprecise (fixed) | Aligned with body & QuickCheck: slice pop and fixed-cap ring buffer ops are O(1) exact. |
+| `<Lab>` ("Reverse a Linked List") starter fails 5/6 cases; solution prints `ALL CHECKS PASS` | True | Verified on `go1.27.4`. |

@@ -13,7 +13,7 @@ You've absorbed ten chapters of Go. Syntax, structs, interfaces, error wrapping,
 
 We're going to build `txstat`: a concurrent transaction-file analyzer. Feed it newline-delimited records, get per-account totals, minimums, maximums, and counts back. It will parse, aggregate concurrently with a worker pool, and print a report — or emit JSON if you ask nicely. The whole thing ships with table-driven tests, a fuzz test for the money parser, and a `-race`-clean concurrency test. By the end of this chapter, the compiler won't be the only thing that can vouch for your code.
 
-All code targets Go 1.26.
+All code targets Go 1.27.
 
 Let's go.
 
@@ -100,7 +100,7 @@ Project time. Everything from Part 1, in one real tool that people could actuall
   files={[
     { path: "go.mod", note: "module github.com/you/txstat, from go mod init" },
     { path: "main.go", note: "package main: flags, cancellation, and the parse → aggregate → report pipeline" },
-    { path: "parse/parse.go", note: "streams CSV rows into Records on a channel" },
+    { path: "parse/parse.go", note: "streams JSON lines into Records on a channel" },
     { path: "parse/parse_test.go", note: "table tests for the parser" },
     { path: "parse/cancel_test.go", note: "the stream stops when its context is cancelled" },
     { path: "parse/parse_fuzz_test.go", note: "FuzzParseCents" },
@@ -109,10 +109,10 @@ Project time. Everything from Part 1, in one real tool that people could actuall
     { path: "report/report.go", note: "prints the totals as a table or JSON" },
     { path: "report/report_test.go", note: "the table and JSON output" }
   ]}
-  run={["go run . -file transactions.csv -workers 4", "go test -race -count=1 ./...", "go test -fuzz=FuzzParseCents -fuzztime=30s ./parse/"]}
+  run={["go run . -file transactions.jsonl -workers 4", "UPDATE_GOLDEN=1 go test ./report", "go test -race -count=1 ./...", "go test -fuzz=FuzzParseCents -fuzztime=30s ./parse/"]}
 >
 
-Four packages: `main` wires them together and nothing else, so every stage can be tested on its own.
+Four packages: three libraries plus `main`. `main` wires them together and nothing else, so every stage can be tested on its own.
 
 </ProjectMap>
 
@@ -164,7 +164,23 @@ Here's the scenario. A fintech startup processes millions of transactions per da
 
 The ops team needs daily summaries — per account, total debits/credits, min/max amounts. They need it fast, they need it scriptable, and right now they have a Python script that takes four minutes on a large file. You're going to replace it with a Go binary that takes seconds, reads from a file or stdin, and is testable without touching the filesystem.
 
-### Module and layout
+### Step 1: create the module
+
+Start with an empty directory and one command. `go mod init` writes `go.mod`, the file that names your module and records which Go version it targets:
+
+```sh
+mkdir txstat && cd txstat
+go mod init github.com/you/txstat
+mkdir parse aggregate report
+```
+
+You should see:
+
+```text
+go: creating new go.mod: module github.com/you/txstat
+```
+
+Now the shape. Three library packages, each with exactly one job, plus `main` to wire them together:
 
 ```
 txstat/
@@ -181,136 +197,34 @@ txstat/
     └── report_test.go
 ```
 
-Three packages. Each one does exactly one thing. `parse` reads records; `aggregate` computes stats; `report` formats output. `main.go` wires them together with flags and I/O.
+`parse` turns bytes into records; `aggregate` computes per-account stats; `report` formats the result. `main.go` does no real work — it reads flags, opens the input, calls the three stages in order, and turns an error into an exit code.
 
-```
-go mod init github.com/you/txstat
-```
+**Build order matters.** `main` imports all three packages, so the whole binary will not build until `report` exists at the end of Stop 4. That is normal for a multi-package program. Until then, build one package at a time: `go build ./parse` prints nothing on success. In the Unix world, silence plus exit code 0 is the success signal; errors are what make noise.
 
-<Define term="CLI / flag parsing" since="Go Fundamentals: Syntax, Types & Control Flow (Part 1)">
-A **CLI (command-line interface)** is a program you invoke from the shell by name, optionally followed by **flags** — named options like `-workers 4` or `-json`. Go's standard `flag` package reads those flags from `os.Args` and stores the parsed values in typed pointers you dereference after `flag.Parse()`. Why it matters: a well-designed flag surface is the difference between a tool that's trivially testable (pass any reader, any writer) and one that's hard-wired to `os.Stdin` and impossible to test without spawning a subprocess.
+### Step 2: choose the flag surface
+
+The tool needs four flags. Before you write them, know what `flag` is doing.
+
+<Define term="CLI / flag parsing" since="Command-Line Tools: flag, Cobra & TUIs (Part 1)">
+A **CLI (command-line interface)** is a program you invoke from the shell by name, optionally followed by **flags** — named options like `-workers 4` or `-json`. **Flag parsing** is the step that reads those strings and converts them into typed values. Go's standard `flag` package reads `os.Args[1:]` (everything after the binary name), matches each registered flag by name, and writes the parsed value through a pointer you registered. Why it matters: parsing at the edge means the rest of the program receives clean, typed values instead of raw strings.
 </Define>
 
-### Flags first
+<Define term="Pointer and address">
+A **pointer** is a value that stores the memory **address** of another value. `&x` means "the address of x"; if `p := &x`, then `p` is a pointer and `*p` means "the value at that address" — read it or assign through it. A pointer is how one function can let another function write into its variable: `flag.Int` hands you a pointer, and `flag.Parse` writes the parsed number through it. Why it matters: once you can read `*p` as "the thing p points at", the `*workers` in the print statement stops looking like punctuation.
+</Define>
 
-```go noverify title="txstat/main.go"
-// main.go — the wiring layer. No logic lives here; only flag parsing and plumbing.
-package main
-
-import (
-	"context"
-	"flag"
-	"fmt"
-	"io"
-	"os"
-	"os/signal"
-	"syscall"
-
-	"github.com/you/txstat/aggregate"
-	"github.com/you/txstat/parse"
-	"github.com/you/txstat/report"
-)
-
-func main() {
-	// Define flags before parsing. Keep defaults sensible so the tool
-	// works out of the box with no arguments.
-	workers := flag.Int("workers", 4, "number of concurrent aggregation workers")
-	jsonOut := flag.Bool("json", false, "emit JSON instead of a human-readable table")
-	top := flag.Int("top", 0, "show only the top N accounts by total (0 = all)")
-	file := flag.String("file", "", "input file (default: read from stdin)")
-	flag.Parse()
-
-	// Wire up cancellation so Ctrl-C flushes and exits cleanly.
-	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
-	defer stop()
-
-	// Open the input — file or stdin. The rest of the program only sees
-	// an io.Reader, which means tests can pass any reader they like.
-	var r io.Reader = os.Stdin
-	if *file != "" {
-		f, err := os.Open(*file)
-		if err != nil {
-			fmt.Fprintf(os.Stderr, "txstat: open: %v\n", err)
-			os.Exit(1)
-		}
-		defer f.Close()
-		r = f
-	}
-
-	// Parse, aggregate, report — three clearly separated stages.
-	records, errs := parse.Stream(ctx, r) // channel of parsed records
-	stats, err := aggregate.Run(ctx, records, *workers)
-	if err != nil {
-		fmt.Fprintf(os.Stderr, "txstat: aggregate: %v\n", err)
-		// Drain parse errors too before we exit.
-		for e := range errs {
-			fmt.Fprintf(os.Stderr, "txstat: parse: %v\n", e)
-		}
-		os.Exit(1)
-	}
-	// Surface any parse errors that didn't kill the run.
-	for e := range errs {
-		fmt.Fprintf(os.Stderr, "txstat: parse warning: %v\n", e)
-	}
-
-	if err := report.Write(os.Stdout, stats, *top, *jsonOut); err != nil {
-		fmt.Fprintf(os.Stderr, "txstat: report: %v\n", err)
-		os.Exit(1)
-	}
-}
-```
-
-<GoPlayground>
-
-```go
-// This is main.go's shape — the full build is multi-package, so this
-// playground shows just the flag-parsing skeleton. The real binary is in
-// the chapter's project repo.
-package main
-
-import (
-	"flag"
-	"fmt"
-	"os"
-)
-
-func main() {
-	workers := flag.Int("workers", 4, "number of concurrent aggregation workers")
-	jsonOut := flag.Bool("json", false, "emit JSON output")
-	top := flag.Int("top", 0, "show top N accounts (0 = all)")
-	file := flag.String("file", "", "input file (default: stdin)")
-	flag.Parse()
-
-	fmt.Printf("workers=%d  json=%v  top=%d  file=%q  extra-args=%v\n",
-		*workers, *jsonOut, *top, *file, flag.Args())
-	_ = os.Stdout // placeholder — the real program writes here
-}
-```
-
-</GoPlayground>
-
-<UnderTheHood title="How flag.Parse() and os.Args work">
-
-When you call `flag.Parse()`, Go's `flag` package reads `os.Args[1:]` — everything after the binary name. Each element is either a flag (`-workers 4` or `-workers=4`) or a positional argument.
-
-**How flag values are stored.** `flag.Int("workers", 4, "…")` allocates an `int`, registers it by name in the default `FlagSet`, and returns a pointer to that int. When `Parse()` sees `-workers 8`, it writes `8` through that pointer. You dereference it after `Parse()` returns with `*workers`. This is why you must call `flag.Parse()` before using any flag value — the pointer's target is still the default until then.
-
-**`FlagSet` is the real type.** `flag.Parse()` is just a method call on the package-level `flag.CommandLine` — a `*flag.FlagSet` pre-initialized with the binary name. In tests you create your own `FlagSet` so you can parse flags without touching `os.Args` and without exiting the test process when a required flag is missing (the default `ExitOnError` would call `os.Exit(2)` — fatal for a test). Use `flag.NewFlagSet("test", flag.ContinueOnError)` in tests.
-
-**`os.Args` is a plain slice.** `os.Args[0]` is the executable path; `os.Args[1:]` is everything the shell passed. On Linux the kernel fills the `argv` array; the Go runtime copies it into the slice. There's nothing magic here — `flag` just iterates it.
-
-**POSIX vs. GNU style.** Go's `flag` package is intentionally minimal and non-POSIX: it accepts `-flag value`, `-flag=value`, and `--flag value` (double-dash works), but it does *not* support combined single-letter flags like `-abc` meaning `-a -b -c`. That's a deliberate trade-off for simplicity. If you need subcommands and GNU-style parsing, reach for `github.com/spf13/cobra` — but for most CLIs, `flag` is exactly enough.
-
-</UnderTheHood>
+Picture the parse before reading the program. `flag.Parse()` walks left to right, writes each value through the pointer you registered, and stops at the first argument that is not a flag:
 
 <RuntimeStage
   title="flag.Parse() walking os.Args (real runs of a three-flag program)"
   kicker="flag · left to right, stops at the first non-flag"
+  width={500}
+  height={430}
   zones={[
-    { id: "args", label: "os.Args[1:]", sub: "-workers 8 -json -file tx.log", x: 16, y: 16, w: 356, h: 200, kind: "queue" },
-    { id: "parse", label: "flag.Parse()", sub: "writes through the pointers you registered", x: 388, y: 16, w: 356, h: 200, kind: "cpu" },
-    { id: "vals", label: "workers=8 json=true file=\"tx.log\"", sub: "args=[]", x: 16, y: 236, w: 356, h: 200, kind: "exit" },
-    { id: "stop", label: "first non-flag: parsing stops", sub: "the rest lands in flag.Args()", x: 388, y: 236, w: 356, h: 200, kind: "wait" }
+    { id: "args", label: "os.Args[1:]", sub: "-workers 8 -json -file tx.log", x: 10, y: 10, w: 235, h: 195, kind: "queue" },
+    { id: "parse", label: "flag.Parse()", sub: "writes through registered pointers", x: 255, y: 10, w: 235, h: 195, kind: "cpu" },
+    { id: "vals", label: "workers=8 json=true", sub: "file=\"tx.log\" args=[]", x: 10, y: 215, w: 235, h: 195, kind: "exit" },
+    { id: "stop", label: "first non-flag stops parse", sub: "rest lands in flag.Args()", x: 255, y: 215, w: 235, h: 195, kind: "wait" }
   ]}
   actors={[
     { id: "a1", label: "-workers 8", kind: "value" }, { id: "a2", label: "-json", kind: "value" }, { id: "a3", label: "-file tx.log", kind: "value" }, { id: "a4", label: "extra.txt -workers 2", kind: "value" }
@@ -329,16 +243,215 @@ When you call `flag.Parse()`, Go's `flag` package reads `os.Args[1:]` — everyt
   caption="flag.Parse reads left to right and stops at the first non-flag argument. Everything from there on is flag.Args()."
 />
 
+The smallest program that shows the whole mechanism is just four registrations, one `Parse`, and one print. **Watch the `*` in the print:** `workers` is an `*int` (a pointer), so `*workers` means "the int it points at."
+
+<GoPlayground>
+
+```go
+package main
+
+import (
+	"flag"
+	"fmt"
+)
+
+func main() {
+	// Each constructor registers a flag and returns a pointer to its value.
+	workers := flag.Int("workers", 4, "number of concurrent aggregation workers")
+	jsonOut := flag.Bool("json", false, "emit JSON output")
+	top := flag.Int("top", 0, "show top N accounts (0 = all)")
+	file := flag.String("file", "", "input file (default: stdin)")
+
+	// Parse fills those pointers from os.Args[1:].
+	flag.Parse()
+
+	// Dereference each pointer to read what Parse stored.
+	fmt.Printf("workers=%d  json=%v  top=%d  file=%q  extra-args=%v\n",
+		*workers, *jsonOut, *top, *file, flag.Args())
+}
+```
+
+</GoPlayground>
+
+The playground runs with no arguments, so pressing Run prints the defaults:
+
+```text
+workers=4  json=false  top=0  file=""  extra-args=[]
+```
+
+Run it from a shell with flags and you get the parsed values:
+
+```sh
+go run . -workers 8 -json -file tx.log
+```
+
+```text
+workers=8  json=true  top=0  file="tx.log"  extra-args=[]
+```
+
+<UnderTheHood title="How flag.Parse() and os.Args work">
+
+When you call `flag.Parse()`, Go's `flag` package reads `os.Args[1:]` — everything after the binary name. Each element is either a flag (`-workers 4` or `-workers=4`) or a positional argument.
+
+**How flag values are stored.** `flag.Int("workers", 4, "…")` allocates an `int`, registers it by name in the default `FlagSet`, and returns a pointer to that int. When `Parse()` sees `-workers 8`, it writes `8` through that pointer. You dereference it after `Parse()` returns with `*workers`. This is why you must call `flag.Parse()` before using any flag value — the pointer's target is still the default until then.
+
+**`FlagSet` is the real type.** `flag.Parse()` is just a method call on the package-level `flag.CommandLine` — a `*flag.FlagSet` pre-initialized with the binary name. In tests you create your own `FlagSet` so you can parse flags without touching `os.Args` and without exiting the test process when a required flag is missing (the default `ExitOnError` would call `os.Exit(2)` — fatal for a test). Use `flag.NewFlagSet("test", flag.ContinueOnError)` in tests.
+
+**`-h` is not an error.** The flag package handles `-h` and `-help` itself: it prints the generated usage text and exits with code 0. The usage text goes to **stderr**, because it is documentation for a human, not data for the next program in a pipe. That distinction is the next step.
+
+**`os.Args` is a plain slice.** `os.Args[0]` is the program name as invoked (typically the executable path); `os.Args[1:]` is everything the shell passed. On Linux the kernel fills the `argv` array; the Go runtime copies it into the slice. There's nothing magic here — `flag` just iterates it.
+
+**POSIX vs. GNU style.** Go's `flag` package is intentionally minimal and non-POSIX (POSIX — the Portable Operating System Interface standard that Unix command-line utilities follow): it accepts `-flag value`, `-flag=value`, and `--flag value` (double-dash works), but it does *not* support combined single-letter flags like `-abc` meaning `-a -b -c`. It also has no subcommands. That is a deliberate trade-off for simplicity. The next chapter covers `flag.FlagSet` dispatch, Cobra, and the frameworks that add those features.
+
+</UnderTheHood>
+
+### Step 3: decide the process contract
+
+Before `main` gets longer, pin down where its bytes go and what its exit code means. Every shell script that calls `txstat` depends on both.
+
+<Define term="Interface and io.Reader">
+An **interface** is a set of method signatures. A type satisfies an interface automatically by having those methods — there is no `implements` keyword. `io.Reader` is the interface with one method, `Read([]byte) (int, error)`; anything that can produce bytes (a file, a network connection, a `strings.Reader`, a pipe) satisfies it. Why it matters: `parse.Stream(ctx, r io.Reader)` does not care where the bytes come from, so the same code works for a file, stdin, and a test string.
+</Define>
+
+<Define term="stdin, stdout, stderr">
+Every process starts with three standard streams. **stdin** (file descriptor 0) is where input arrives — the terminal, a file redirect, or a pipe from another command. **stdout** (1) is where the program's actual output goes: the data a caller wants to pipe or capture. **stderr** (2) is for diagnostics — errors, warnings, progress, and usage text. In Go they are `os.Stdin`, `os.Stdout`, and `os.Stderr` (all `*os.File`): `os.Stdin` implements `io.Reader`, while `os.Stdout` and `os.Stderr` implement `io.Writer`, so any function that accepts those interfaces can be tested with a `strings.Reader` or `bytes.Buffer`. Why it matters: `txstat -json | jq .` (piping into `jq`, a command-line JSON processor) works only if JSON goes to stdout and every warning goes to stderr. Mix them and the downstream program receives garbage.
+</Define>
+
+<Define term="Exit code">
+An **exit code** is the small integer a process returns to its parent when it ends. `0` means success; any non-zero value means failure. By convention `1` is a general error, `2` is a usage error (bad flags or arguments), and `130` means "terminated by Ctrl-C" (`128 + 2`, where 2 is SIGINT). Shells and CI (continuous integration) pipelines branch on it: `./txstat -file today.jsonl && ./deploy.sh` only deploys when the command exits 0. Why it matters: printing an error is not enough — automation reads the exit code, not your stderr.
+</Define>
+
+<Define term="Signal and context cancellation" since="The context Package, In Depth (Part 1)">
+A **signal** is an operating-system notification delivered to a running process. **SIGINT** is what Ctrl-C sends; **SIGTERM** is the standard "please shut down" signal from a supervisor or container runtime. Go delivers catchable signals through `os/signal`. A **context** carries a cancellation request, and optionally a **deadline** (a time at which it cancels itself), across function calls. `ctx.Done()` returns a channel that is closed when cancellation happens; a `select` on it wakes up. `signal.NotifyContext` ties the two together: it returns a context that is cancelled when one of the named signals arrives, plus a `stop` function that unregisters the handler. Why it matters: this is how a long-running command stops doing work without killing the process mid-write.
+</Define>
+
+Here is the contract in action. `-h` is a request for help, so it exits 0 and writes usage to stderr:
+
+```sh
+./txstat -h
+```
+
+```text
+Usage of ./txstat:
+  -file string
+    	input file (default: stdin)
+  -json
+    	emit JSON output
+  -top int
+    	show top N accounts (0 = all)
+  -workers int
+    	number of concurrent aggregation workers (default 4)
+```
+
+An unknown flag is a usage error. It prints the same usage text to stderr and exits 2:
+
+```sh
+./txstat -bogus
+echo $?
+```
+
+```text
+flag provided but not defined: -bogus
+Usage of ./txstat:
+  -file string
+    	input file (default: stdin)
+  -json
+    	emit JSON output
+  -top int
+    	show top N accounts (0 = all)
+  -workers int
+    	number of concurrent aggregation workers (default 4)
+2
+```
+
+Those two runs look similar on screen. They are completely different to a script, and that difference is the exit code: 0 for help, 2 for a usage mistake. A missing input file later in the project will use 1 for a general runtime error.
+
+### Step 4: grow the skeleton into the real wiring
+
+You now know the four flags and the process contract. The full `main.go` adds the three stages and the cancellation handling; it is shown in Stop 4, after the packages it calls exist. For now, the skeleton is enough to prove that flags parse and that defaults are sensible.
+
+**Checkpoint:** `go build .` in `txstat/` should succeed with the skeleton in `main.go`, and `go run . -workers 2` should print `workers=2`. If it does, Stop 1 is done. The next stop writes the parser that turns each input line into a `Record`.
 
 ## Parse
 
 *Stop 2 of 5.*
 
-<Define term="stdin / stdout / bufio">
-**`stdin`** is the default source of bytes a program reads from (the terminal, or a pipe from another command). **`stdout`** is where it writes results. In Go, both are `*os.File` values (`os.Stdin`, `os.Stdout`) that implement `io.Reader` and `io.Writer` — meaning any function that accepts those interfaces works equally well with a file, a pipe, or a test's `strings.NewReader`. **`bufio`** wraps an `io.Reader` with a buffer and a line scanner: instead of issuing one read syscall per byte, it reads a large chunk, then hands your code one line at a time. Without buffering, reading a 50 GB file line-by-line would drown the kernel in syscalls. Why it matters: accepting `io.Reader` instead of `*os.File` is the single change that makes every I/O function in this project independently testable without touching the filesystem.
+<Define term="bufio.Scanner and streaming">
+A **stream** is data read a piece at a time instead of all at once. **`bufio.Scanner`** wraps an `io.Reader` with a buffer and splits the stream into lines: it reads a large chunk from the file, then hands your loop one line per `Scan()` call. Without buffering, reading a 50 GB file would issue a syscall (a system call into the OS kernel) per tiny read and spend most of its time in the kernel. Why it matters: streaming keeps memory flat no matter how large the file is — the program holds one line and one record at a time, not the whole file.
 </Define>
 
+<Define term="Goroutine and channel" since="Concurrency (Part 1)">
+A **goroutine** is a function running concurrently with the rest of the program, scheduled by the Go runtime. A **channel** is a typed pipe that goroutines use to send values to each other safely: `ch <- v` sends, `<-ch` receives, and `close(ch)` tells every receiver that no more values are coming. Why it matters: `Stream` starts one goroutine to read the file while the caller consumes records on the main goroutine. The channel is the handoff point; without it the caller and the reader would need shared memory and a lock.
+</Define>
+
+Picture the parser before reading it. One goroutine pulls lines from the input. Each line becomes either a `Record` on the record channel or an `error` on the error channel. A bad line does **not** stop the reader:
+
+<Scene
+  title="One parser goroutine, two output channels"
+  actors={[
+    { id: "file", label: "input file or stdin" },
+    { id: "parser", label: "Stream goroutine" },
+    { id: "worker", label: "aggregate.Run" },
+  ]}
+  rows={2}
+  cols={4}
+  cells={[
+    { id: "A1", label: "line 1" }, { id: "A2", label: "line 2" },
+    { id: "A3", label: "line 3" }, { id: "A4", label: "line 4" },
+    { id: "B1", label: "parser" }, { id: "B2", label: "records" },
+    { id: "B3", label: "errors" }, { id: "B4", label: "workers" },
+  ]}
+  frames={[
+    {
+      caption: "The scanner reads one line at a time. Nothing has been parsed yet; the two output channels are empty.",
+      beat: "problem",
+      actors: [{ id: "file", state: "active" }, { id: "parser", state: "idle" }, { id: "worker", state: "wait" }],
+      cells: [
+        { id: "A1", state: "active", label: "line 1" }, { id: "A2", state: "idle" }, { id: "A3", state: "idle" }, { id: "A4", state: "idle" },
+        { id: "B1", state: "active", label: "parser" }, { id: "B2", state: "idle", label: "records" }, { id: "B3", state: "idle", label: "errors" }, { id: "B4", state: "wait", label: "workers" },
+      ],
+    },
+    {
+      caption: "Line 1 decodes into a Record and is sent on the record channel. The parser immediately starts the next line.",
+      actors: [{ id: "file", state: "active" }, { id: "parser", state: "active" }, { id: "worker", state: "active" }],
+      cells: [
+        { id: "A1", state: "done", label: "line 1 ✓" }, { id: "A2", state: "active", label: "line 2" }, { id: "A3", state: "idle" }, { id: "A4", state: "idle" },
+        { id: "B1", state: "active", label: "parser" }, { id: "B2", state: "done", label: "Record" }, { id: "B3", state: "idle", label: "errors" }, { id: "B4", state: "active", label: "workers" },
+      ],
+    },
+    {
+      caption: "Line 3 is malformed. It goes to the error channel; the reader logs it and continues with line 4. One bad record does not poison the file.",
+      beat: "problem",
+      actors: [{ id: "file", state: "warn" }, { id: "parser", state: "active" }, { id: "worker", state: "active" }],
+      cells: [
+        { id: "A1", state: "done", label: "line 1 ✓" }, { id: "A2", state: "done", label: "line 2 ✓" }, { id: "A3", state: "bad", label: "line 3 ✗" }, { id: "A4", state: "active", label: "line 4" },
+        { id: "B1", state: "active", label: "parser" }, { id: "B2", state: "done", label: "Record" }, { id: "B3", state: "warn", label: "error" }, { id: "B4", state: "active", label: "workers" },
+      ],
+    },
+    {
+      caption: "Input exhausted. The parser closes both channels. The workers see the closed record channel and finish. The error channel must be read too, or a full buffer blocks the parser.",
+      beat: "solution",
+      actors: [{ id: "file", state: "done" }, { id: "parser", state: "done" }, { id: "worker", state: "done" }],
+      cells: [
+        { id: "A1", state: "done", label: "line 1 ✓" }, { id: "A2", state: "done", label: "line 2 ✓" }, { id: "A3", state: "bad", label: "line 3 ✗" }, { id: "A4", state: "done", label: "line 4 ✓" },
+        { id: "B1", state: "done", label: "parser" }, { id: "B2", state: "done", label: "closed" }, { id: "B3", state: "warn", label: "closed" }, { id: "B4", state: "done", label: "done" },
+      ],
+    },
+  ]}
+  caption="The parser is a single goroutine with two outputs. Records flow to the aggregator; errors flow to whoever is draining them. Both channels must have a reader."
+/>
+
+The code is longer than the picture because it handles the ugly cases. **Watch three lines:** `out := make(chan Record, 64)` creates the buffered record channel; each `errc <- …` is a send that can block if the error channel fills; and the final `select { case out <- rec: case <-ctx.Done(): }` is what lets Ctrl-C interrupt a send.
+
 The parser lives in its own package so it's testable without running the full program. Its job: read an `io.Reader` line by line, parse each JSON record, and emit a channel of results. Errors go on a separate channel so the caller can decide whether a bad line is fatal.
+
+<CodeWalk title="Read Stream: one goroutine, two channels" steps={[
+  { lines: "12-18", note: "Record is the typed handoff. Account, AmountCents and Type are the only fields the rest of the program needs." },
+  { lines: "20-27", note: "Stream returns two receive-only channels immediately. out is buffered at 64 records; errc is buffered at 16 errors. The buffers let the parser run ahead of a slow consumer for a while." },
+  { lines: "29-41", note: "The whole file is read inside one goroutine. The two defers close the channels on every return path, so consumers ranging over them always finish. Before each line, a non-blocking select checks whether the context was cancelled." },
+  { lines: "43-56", note: "A line becomes a Record only if it is valid JSON, has an account, and has a non-negative amount. Each failure is sent on errc, then continue moves to the next line: a bad record never stops the stream." },
+  { lines: "57-71", note: "The send is a select, so a cancelled context can abandon a send that has no receiver. After the loop, Scanner.Err reports read failures that Scan itself cannot return." }
+]}>
 
 ```go title="txstat/parse/parse.go"
 // parse/parse.go
@@ -363,7 +476,8 @@ type Record struct {
 // Stream reads r line by line, parses each line as a Record, and sends the
 // result on the returned channel. Parse errors go on the error channel.
 // Both channels are closed when r is exhausted or ctx is cancelled.
-// Callers must drain both channels to avoid goroutine leaks.
+// Callers must drain both channels concurrently: a full error buffer
+// blocks the parser just as surely as an unread record channel.
 func Stream(ctx context.Context, r io.Reader) (<-chan Record, <-chan error) {
 	out := make(chan Record, 64) // buffered — don't block the scanner
 	errc := make(chan error, 16) // errors are infrequent; small buffer is fine
@@ -384,7 +498,7 @@ func Stream(ctx context.Context, r io.Reader) (<-chan Record, <-chan error) {
 
 			var rec Record
 			if err := json.Unmarshal(sc.Bytes(), &rec); err != nil {
-				// Wrap the error with context so the caller knows which line.
+				// Wrap the error with context so the caller knows which stage failed.
 				errc <- fmt.Errorf("parse: %w", err)
 				continue // skip the bad line, keep going
 			}
@@ -412,6 +526,10 @@ func Stream(ctx context.Context, r io.Reader) (<-chan Record, <-chan error) {
 	return out, errc
 }
 ```
+
+</CodeWalk>
+
+The runnable copy below drops the two validation branches so the mechanism stays visible. **Watch the order of the output:** all three good lines print first, then the error from the bad line. The parser did not stop.
 
 <GoPlayground>
 
@@ -475,25 +593,36 @@ not-json`
 
 </GoPlayground>
 
+Expected output:
+
+```text
+parsed: account=acct_001 amount=1499 type=debit
+parsed: account=acct_002 amount=5000 type=credit
+parsed: account=acct_001 amount=200 type=debit
+error: parse: invalid character 'o' in literal null (expecting 'u')
+```
+
+The exact JSON error text comes from `encoding/json`; the point is that it arrives on the error channel while the good records still flow. (This four-line demo can drain `errs` after `records` only because one error fits inside `errc`'s buffer of 4; on real input with many bad lines, you must drain `errs` concurrently in its own goroutine — as `main.go` does in Stop 4 — or a full error buffer will block the parser.)
+
 <QuickCheck
   question="Why does Stream return two channels instead of one channel of a (Record, error) struct?"
   options={[
     "Two channels is always faster than one",
-    "Errors are infrequent — a separate buffered error channel lets the hot path avoid an interface allocation per record and lets the caller treat errors as advisory",
+    "Errors are infrequent and independent of the records — a separate buffered channel lets the caller handle them without interleaving them into the data stream",
     "Go channels cannot carry interface values",
     "It makes the code easier to read"
   ]}
   answer={1}
-  explain={'Errors are rare and advisory here — a bad line shouldn\'t block the good ones. A separate error channel lets the main data channel run at full speed with a concrete type (no interface{} boxing), and gives the caller the flexibility to treat errors as warnings rather than hard stops.'}
+  explain={'A bad line is advisory here: the parser reports it and keeps reading. Keeping errors off the record channel means the aggregator never branches on a result type for every record, and the caller can decide separately whether errors are warnings or fatal. The cost is that both channels need a reader.'}
 />
 
 ### The cents rule
 
-Notice `AmountCents int64` — not `float64`. This isn't a style choice. It's correctness. Financial systems that use float arithmetic have a long, storied history of inventing or destroying fractions of cents at scale. An `int64` holding cents can represent every amount up to about $92 trillion without losing a single cent. A `float64` can't reliably represent `0.1`. We enforce this at the type level in the parser so the rest of the program never has to think about it.
+Notice `AmountCents int64` — not `float64`. This isn't a style choice. It's correctness. Financial systems that use float arithmetic have a long, storied history of inventing or destroying fractions of cents at scale. An `int64` holding cents can represent every amount up to about \$92.2 quadrillion without losing a single cent. A `float64` can't reliably represent `0.1`. We enforce this at the type level in the parser so the rest of the program never has to think about it.
 
 <Callout kind="warn" title="Amount fields from external APIs are often strings">
 
-Some payment APIs send `"amount": "14.99"` — a decimal string to avoid the float problem on the wire. If your input uses that format, parse it as a string and convert: multiply by 100 and round, or use `strconv.ParseFloat` then `math.Round`. Never store the float; convert to `int64` cents immediately in the parser. The fuzz test below will make sure your conversion is correct under adversarial input.
+Some payment APIs send `"amount": "14.99"` — a decimal string to avoid the float problem on the wire. If your input uses that format, split on the decimal point and parse dollars and cents directly as integers (the cleanest, zero-float approach), or — only for small, bounded amounts — parse with `strconv.ParseFloat`, multiply by 100, and call `math.Round`. Never store the float; convert to `int64` cents immediately in the parser. A fuzz test like the one in Stop 5 will make sure your conversion holds up under adversarial input.
 
 </Callout>
 
@@ -513,7 +642,7 @@ Two ways to get order back, and the choice matters:
 
 **Collect then sort.** Gather into a channel and sort at the end. Fine when a total order exists to sort by; useless when the input order *is* the order.
 
-The second thing concurrency takes away is a simple error story. With one goroutine an error returns. With five, several can fail at once — so you decide up front whether the first error cancels the rest (`errgroup` with a context) or whether all failures are collected and reported together.
+The second thing concurrency takes away is a simple error story. With one goroutine an error returns. With five, several can fail at once — so you decide up front whether the first error cancels the rest (for example with `errgroup` from `golang.org/x/sync/errgroup`, which runs a group of goroutines under a shared context) or whether all failures are collected and reported together.
 
 Neither is harder than the sequential version. They are just decisions the sequential version never made you make.
 
@@ -524,12 +653,14 @@ Neither is harder than the sequential version. They are just decisions the seque
 *Stop 3 of 5.*
 
 <Define term="Worker pool" since="Concurrency Patterns (Part 2)">
-A **worker pool** is a fixed set of goroutines that all read from the same shared channel. You control concurrency by controlling the pool size, not by spawning one goroutine per record (which would launch millions and exhaust memory). Each worker loops: receive a record, process it, loop back. When the channel closes, workers exit. Why it matters: unbounded goroutine spawning crashes under large workloads; a bounded pool gives you parallel throughput with predictable resource usage. The pattern goes deep in Concurrency Patterns (Part 2).
+A **worker pool** is a fixed set of goroutines that all read from the same shared channel. You control concurrency by controlling the pool size, not by spawning one goroutine per record (which would launch millions and exhaust memory). Each worker loops: receive a record, process it, loop back. When the channel closes, workers exit. A **mutex** is a lock that lets one goroutine at a time enter a critical section. A single shared map behind a mutex is the straightforward alternative to the per-worker maps we build here. Why it matters: unbounded goroutine spawning crashes under large workloads; a bounded pool gives you parallel throughput with predictable resource usage. The pattern goes deep in Concurrency Patterns (Part 2).
 </Define>
 
-Now the reason ops is going to love this tool. A 50 GB transaction file has millions of records. Parsing them sequentially is fine — the bottleneck is disk I/O, not CPU. But *aggregating* them — computing per-account stats — can be done in parallel if we shard work by account. We'll use a classic bounded worker pool: a fixed number of goroutines draining a shared jobs channel.
+Now the reason ops is going to love this tool. A 50 GB transaction file has millions of records. Parsing them sequentially is fine — the bottleneck is disk I/O, not CPU. But *aggregating* them — computing per-account stats — can be done in parallel by spreading records across workers, giving each worker its own private map, and merging once at the end. We'll use a classic bounded worker pool: a fixed number of goroutines draining a shared jobs channel.
 
-The package's output is one `Stats` per account. Amounts are integer cents, so totals are exact:
+### Step 1: give every worker its own map
+
+The package computes one `Stats` per account. Amounts are integer cents, so totals are exact:
 
 ```go title="txstat/aggregate/aggregate.go · lines 1–19"
 // aggregate/aggregate.go
@@ -576,6 +707,8 @@ func Run(ctx context.Context, records <-chan parse.Record, workers int) (map[str
 	var wg sync.WaitGroup
 ```
 
+### Step 2: drain the shared channel
+
 Each worker loops on a `select` with two cases: the next record, or cancellation. When the parse stage closes `records`, `ok` is false: every record has been handed out, so the worker sends its map and returns. `wg.Go` (Go 1.25) starts the goroutine and does the `Add`/`Done` bookkeeping itself:
 
 ```go title="txstat/aggregate/aggregate.go · lines 40–61"
@@ -602,6 +735,8 @@ Each worker loops on a `select` with two cases: the next record, or cancellation
 		})
 	}
 ```
+
+### Step 3: merge after the workers finish
 
 One small goroutine waits for all the workers and then closes `resultc`, which is what lets the loop below use `range` and know when to stop. The merge happens here, in one goroutine, so it needs no lock either. The first error (a cancellation) is kept and returned with whatever was aggregated:
 
@@ -674,11 +809,11 @@ func merge(dst, src map[string]*Stats) {
 }
 ```
 
-Formatting stays in integer arithmetic too: dollars are `cents/100`, cents are `cents%100`, and the sign is handled separately so that -1499 prints as `$-14.99`:
+Formatting stays in integer arithmetic too: dollars are `cents/100`, cents are `cents%100`, and the sign is handled separately so that -1499 prints as `-$14.99`:
 
 ```go title="txstat/aggregate/aggregate.go · lines 126–135"
 // CentsToDisplay formats integer cents as a human-readable dollar string.
-// $-14.99 for a net debit of 1499 cents. Never uses float arithmetic.
+// -$14.99 for a net debit of 1499 cents. Never uses float arithmetic.
 func CentsToDisplay(cents int64) string {
 	sign := ""
 	if cents < 0 {
@@ -689,6 +824,16 @@ func CentsToDisplay(cents int64) string {
 }
 ```
 
+The runnable version below is the same pattern with the types shrunk to their essentials. **Watch where the lock is not:** there is no mutex anywhere. Each worker only ever touches `local`, a map that no other goroutine can see. The merge runs after `wg.Wait`, on one goroutine, so it needs no lock either.
+
+<CodeWalk title="Read the worker pool: private maps, one merge" steps={[
+  { lines: "1-21", note: "The demo types: a record is an account plus cents; stats is a total plus a count. The real package adds min, max, and the display formatter." },
+  { lines: "23-31", note: "run creates one result channel with room for every worker, then starts exactly workers goroutines. Each goroutine immediately creates its own local map. That map is the confinement boundary." },
+  { lines: "32-52", note: "Each worker loops on a two-case select. A record means update the local map. A closed records channel means the input is finished: send the local map and return. Cancellation sends the partial map and returns." },
+  { lines: "53-67", note: "A separate goroutine waits for all workers, then closes resultc. Closing is what lets the merge loop range until every worker has reported. The merge copies totals and counts into the one global map." },
+  { lines: "69-92", note: "main fills a buffered channel, closes it, and calls run. The map's iteration order is random, so the demo sorts the account names before printing — a real CLI must do the same or its output will wobble between runs." }
+]}>
+
 <GoPlayground>
 
 ```go
@@ -697,6 +842,7 @@ package main
 import (
 	"context"
 	"fmt"
+	"sort"
 	"sync"
 )
 
@@ -773,7 +919,13 @@ func main() {
 	close(ch)
 
 	result := run(context.Background(), ch, 3)
-	for acct, s := range result {
+	accts := make([]string, 0, len(result))
+	for acct := range result {
+		accts = append(accts, acct)
+	}
+	sort.Strings(accts) // map order is random; sort so the output is stable
+	for _, acct := range accts {
+		s := result[acct]
 		fmt.Printf("%s: total=%d count=%d\n", acct, s.total, s.count)
 	}
 }
@@ -781,26 +933,37 @@ func main() {
 
 </GoPlayground>
 
+</CodeWalk>
+
+Expected output:
+
+```text
+acct_001: total=1699 count=2
+acct_002: total=5000 count=1
+acct_003: total=7500 count=1
+```
+
 <RuntimeStage
   title="Records through the pool, then the merge"
   kicker="txstat pipeline · live"
-  height={452}
+  width={500}
+  height={400}
   zones={[
-    { id: "parse", label: "parse.Stream goroutine", sub: "one JSON line at a time", x: 16, y: 16, w: 232, h: 124, kind: "cpu" },
-    { id: "chan", label: "records channel", x: 264, y: 16, w: 480, h: 124, kind: "queue" },
-    { id: "w1", label: "worker 1's own map", x: 16, y: 156, w: 232, h: 140, kind: "cpu" },
-    { id: "w2", label: "worker 2's own map", x: 264, y: 156, w: 232, h: 140, kind: "cpu" },
-    { id: "w3", label: "worker 3's own map", x: 512, y: 156, w: 232, h: 140, kind: "cpu" },
-    { id: "merge", label: "merge(): the one global map", sub: "built once, after the workers finish", x: 16, y: 312, w: 728, h: 124, kind: "exit" }
+    { id: "parse", label: "parse.Stream", sub: "one line at a time", x: 10, y: 10, w: 170, h: 132, kind: "cpu" },
+    { id: "chan", label: "records channel", x: 190, y: 10, w: 300, h: 132, kind: "queue" },
+    { id: "w1", label: "worker 1 map", x: 10, y: 152, w: 153, h: 132, kind: "cpu" },
+    { id: "w2", label: "worker 2 map", x: 173, y: 152, w: 153, h: 132, kind: "cpu" },
+    { id: "w3", label: "worker 3 map", x: 336, y: 152, w: 154, h: 132, kind: "cpu" },
+    { id: "merge", label: "merge(): one global map", sub: "built once, after the workers finish", x: 10, y: 294, w: 480, h: 96, kind: "exit" }
   ]}
   actors={[
-    { id: "r1", label: "acct_001 1499", kind: "value" },
-    { id: "r2", label: "acct_002 5000", kind: "value" },
-    { id: "r3", label: "acct_003 7500", kind: "value" },
-    { id: "r4", label: "acct_001 200", kind: "value" },
-    { id: "m1", label: "{acct_001: 1699}", kind: "value" },
-    { id: "m2", label: "{acct_002: 5000}", kind: "value" },
-    { id: "m3", label: "{acct_003: 7500}", kind: "value" }
+    { id: "r1", label: "a1: 1499", kind: "value" },
+    { id: "r2", label: "a2: 5000", kind: "value" },
+    { id: "r3", label: "a3: 7500", kind: "value" },
+    { id: "r4", label: "a1: 200", kind: "value" },
+    { id: "m1", label: "{a1:1699}", kind: "value" },
+    { id: "m2", label: "{a2:5000}", kind: "value" },
+    { id: "m3", label: "{a3:7500}", kind: "value" }
   ]}
   events={[
     { at: 0, id: "r1", to: "parse", note: "The parse goroutine reads a line, decodes it, and sends a Record on the channel." },
@@ -821,11 +984,11 @@ The naive approach to a concurrent aggregator is one `sync.Mutex`-protected glob
 
 **The local-map pattern** sidesteps this entirely. Each goroutine owns data that no other goroutine touches — this is called *confinement*. The Go memory model guarantees that writes done by a goroutine before it sends on a channel happen-before the receive of that value. So when a worker sends its local map on `resultc`, the merge goroutine is guaranteed to see all its writes — no mutex needed, zero contention.
 
-**Why not `sync.Map`?** `sync.Map` is designed for append-heavy workloads where the set of keys stabilizes after a warm-up (think HTTP handler route tables). For our workload — many updates to a small set of keys — a plain map behind a mutex, or the local-map-then-merge pattern, is almost always faster. Profile first; reach for `sync.Map` when you have profiler evidence.
+**Why not `sync.Map`?** `sync.Map` is optimized for two cases: entries written once and read many times (like a route table or grow-only cache), or goroutines touching disjoint sets of keys. Our workload does the opposite — many concurrent updates to the same small set of keys — and `sync.Map` only synchronizes map lookups and stores, not multi-field updates to a `*Stats` struct, so you would still need per-account locking. A plain map behind a mutex, or the local-map-then-merge pattern, is both simpler and faster. Profile first; reach for `sync.Map` when you have profiler evidence.
 
 **Channel overhead.** A channel is not free: each send/receive involves the Go runtime scheduler. Buffering the records channel (we use 64 here) amortizes the scheduler cost by letting the parser run ahead of the workers. The buffer size is a tuning parameter — measure under your real workload.
 
-**GOMAXPROCS.** As of Go 1.25, Go's default `GOMAXPROCS` is container-aware: it considers logical CPUs, CPU affinity, and Linux cgroup CPU quota. Four workers on a four-core machine with no tighter quota can genuinely run in parallel on different OS threads. On a single-core or one-CPU-quota environment, the workers still run concurrently (interleaved by the scheduler) but not in parallel. The code is correct either way.
+**GOMAXPROCS.** As of Go 1.25, Go's default `GOMAXPROCS` is container-aware: it considers logical CPUs, the process's CPU affinity mask, and (on Linux) the cgroup (control group) CPU quota, re-checking periodically. Four workers on a four-core machine with no tighter quota can genuinely run in parallel on different OS threads. On a single-core machine or when `GOMAXPROCS=1` is set explicitly, the workers still run concurrently (interleaved by the scheduler) rather than in parallel — note that Go floors cgroup-derived `GOMAXPROCS` at 2 on multi-core hosts. The code is correct either way.
 
 **`wg.Go` (new in Go 1.25).** The worker-pool code uses `wg.Go(func(){...})` instead of the older `wg.Add(1)` / `defer wg.Done()` pair. `wg.Go` calls `Add(1)` before launching the goroutine and `Done()` when it returns — eliminating the risk of a mismatched pair (e.g., calling `Add` after the goroutine has already exited). It's a small API but it removes a whole class of WaitGroup misuse.
 
@@ -843,42 +1006,48 @@ The naive approach to a concurrent aggregator is one `sync.Mutex`-protected glob
   explain="Each worker owns its local map exclusively — no other goroutine touches it, so no synchronization is needed during aggregation. Merging happens once at the end when all workers are done. This eliminates lock contention entirely on the hot path."
 />
 
+### Step 4: make cancellation cooperative
+
 <Define term="Graceful shutdown (SIGINT / context)" since="The context Package, In Depth (Part 1)">
 **SIGINT** is the Unix signal sent when you press Ctrl-C. A program that ignores it exits immediately, possibly mid-write, leaving partial output. **Graceful shutdown** means the program catches the signal, cancels a `context.Context`, and waits for every goroutine to finish its current unit of work and clean up before exiting. In Go, `signal.NotifyContext` wires an OS signal to a context's cancel function in one call. Why it matters: a tool that can't be safely interrupted is not production-ready — ops will Ctrl-C it the moment a run goes wrong, and you need to guarantee you never leave half-written output or leaked goroutines behind.
 </Define>
 
 ### Graceful cancellation on SIGINT
 
-The `signal.NotifyContext` call in `main.go` wires up SIGINT (Ctrl-C) to the context. When the signal fires, `ctx.Done()` closes. Both the parser's goroutine and every worker goroutine check `ctx.Done()` in their select loops. They ship what they have and exit cleanly — no abandoned goroutines, no half-written output.
+The `signal.NotifyContext` call in `main.go` wires up SIGINT (Ctrl-C) to the context. When the signal fires, `ctx.Done()` closes. Both the parser's goroutine and every worker goroutine check `ctx.Done()` in their select loops. They ship what they have, `main` prints the partial report, and the process exits 130 — a partial report is still a failure to automation.
+
+One limit is worth saying plainly: the parser checks `ctx` **between lines**. If it is blocked inside a read when you press Ctrl-C, it cannot notice until the read returns. For a file, `main` closes the file on cancellation to unblock the read; a slow pipe can take longer. Cancellation is cooperative, not magic.
 
 <RuntimeStage
   title="Ctrl-C halfway through a big file"
   kicker="graceful shutdown · live"
-  height={440}
+  width={500}
+  height={400}
   zones={[
-    { id: "sig", label: "signal.NotifyContext", sub: "cancels ctx on SIGINT", x: 16, y: 16, w: 232, h: 124, kind: "cpu" },
-    { id: "parse", label: "parse.Stream goroutine", x: 264, y: 16, w: 232, h: 124, kind: "cpu" },
-    { id: "chan", label: "records channel", x: 512, y: 16, w: 232, h: 124, kind: "queue" },
-    { id: "w1", label: "worker 1", x: 16, y: 156, w: 356, h: 124, kind: "cpu" },
-    { id: "w2", label: "worker 2", x: 388, y: 156, w: 356, h: 124, kind: "cpu" },
-    { id: "merge", label: "partial report", sub: "everything processed before Ctrl-C", x: 16, y: 296, w: 728, h: 128, kind: "exit" }
+    { id: "sig", label: "NotifyContext", sub: "cancels on SIGINT", x: 10, y: 10, w: 153, h: 120, kind: "cpu" },
+    { id: "parse", label: "parse.Stream", x: 173, y: 10, w: 153, h: 120, kind: "cpu" },
+    { id: "chan", label: "records chan", x: 336, y: 10, w: 154, h: 120, kind: "queue" },
+    { id: "w1", label: "worker 1", x: 10, y: 140, w: 235, h: 125, kind: "cpu" },
+    { id: "w2", label: "worker 2", x: 255, y: 140, w: 235, h: 125, kind: "cpu" },
+    { id: "merge", label: "partial report", sub: "everything processed before Ctrl-C", x: 10, y: 275, w: 480, h: 115, kind: "exit" }
   ]}
   actors={[
     { id: "c", label: "SIGINT", kind: "value" },
-    { id: "l1", label: "{acct_001: 1699}", kind: "value" },
-    { id: "l2", label: "{acct_002: 5000}", kind: "value" },
+    { id: "l1", label: "{a1:1699}", kind: "value" },
+    { id: "l2", label: "{a2:5000}", kind: "value" },
     { id: "p", label: "parser", role: "courier", tag: "P" },
     { id: "a", label: "worker 1", role: "worker", tag: "1" },
     { id: "b", label: "worker 2", role: "worker", tag: "2" }
   ]}
   events={[
     { at: 0, id: "p", to: "parse", state: "running" }, { at: 0, id: "a", to: "w1", state: "running" }, { at: 0, id: "b", to: "w2", state: "running", note: "A 2 GB transaction log is streaming through. The workers have already built up partial totals." },
-    { at: 0.4, id: "l1", to: "w1" }, { at: 0.4, id: "l2", to: "w2" },
+    { at: 0.4, id: "a", carry: "{a1:1699}" }, { at: 0.4, id: "b", carry: "{a2:5000}" },
     { at: 1.6, id: "c", to: "sig", beat: "problem", note: "You press Ctrl-C. signal.NotifyContext cancels ctx, which closes ctx.Done()." },
-    { at: 2.4, id: "p", to: "merge", state: "done", note: "The parser's loop checks ctx before each line, so it stops reading and its deferred close(out) runs. No more records will arrive." },
+    { at: 2.4, id: "p", to: "parse", state: "done", note: "The parser's loop checks ctx before each line, so it stops reading and its deferred close(out) runs. No more records will arrive." },
+    { at: 3.2, id: "a", carry: null, state: "done" },
     { at: 3.2, id: "l1", to: "merge", note: "Each worker's select sees ctx.Done() (or the closed channel, whichever comes first) and ships its PARTIAL map on resultc instead of throwing it away." },
-    { at: 3.2, id: "a", to: "merge", state: "done" },
-    { at: 3.6, id: "l2", to: "merge" }, { at: 3.6, id: "b", to: "merge", state: "done" },
+    { at: 3.6, id: "b", carry: null, state: "done" },
+    { at: 3.6, id: "l2", to: "merge" },
     { at: 4.4, beat: "solution", note: "merge runs on what arrived, and txstat prints a report for everything it processed before you pressed Ctrl-C. No goroutine is left running and no work is silently lost." }
   ]}
   caption="Cancellation is cooperative: every loop checks ctx, and every worker hands back what it has. That's the difference between a partial report and an empty screen."
@@ -899,6 +1068,30 @@ On Linux, signals arrive as POSIX signals delivered to the process. Go's runtime
 *Stop 4 of 5.*
 
 Two output formats: a human-readable table for the terminal, and JSON for piping into other tools. Both write to an `io.Writer` — the real binary passes `os.Stdout`, the tests pass a `bytes.Buffer`.
+
+Picture the finished tool before you write the formatter. The same data, two shapes; a bad path goes to stderr and changes the exit code:
+
+<TerminalAnim
+  title="txstat — the two output formats"
+  caption="The table is for a human at a terminal. JSON is for a program downstream. The error path writes to stderr and exits 1, which is what `&&` and CI read."
+  frames={[
+    { cmd: "./txstat -file transactions.jsonl -workers 2", out: ["ACCOUNT   NET TOTAL  MIN     MAX     COUNT", "-------   ---------  ---     ---     -----", "acct_002  $50.00     $50.00  $50.00  1", "acct_001  -$16.99    $2.00   $14.99  2"], note: "The default table is sorted by absolute net total. Money is formatted from integer cents only at this last moment." },
+    { cmd: "./txstat -file transactions.jsonl -top 1 -json", out: ["[", "  {", "    \"account\": \"acct_002\",", "    \"net_total_cents\": 5000,", "    \"min_cents\": 5000,", "    \"max_cents\": 5000,", "    \"count\": 1", "  }", "]"], note: "The JSON shape uses raw integer cents, so the consumer never receives a rounded float. -top 1 limits the rows before either formatter runs.", beat: "solution" },
+    { cmd: "./txstat -file missing.jsonl; echo $?", out: ["txstat: open missing.jsonl: no such file or directory", "1"], note: "Errors go to stderr and the process exits 1. A shell script can branch on that without parsing the message.", beat: "problem" }
+  ]}
+/>
+
+### Step 1: format the report
+
+`report` is the only package that knows what output looks like. **Watch the signature:** `Write` takes an `io.Writer`, not `os.Stdout`. That one choice lets the tests capture the table in a `bytes.Buffer` and compare it to a golden file.
+
+<CodeWalk title="Read report.Write: sort once, format twice" steps={[
+  { lines: "14-21", note: "Write receives a plain map and an io.Writer. It copies the map's values into a slice so it can sort them; the map itself is never modified." },
+  { lines: "22-34", note: "The sort compares absolute totals, so a large debit outranks a smaller credit. Equal totals fall back to the account name, which makes the output stable instead of random." },
+  { lines: "35-43", note: "top is applied after sorting and before formatting, so both JSON and the table agree on which rows survive. The function then delegates to one of two writers." },
+  { lines: "45-59", note: "tabwriter aligns the columns by buffering each line and padding the tabs. Fprintln writes the header; Fprintf writes one row per account; Flush emits the aligned result." },
+  { lines: "61-83", note: "JSON gets its own row type with explicit field tags. The values stay in cents. SetIndent makes the output readable for a human debugging a pipeline, while still valid JSON for jq." }
+]}>
 
 ```go title="txstat/report/report.go"
 // report/report.go
@@ -986,6 +1179,10 @@ func writeJSON(w io.Writer, rows []*aggregate.Stats) error {
 }
 ```
 
+</CodeWalk>
+
+The runnable version is the table half only, with a fixed slice of stats. **Watch the `\t` characters:** they are not printed as tabs. `tabwriter` buffers each line, measures the widest cell, and writes spaces so the columns line up.
+
 <GoPlayground>
 
 ```go
@@ -1050,6 +1247,16 @@ func main() {
 
 </GoPlayground>
 
+Expected output:
+
+```text
+ACCOUNT   NET TOTAL  MIN     MAX     COUNT
+-------   ---------  ---     ---     -----
+acct_003  $75.00     $75.00  $75.00  1
+acct_002  $50.00     $50.00  $50.00  1
+acct_001  -$16.99    $2.00   $14.99  2
+```
+
 <BeforeAfter
   badLabel="String formatting floats"
   goodLabel="Integer cents, display only"
@@ -1073,13 +1280,190 @@ if totalCents < 0 { sign = "-"; totalCents = -totalCents }
 fmt.Sprintf("%s$%d.%02d", sign, totalCents/100, totalCents%100)`}
 />
 
+### Step 2: wire the three stages in main
+
+Now every package exists, so `main` can be completed. **Watch `main` versus `run`:** `main` only converts an error into an exit code. All the cleanup lives in `run`, so `defer f.Close()` and `defer stop()` actually execute. `os.Exit` skips deferred calls, which is why the whole program is not one giant `main`.
+
+The parser writes two channels. The `for e := range errs` goroutine is not optional: without a reader, the 16-slot error buffer fills, the parser blocks on its next error send, and the aggregator waits forever for a record channel that will never close. We measured it — 100 bad lines hung the whole tool until the drain was added.
+
+<CodeWalk title="Read main: flags, input, two-channel drain, partial report" steps={[
+  { lines: "19-28", note: "main is the exit-code adapter. A normal return exits 0. A cancelled context exits 130 (128 + SIGINT). Anything else prints one line to stderr and exits 1. Every path is visible in five lines." },
+  { lines: "30-41", note: "run registers the four flags, parses os.Args, then creates a context cancelled by SIGINT or SIGTERM. defer stop unregisters the signal handler when run returns." },
+  { lines: "43-59", note: "Input is an io.Reader: os.Stdin by default, or an opened file. The goroutine that waits on ctx.Done and closes the file unblocks a scanner stuck in Read; without it, Ctrl-C on a slow file would wait for the next line." },
+  { lines: "61-72", note: "parse.Stream starts the parser. A second goroutine drains errs and prints warnings. This is the fix for the two-channel deadlock: both channels now have a reader." },
+  { lines: "74-85", note: "aggregate.Run blocks until every worker finishes. A cancellation is not thrown away: the workers return their partial maps, so the report still has the work completed before Ctrl-C." },
+  { lines: "87-94", note: "report.Write writes to stdout. On success run returns nil. On cancellation it prints the partial report first, then returns context.Canceled so main can exit 130." }
+]}>
+
+```go noverify title="txstat/main.go"
+// main.go — the wiring layer. No logic lives here; only flag parsing and plumbing.
+package main
+
+import (
+	"context"
+	"errors"
+	"flag"
+	"fmt"
+	"io"
+	"os"
+	"os/signal"
+	"syscall"
+
+	"github.com/you/txstat/aggregate"
+	"github.com/you/txstat/parse"
+	"github.com/you/txstat/report"
+)
+
+func main() {
+	if err := run(); err != nil {
+		// 130 = 128 + 2 (SIGINT), the shell convention for "interrupted".
+		if errors.Is(err, context.Canceled) {
+			os.Exit(130)
+		}
+		fmt.Fprintf(os.Stderr, "txstat: %v\n", err)
+		os.Exit(1)
+	}
+}
+
+func run() error {
+	// Define flags before parsing. Keep defaults sensible so the tool
+	// works out of the box with no arguments.
+	workers := flag.Int("workers", 4, "number of concurrent aggregation workers")
+	jsonOut := flag.Bool("json", false, "emit JSON instead of a human-readable table")
+	top := flag.Int("top", 0, "show only the top N accounts by total (0 = all)")
+	file := flag.String("file", "", "input file (default: read from stdin)")
+	flag.Parse()
+
+	// Wire up cancellation so Ctrl-C flushes and exits cleanly.
+	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
+	defer stop()
+
+	// Open the input — file or stdin. The rest of the program only sees
+	// an io.Reader, which means tests can pass any reader they like.
+	var r io.Reader = os.Stdin
+	if *file != "" {
+		f, err := os.Open(*file)
+		if err != nil {
+			return err // already says "open <path>: ..."
+		}
+		defer f.Close()
+		r = f
+		// A scanner blocked in Read cannot see ctx. Closing the file
+		// unblocks it so Ctrl-C does not wait for the next line.
+		go func() {
+			<-ctx.Done()
+			_ = f.Close()
+		}()
+	}
+
+	// Parse, aggregate, report — three clearly separated stages.
+	records, errs := parse.Stream(ctx, r) // channel of parsed records
+
+	// The parser writes to TWO channels. Drain errors concurrently:
+	// a full error buffer would otherwise block the parser forever.
+	parseDone := make(chan struct{})
+	go func() {
+		defer close(parseDone)
+		for e := range errs {
+			fmt.Fprintf(os.Stderr, "txstat: parse warning: %v\n", e)
+		}
+	}()
+
+	stats, err := aggregate.Run(ctx, records, *workers)
+	interrupted := errors.Is(err, context.Canceled)
+	if !interrupted {
+		<-parseDone // make sure every warning is printed before the report
+	}
+	if err != nil && !interrupted {
+		return fmt.Errorf("aggregate: %w", err)
+	}
+	if interrupted {
+		// Cancelled: aggregate.Run hands back the partial stats it has.
+		fmt.Fprintln(os.Stderr, "txstat: interrupted — partial report")
+	}
+
+	if err := report.Write(os.Stdout, stats, *top, *jsonOut); err != nil {
+		return fmt.Errorf("report: %w", err)
+	}
+	if interrupted {
+		return context.Canceled
+	}
+	return nil
+}
+```
+
+</CodeWalk>
+
+### Step 3: build and run the whole tool
+
+The module is complete, so build it once and keep the binary:
+
+```sh
+go build -o txstat .
+```
+
+Success is silent. Then point it at the three-line sample from the start of the chapter:
+
+```sh
+./txstat -file transactions.jsonl -workers 2
+```
+
+Expected output:
+
+```text
+ACCOUNT   NET TOTAL  MIN     MAX     COUNT
+-------   ---------  ---     ---     -----
+acct_002  $50.00     $50.00  $50.00  1
+acct_001  -$16.99    $2.00   $14.99  2
+```
+
+Ask for JSON and one row:
+
+```sh
+./txstat -file transactions.jsonl -top 1 -json
+```
+
+Expected output:
+
+```text
+[
+  {
+    "account": "acct_002",
+    "net_total_cents": 5000,
+    "min_cents": 5000,
+    "max_cents": 5000,
+    "count": 1
+  }
+]
+```
+
+The table went to stdout. The JSON went to stdout. Now send the input through stdin instead, which is the other half of the `io.Reader` decision:
+
+```sh
+cat transactions.jsonl | ./txstat -workers 2
+```
+
+You get the same table. Nothing in `parse`, `aggregate`, or `report` knows whether the bytes came from a file or a pipe.
+
+A missing path is a runtime error: one line on stderr, exit code 1, no stack trace.
+
+```sh
+./txstat -file missing.jsonl
+echo $?
+```
+
+```text
+txstat: open missing.jsonl: no such file or directory
+1
+```
+
 ## Tests
 
 *Stop 5 of 5.*
 
-This is the part that separates the people who *say* they write Go from the people who actually write Go. We're going to write four kinds of tests, all in the same project, and they're all going to pass with `-race`. I've accepted nothing less from myself for years. Now it's your turn.
+This is the part that separates the people who *say* they write Go from the people who actually write Go. We're going to write five kinds of checks in the same project: table-driven parser tests, an aggregation test under the race detector, a golden-file report test, a cancellation test, and a fuzz test. They do not all run with one command, and that is normal — each one proves a different property. I've accepted nothing less from myself for years. Now it's your turn.
 
-### Table-driven parser tests
+### Step 1: table-driven parser tests
 
 ```go title="txstat/parse/parse_test.go"
 // parse/parse_test.go
@@ -1137,14 +1521,21 @@ func TestStream(t *testing.T) {
 			ctx := context.Background()
 			records, errs := parse.Stream(ctx, strings.NewReader(tc.input))
 
+			// Drain errors concurrently so a case with >16 bad lines cannot deadlock.
+			var gotErr int
+			errsDone := make(chan struct{})
+			go func() {
+				defer close(errsDone)
+				for range errs {
+					gotErr++
+				}
+			}()
+
 			var gotRec int
 			for range records {
 				gotRec++
 			}
-			var gotErr int
-			for range errs {
-				gotErr++
-			}
+			<-errsDone
 
 			if gotRec != tc.wantRec {
 				t.Errorf("records: got %d want %d", gotRec, tc.wantRec)
@@ -1157,7 +1548,7 @@ func TestStream(t *testing.T) {
 }
 ```
 
-### Race test for concurrent aggregation
+### Step 2: aggregation under the race detector
 
 ```go title="txstat/aggregate/aggregate_test.go"
 // aggregate/aggregate_test.go
@@ -1217,7 +1608,7 @@ func TestRunRace(t *testing.T) {
 A **golden file** is a file on disk holding the known-correct output of a function — the "gold standard" the output must match. The test calls the function, captures its output into a buffer, then diffs the buffer against the file. If the output changes unexpectedly, the test fails. To update intentionally, run with an environment variable (e.g. `UPDATE_GOLDEN=1`) and the test overwrites the file. Why it matters: for formatting-heavy output like a tabular report, manually asserting every field is brittle and verbose. The golden file captures the whole output in one shot and makes any regression immediately visible as a diff.
 </Define>
 
-### Golden-file test for report output
+### Step 3: seed the golden file, then compare
 
 A golden file is the saved, known-good output of a function. The test runs the function and diffs against the file. If the output changes, the test fails — and you update the golden file deliberately, not accidentally.
 
@@ -1281,7 +1672,40 @@ acct_002  $50.00     $50.00  $50.00  1
 acct_001  -$16.99    $2.00   $14.99  2
 ```
 
-### Cancellation test: prove the parser doesn't leak
+On a fresh checkout the file does not exist yet, so the test fails the first time. That is expected, not a bug:
+
+```sh
+go test -run TestWriteTable_golden ./report
+```
+
+```text
+--- FAIL: TestWriteTable_golden (0.00s)
+    report_test.go:43: read golden (run with UPDATE_GOLDEN=1 to create): open testdata/table.golden: no such file or directory
+FAIL
+FAIL	github.com/you/txstat/report	2.793s
+```
+
+Seed it once, deliberately:
+
+```sh
+UPDATE_GOLDEN=1 go test -run TestWriteTable_golden ./report
+```
+
+```text
+ok  	github.com/you/txstat/report	2.982s
+```
+
+From then on the test reads the file and compares byte for byte:
+
+```sh
+go test -run TestWriteTable_golden ./report
+```
+
+```text
+ok  	github.com/you/txstat/report	0.383s
+```
+
+### Step 4: prove cancellation does not leak the parser
 
 The Ctrl-C stage above depends on one detail in `parse.Stream`: the send on `out` is inside a `select` with `ctx.Done()`. With a plain `out <- rec`, a parser whose buffer is full keeps waiting for a receiver that has already quit, and never gets back to its `ctx` check. This test catches exactly that:
 
@@ -1317,7 +1741,7 @@ func TestStreamStopsOnCancelWithFullBuffer(t *testing.T) {
 
 We checked it both ways: against a plain `out <- rec` it fails with `parser goroutine still running after cancel (3 > 2)`; with the `select` it passes. (Counting goroutines is a blunt instrument, fine for a small package test. Go 1.27's `goroutineleak` profile, covered in the Concurrency chapter, is the precise tool.)
 
-### Fuzz test for the cents parser
+### Step 5: fuzz the parser
 
 This is the test I care about most. Money parsing under adversarial input is exactly where bugs hide.
 
@@ -1352,6 +1776,16 @@ func FuzzParseCents(f *testing.F) {
 		ctx := context.Background()
 		records, errs := parse.Stream(ctx, strings.NewReader(line))
 
+		// Drain errors concurrently: the fuzzer will generate inputs with
+		// >16 invalid lines, which would fill errc and deadlock the parser
+		// if we waited to drain errs until after records closed.
+		errsDone := make(chan struct{})
+		go func() {
+			defer close(errsDone)
+			for range errs {
+			}
+		}()
+
 		for rec := range records {
 			// If parsing succeeded, the amount must fit in int64 and be >= 0.
 			// (Negative amounts would come from malformed data, not our schema.)
@@ -1359,24 +1793,56 @@ func FuzzParseCents(f *testing.F) {
 				t.Errorf("parser produced negative amount %d for input %q", rec.AmountCents, line)
 			}
 		}
-		// Drain errors — we don't care if they error, only that they don't panic.
-		for range errs {
-		}
+		<-errsDone
 	})
 }
 ```
 
-Run the full suite under the race detector:
+### Step 6: run the suite
 
-```
+<Define term="Data race and happens-before">
+A **data race** is two goroutines accessing the same memory at the same time, with at least one of them writing, and no synchronization between them. The result is undefined: the program may read a half-written value or simply lose an update. **Happens-before** is the guarantee that one event is visible to another: a send on a channel happens-before the matching receive, so a worker's writes to its local map are visible to the merge goroutine after the send. Why it matters: the race detector finds data races at run time, and happens-before is the reasoning that lets you avoid them without locks.
+</Define>
+
+`-race` is not a test name; it is a build mode. It compiles every package with instrumentation that records concurrent memory accesses, then fails the run if two goroutines touch the same memory without synchronization and at least one write. It is slower than a normal test run, which is why CI often has a separate race job.
+
+```sh
 go test -race -count=1 ./...
 ```
 
-Run the fuzz test for 30 seconds:
+```text
+?   	github.com/you/txstat	[no test files]
+ok  	github.com/you/txstat/aggregate	3.097s
+ok  	github.com/you/txstat/parse	6.622s
+ok  	github.com/you/txstat/report	4.782s
+```
 
+`?` means "this package has no test files" — `main` is wiring, and the tests live beside the packages they test. The timings vary by machine; the `ok` and the exit code 0 are the parts that matter.
+
+The fuzz test is a separate mode. It generates inputs, runs them, and keeps any input that reaches new coverage:
+
+```sh
+go test -fuzz=FuzzParseCents -fuzztime=30s ./parse/
 ```
-go test -fuzz=FuzzParseCents -fuzztime=30s ./parse/...
+
+```text
+fuzz: elapsed: 0s, gathering baseline coverage: 293/293 completed, now fuzzing with 8 workers
+fuzz: elapsed: 6s, execs: 92555 (16439/sec), new interesting: 26 (total: 319)
+fuzz: elapsed: 30s, execs: 410993 (6463/sec), new interesting: 87 (total: 380)
+PASS
+ok  	github.com/you/txstat/parse	32.169s
 ```
+
+That is a trimmed real run: the tool prints a progress line every three seconds, and the exec rate varies as the fuzzer explores larger inputs. Your numbers will differ. The important line is `PASS`. Fuzzing is not run by `go test ./...` with a fixed corpus; it is a separate exploration you run for a bounded time.
+
+The playground cannot run a `_test.go` file, so this is the same table pattern rewritten as an ordinary `main`. **Watch how the case table and the loop stay separate:** adding a case means adding one struct literal, not another block of assertions.
+
+<CodeWalk title="Read the table-driven pattern" steps={[
+  { lines: "15-19", note: "The type under test. In the real package this is parse.Record; the shape is identical." },
+  { lines: "21-38", note: "The simplified parser returns slices instead of channels, so the test can count results directly. It still distinguishes records from errors and keeps going after a bad line." },
+  { lines: "40-51", note: "Each test case is data: a name, an input string, and the expected counts. The table makes the interesting cases visible at a glance and makes a missing case obvious." },
+  { lines: "53-58", note: "One loop runs every case and compares actual to expected. In a real test this is t.Run(tc.name, ...), which gives each case its own named subtest and its own failure line." }
+]}>
 
 <GoPlayground>
 
@@ -1443,6 +1909,16 @@ func main() {
 
 </GoPlayground>
 
+</CodeWalk>
+
+Expected output:
+
+```text
+two valid    recs=2 errs=0  pass=true
+one bad      recs=1 errs=1  pass=true
+empty        recs=0 errs=0  pass=true
+```
+
 ---
 
 ## Exercises
@@ -1457,11 +1933,11 @@ Add a `-min-amount` flag (integer cents) to `main.go` that filters out any recor
 
 The cleanest approach is a filtering goroutine between the parse and aggregate stages — this keeps each stage's responsibilities clear.
 
-```go title="txstat/main.go"
+```go noverify title="txstat/main.go"
 // main.go: declare the flag with the others, before flag.Parse()
 minAmount := flag.Int("min-amount", 0, "skip records below this amount in cents")
 
-// main.go: put the filter between the parse and aggregate stages
+// main.go: put the filter between the parse and aggregate stages (keep the errs drain goroutine from Stop 4)
 records, errs := parse.Stream(ctx, r)
 if *minAmount > 0 {
     records = filterByMinAmount(ctx, records, int64(*minAmount))
@@ -1480,7 +1956,11 @@ func filterByMinAmount(ctx context.Context, in <-chan parse.Record, min int64) <
                     return
                 }
                 if rec.AmountCents >= min {
-                    out <- rec
+                    select {
+                    case out <- rec:
+                    case <-ctx.Done():
+                        return
+                    }
                 }
             case <-ctx.Done():
                 return
@@ -1539,8 +2019,16 @@ func filterByType(ctx context.Context, in <-chan parse.Record, txType string) <-
         for {
             select {
             case rec, ok := <-in:
-                if !ok { return }
-                if rec.Type == txType { out <- rec }
+                if !ok {
+                    return
+                }
+                if rec.Type == txType {
+                    select {
+                    case out <- rec:
+                    case <-ctx.Done():
+                        return
+                    }
+                }
             case <-ctx.Done():
                 return
             }
@@ -1593,9 +2081,16 @@ Add a `-csv` flag. When set, `report.Write` should emit a CSV header row followe
 <Solution>
 
 ```go
-// In report/report.go, add a writeCSV function:
-import "encoding/csv"
-import "strconv"
+// In report/report.go, add "encoding/csv" and "strconv" to imports,
+// extend Write's signature with asCSV bool:
+//
+//   func Write(w io.Writer, stats map[string]*aggregate.Stats, top int, asJSON, asCSV bool) error
+//
+// and dispatch before writeTable:
+//
+//   if asCSV {
+//       return writeCSV(w, sorted)
+//   }
 
 func writeCSV(w io.Writer, rows []*aggregate.Stats) error {
 	cw := csv.NewWriter(w)
@@ -1643,7 +2138,7 @@ func TestWriteCSV(t *testing.T) {
 }
 ```
 
-Note: amounts in CSV stay as raw `int64` cents — no display formatting. The downstream consumer can format them however it needs. Raw data out; formatting is the consumer's job.
+Note: amounts in CSV stay as raw `int64` cents — no display formatting. Formatted strings like `-$16.99` force spreadsheets and downstream scripts to strip currency symbols and re-parse floats, risking rounding bugs. Raw data out; formatting is the consumer's job.
 
 </Solution>
 
@@ -1651,51 +2146,61 @@ Note: amounts in CSV stay as raw `int64` cents — no display formatting. The do
 
 <Exercise n={4} title="Context timeout on slow input" level="medium">
 
-Modify `parse.Stream` to accept a per-record timeout: if the scanner hasn't produced a new line within `N` milliseconds, cancel the context. Write a test using a slow `io.Reader` (a reader that sleeps between reads) to verify that the timeout fires and `ctx.Err()` is returned by the aggregator.
+Pass a `context.WithTimeout` to `parse.Stream` and `aggregate.Run` so slow input is cut off once the deadline expires. Write a test using a slow `io.Reader` (a reader that sleeps between lines) to verify that `parse.Stream` stops reading before end of input and `aggregate.Run` returns `context.DeadlineExceeded`.
 
 <Solution>
 
 ```go
-// A slow reader for testing:
-type slowReader struct {
-	data  []byte
-	pos   int
+// A slow reader that emits one line per delay:
+type slowLineReader struct {
+	lines []string
+	idx   int
 	delay time.Duration
 }
 
-func (s *slowReader) Read(p []byte) (int, error) {
-	if s.pos >= len(s.data) {
+func (s *slowLineReader) Read(p []byte) (int, error) {
+	if s.idx >= len(s.lines) {
 		return 0, io.EOF
 	}
 	time.Sleep(s.delay)
-	n := copy(p, s.data[s.pos:s.pos+1]) // one byte at a time
-	s.pos += n
+	n := copy(p, s.lines[s.idx])
+	s.idx++
 	return n, nil
 }
 
 func TestStreamTimeout(t *testing.T) {
-	ctx, cancel := context.WithTimeout(context.Background(), 50*time.Millisecond)
+	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Millisecond)
 	defer cancel()
 
-	// The slow reader will take much longer than 50ms to emit a full line.
-	r := &slowReader{
-		data:  []byte(`{"account":"a","amount_cents":100,"type":"debit"}`),
-		delay: 10 * time.Millisecond, // 10ms per byte × 48 bytes = 480ms total
+	// 20 lines × 20ms each = 400ms total; the 60ms timeout fires after a few lines.
+	line := `{"account":"a","amount_cents":100,"type":"debit"}` + "\n"
+	lines := make([]string, 20)
+	for i := range lines {
+		lines[i] = line
 	}
+	r := &slowLineReader{lines: lines, delay: 20 * time.Millisecond}
 
 	records, errs := parse.Stream(ctx, r)
-	for range records {
-	} // drain
-	for range errs {
-	} // drain
+	errsDone := make(chan struct{})
+	go func() {
+		defer close(errsDone)
+		for range errs {
+		}
+	}()
 
-	if ctx.Err() == nil {
-		t.Error("expected context to be cancelled by timeout")
+	stats, err := aggregate.Run(ctx, records, 2)
+	<-errsDone
+
+	if !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("got err=%v, want context.DeadlineExceeded", err)
+	}
+	if s := stats["a"]; s != nil && s.Count >= len(lines) {
+		t.Errorf("processed all %d lines despite timeout", s.Count)
 	}
 }
 ```
 
-The `select { case <-ctx.Done(): return }` inside `Stream`'s scan loop is what makes this test meaningful — without it, the goroutine would ignore the timeout and leak.
+The `select { case <-ctx.Done(): return }` check between lines inside `Stream` stops reading as soon as the deadline passes, instead of sitting through all 400ms of remaining lines — and waiting on `<-errsDone` confirms the parser goroutine actually exited. Remember from Stop 3 that `bufio.Scanner` still cannot interrupt a single `Read` already in flight; closing the underlying reader is what unblocks a stalled `Read`.
 
 </Solution>
 
@@ -1708,7 +2213,7 @@ Add a `-histogram` flag. When set, after the stats table, print an ASCII bar cha
 <Solution>
 
 ```go
-// In report/report.go:
+// In report/report.go (add "strings" to imports):
 func writeHistogram(w io.Writer, rows []*aggregate.Stats) error {
 	if len(rows) == 0 {
 		return nil
@@ -1725,21 +2230,28 @@ func writeHistogram(w io.Writer, rows []*aggregate.Stats) error {
 		}
 	}
 	const width = 40
-	fmt.Fprintln(w, "\nHistogram (absolute net total):")
+	if _, err := fmt.Fprintln(w, "\nHistogram (absolute net total):"); err != nil {
+		return err
+	}
 	for _, s := range rows {
 		abs := s.TotalCents
 		if abs < 0 {
 			abs = -abs
 		}
-		barLen := int(float64(abs) / float64(maxAbs) * width)
-		bar := strings.Repeat("█", barLen)
-		fmt.Fprintf(w, "%-12s |%s| %s\n", s.Account, bar, CentsToDisplay(s.TotalCents))
+		var barLen int
+		if maxAbs > 0 {
+			barLen = int(abs * width / maxAbs)
+		}
+		bar := strings.Repeat("#", barLen)
+		if _, err := fmt.Fprintf(w, "%-12s |%s| %s\n", s.Account, bar, aggregate.CentsToDisplay(s.TotalCents)); err != nil {
+			return err
+		}
 	}
 	return nil
 }
 ```
 
-The golden-file test pattern is identical to the table golden test — run with `UPDATE_GOLDEN=1` to seed, then lock it in by removing the env variable. The histogram uses integer scaling throughout: `int64(abs)` over `int64(maxAbs)`, multiplied by `width` — no float math ever touches the financial data.
+The golden-file test pattern is identical to the table golden test — run with `UPDATE_GOLDEN=1` to seed, then lock it in by removing the env variable. The histogram uses integer scaling throughout (`abs * width / maxAbs`, guarded against `maxAbs == 0`) — no float math ever touches the financial data.
 
 </Solution>
 
@@ -1910,4 +2422,4 @@ You just built a real tool. Let's make sure you know what you actually did:
 You built it. You tested it. You made the race detector go quiet. I've seen worse ship to production. Much worse. From people with titles.
 </Narrator>
 
-Next: design patterns, the vocabulary that separates engineers who solve the same problem five times from engineers who name it once.
+Next: command-line tools in depth — subcommands with `flag.FlagSet` and Cobra, configuration, shell completions, and terminal UIs.

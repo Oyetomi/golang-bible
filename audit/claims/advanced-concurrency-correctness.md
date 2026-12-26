@@ -61,3 +61,33 @@ Only claims I verified against a fetched source are listed. CORRECT rows are inc
 
 Tally: 20 claims logged — 16 CORRECT, 2 IMPRECISE, 1 WRONG, 0 OUTDATED, 0 UNVERIFIABLE. 11 source URLs fetched.
 Frontmatter unchanged: yes (report-only, no edits to the chapter).
+
+## Proofread pass updates (2026-12-25)
+
+Verified against Go `go1.27.4 darwin/arm64` (`/usr/local/go/src`), live execution of snippets/Lab, and primary docs (`go.dev/ref/mem`, `go.dev/doc/articles/race_detector`, `go.dev/doc/go1.18`, `go.dev/doc/go1.27`, PostgreSQL docs).
+
+| Claim / item | Verdict | Source / verification | Status |
+|---|---|---|---|
+| Prior #15: `sync.Mutex` `lockSlow`/`unlockSlow` file path (`internal/sync/mutex.go` since Go 1.24) | CORRECT | `/usr/local/go/src/sync/mutex.go` (wrapper) and `/usr/local/go/src/internal/sync/mutex.go` (`Copyright 2024`, `lockSlow`, `unlockSlow`, `starvationThresholdNs = 1e6`) | ALREADY FIXED |
+| Prior #20: `sync.Cond.Wait` spurious wakeup wording | CORRECT | `/usr/local/go/src/sync/cond.go:54-60` (chapter already dropped the "spurious wakeups in Go's implementation" wording and explains re-checking state; added 1-sentence note that `Wait` unlocks/sleeps/relocks `mu`) | ALREADY FIXED |
+| Prior #3: 2022 Go Memory Model `synchronized-before` vs `happens-before` terminology | IMPRECISE | `go.dev/ref/mem` (June 6, 2022) — added explicit note that the 2022 revision names cross-goroutine edges `synchronized-before`, combining with program order into `happens-before` | FIXED |
+| Stop 1: "1,373 goroutines sat in line" / BankAnim "1,373 waiting" during 1,000-request burst (321 already applied by t=10s) | WRONG | Arithmetic (`100 req/s × 10 s = 1,000` total requests; 1,373 is `runtime.NumGoroutine()`, including waiting handlers and `net/http` per-connection goroutines) | FIXED |
+| Stop 1: `runtime.hchan` (`dataqsiz`, `qcount`, `selectnbsend` → `chansend(..., block=false)`) | CORRECT | `/usr/local/go/src/runtime/chan.go:34-55,176-255,784-786` | Verified |
+| Stop 2: `$ go run -race .` followed by `$ echo $?` → `66` | WRONG | Direct run on `go1.27.4`: `go run -race .` prints `exit status 66` and returns `$? = 1`; compiled binary (`go build -race -o balance . && ./balance`) exits directly with `66` | FIXED |
+| Stop 2: `-race` overhead "5 to 10 times the memory and 2 to 20 times the run time" | CORRECT | `go.dev/doc/articles/race_detector` ("5-10x" memory, "2-20x" execution time) | Verified |
+| Stop 2: `wallet` CodeWalk step 4 range `"51-75"` included closing `}` of `switch` | IMPRECISE | Counted fenced block lines: `case "serializable"` ends on line 74 | FIXED |
+| Stop 3: `sync.RWMutex` blocks new readers when a writer is waiting | CORRECT | `/usr/local/go/src/sync/rwmutex.go:22-25` | Verified |
+| Stop 4: Memory model rules (`close` → zero-value receive; `Unlock` n < m → `Lock` m; completion of `f` in `once.Do(f)`; `wg.Done` / `wg.Go` → `Wait`; sequentially consistent atomics) | IMPRECISE | `go.dev/ref/mem`, `/usr/local/go/src/sync/mutex.go:22-24`, `/usr/local/go/src/sync/once.go:15-17`, `/usr/local/go/src/sync/waitgroup.go:151-152,232-233` — tightened close, lock (`n < m`), `once.Do(f)` completion, and `wg.Go` wording | FIXED |
+| Stop 4: Cache line size & `_ [56]byte` padding in `slot` on Apple Silicon | IMPRECISE | `/usr/local/go/src/internal/cpu/cpu_arm64.go:10` (`CacheLinePadSize = 128`); live test on `darwin/arm64` confirmed 64 B vs 128 B cache lines — added plain-English definition of cache line and noted 64 B (x86-64/most ARM64) vs 128 B (Apple Silicon, requiring `[120]byte` to guarantee separation) | FIXED |
+| Stop 5: Lost wakeup `<GoPlayground>` output (`go run .` deadlocks at `sync.Cond.Wait`; `go run . fixed` prints `processing the settlement file`) | CORRECT | Direct run on `go1.27.4` (both paths match printed output) | Verified |
+| Stop 5: `goroutineleak` built-in profile in Go 1.27 (was `GOEXPERIMENT=goroutineleakprofile` in Go 1.26) | CORRECT | `/usr/local/go/src/runtime/pprof/pprof.go:109,193-197`, `/usr/local/go/src/internal/goexperiment/flags.go` (flag removed), Go 1.27 release notes | Verified |
+| Stop 5: "The fix is one character: `make(chan string, 2)`" | WRONG | Adding `, 2` is one argument, not one character | FIXED |
+| Stop 5: `testing/synctest` (Go 1.25) fake clock / `synctest.Wait()` blocking rules | IMPRECISE | `/usr/local/go/src/testing/synctest/synctest.go:24-26,47-53,77-94` — clarified *durably blocked* (channels/timers/`Cond`/`WaitGroup`, excluding mutexes and real network I/O) and "all other goroutines" | FIXED |
+| Stop 5: Goroutine profile described as "the same endpoint as the leak profile" | WRONG | `/debug/pprof/goroutine` and `/debug/pprof/goroutineleak` are distinct endpoints under `net/http/pprof` | FIXED |
+| Stop 5: Postgres `deadlock_timeout` (1 s default), SQLSTATE `40P01` (`deadlock_detected`), `40001` (`serialization_failure`) | CORRECT | PostgreSQL documentation | Verified |
+| Stop 5: `sync.Mutex.TryLock` added in Go 1.18 | CORRECT | `go.dev/doc/go1.18` | Verified |
+| Stop 5: `livelock` CodeWalk step 4 range `"54-77"` omitted `main`'s closing brace (line 78) | IMPRECISE | Counted fenced block lines (78 lines total); updated to `"54-78"` | FIXED |
+| Stop 5: `livelock` `<RuntimeStage>` sent `g2` (`B→A`) to zone `"a"` instead of `"b"` during `back off, jitter` retry | WRONG | In `backOff(b, a, true)`, `B→A` locks `from` (`b`, account 2) first, then `TryLock`s `to` (`a`, account 1); fixed event targets (`to: "b"` then `to: "a"`) without modifying layout | FIXED |
+| Lab: "with one P, neither bug shows up" | WRONG | Direct test on `go1.27.4` with `GOMAXPROCS=1`: starter deadlocked in 3/3 runs (after 232K–1.2M transfers); deadlock-only fix hit 22–48 overdrafts in 3/3 runs — updated prose to explain 1 P fires both bugs far less often due to preemption-only interleaving | FIXED |
+| Lab: Starter fails & intended solution prints `ALL CHECKS PASS` | CORRECT | Direct run on `go1.27.4`: starter printed `FAIL progress: no transfer finished for 500ms after 400 transfers (deadlock?)`; solution printed `ALL CHECKS PASS (11294604 transfers, 2327772 refused for insufficient funds)` | Verified |
+| Jargon & rules-with-reasons pass | IMPROVED | Glossed 503, `p50`/`p99`, CI, ORM, `SQLSTATE`, critical sections, ECB, semaphore, store buffers, cache line, FX, `pg_locks`, non-reentrant mutex, `P`/`GOMAXPROCS`; added explicit reasons for "never drop money", immutability post-publish, `-race` not in prod, and `40P01` full-tx retry | FIXED |
