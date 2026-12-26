@@ -1,15 +1,12 @@
 <p align="center">
-  <picture>
-    <source media="(prefers-color-scheme: dark)" srcset=".github/assets/go-bible-icon-dark.svg">
-    <img src=".github/assets/go-bible-icon.svg" width="128" height="128" alt="The Go Bible">
-  </picture>
+  <img src=".github/assets/go-bible-icon-dark.svg" width="128" height="128" alt="The Go Bible">
 </p>
 
 <h1 align="center">The Go Bible</h1>
 
 <p align="center">
   <b>A visual, verified course for learning Go properly: from your first <code>package main</code> to distributed systems and fintech.</b><br>
-  Explore Go mechanisms through animation, compile-checked examples and hands-on workshops targeting Go 1.27.
+  Explore Go mechanisms through animation, compile-checked examples and hands-on exercises for Go 1.27.
 </p>
 
 <p align="center">
@@ -21,7 +18,7 @@
 </p>
 
 <p align="center">
-  <img src=".github/assets/screenshot-chapter.png" width="880" alt="A chapter in the dark theme: a goroutine animation between the text and runnable code, with the chapter's contents on the right">
+  <img src=".github/assets/reader-chapter-dark.png" width="880" alt="A chapter: a goroutine animation between the text and the code, with the course on the left and the chapter's contents on the right">
 </p>
 
 ---
@@ -51,32 +48,78 @@
 | **Domain-Driven and Event-Driven Go** | One card-disputes service, grown step by step: API contract, typed SQL, event storming, aggregates, bounded contexts, message handlers, outbox, event sourcing. 12 chapters are complete, 7 still get a second half, and 6 more are planned | **19** |
 | **Specialist tracks** | DS&A and interview prep, common Go mistakes, web security, eBPF, fencing locks, zero-allocation systems, Wasm/WASI, Kubernetes operators, ReBAC/OpenFGA, ent, SSH servers, geospatial dispatch, AI agents, MCP platforms, vector databases, Temporal, NATS JetStream, OpenTelemetry processors, LLM features in production | **55** |
 
-## Engineering practice
+## Practise with dojo
 
-`exercises/` holds small Go programs that don't work yet, grouped into tracks. A runner in `tools/bible` copies each one to `my-work/`, runs its acceptance tests and shows them as plain rules. Everything happens on your computer.
+The book explains, and **dojo** lets you try it. It runs in your terminal, gives you a small Go program with a gap or a mistake in it, and checks your fix. You write the code in your own editor, and nothing leaves your computer.
 
-- **47 short exercises** on the basics, types, collections, functions, and putting them together
-- **Two small projects** in five steps each: a disk-usage command and a café shift-board API
-- **The card-disputes service** in 75 steps, which goes with the Domain-Driven and Event-Driven Go chapters and needs a local Postgres from chapter 3 on
-- **Three workshops**
+<p align="center">
+  <img src=".github/assets/dojo-terminal.png" width="760" alt="A dojo session: the task, the file to edit, and two failed checks that show what the function returned and what was expected">
+</p>
+
+### Start
+
+You need [Go 1.27](https://go.dev/dl/) or newer and this repository:
 
 ```bash
-go run -C tools/bible . start   # from this repository; then `run`, `hint`, `next`
+git clone https://github.com/Oyetomi/golang-bible.git
+cd golang-bible
+go run -C tools/dojo . auto     # begins with the easiest exercise and leads you on from there
 ```
 
-Readers without the repository get the runner and the exercises as one archive from `/practice`, which `pnpm dev` and `pnpm build` create. That page also explains the first five minutes, lists every track, and keeps a notebook for the three workshops in the browser. To add an exercise, read [`exercises/README.md`](exercises/README.md).
+To type just `dojo`, from any folder, install it once:
 
 ```bash
-pnpm verify:workshops  # every starter fails readably; every reference passes -race, on one CPU too
-pnpm test              # formatter, model, identity and verification regressions
-pnpm audit:teaching    # regenerate the structural teaching review
+go install -C tools/dojo .      # goes to $(go env GOPATH)/bin, which must be on your PATH
+dojo auto
+```
+
+`dojo doctor` checks your setup. On Linux and Windows, Go's race detector needs a C compiler, and the card-disputes project needs Postgres from its third chapter on. Everything else needs only Go.
+
+### How it works
+
+1. dojo copies an exercise into its workspace, shows the task and names the file to edit. The workspace is `go-dojo-workspace`, on your Desktop or in your home folder.
+2. Change the file in your editor and save it.
+3. Press <kbd>Enter</kbd>. Each ✗ line shows what your code returned and what was expected.
+4. If you're stuck, press <kbd>h</kbd> for a hint, <kbd>d</kbd> to compare your code with the solution, or <kbd>s</kbd> to put the solution in place. Your own version is saved first.
+5. When every check passes, <kbd>Enter</kbd> takes you to the next exercise. You can quit at any time, and `dojo` carries on where you stopped.
+
+| Command | What it does |
+| :--- | :--- |
+| `dojo` | Carries on with your exercise, or lets you pick a track |
+| `dojo auto` | Chooses the next exercise for you, from first steps to a full service |
+| `dojo path` | Shows the five stages of that path and where you are |
+| `dojo tracks` | Lists every track with your progress |
+| `dojo start disputes` | Starts a track, or goes to one exercise by its name |
+| `dojo hint`, `diff`, `solution`, `reset` | Help with the current exercise |
+| `dojo help` | Shows everything else |
+
+### What you can train
+
+| Track | What's in it |
+| :--- | :--- |
+| `basics`, `types`, `collections`, `functions`, `together` | 47 short exercises on the language |
+| `disk-usage`, `shift-board` | Two small projects in five steps each: a disk-usage command and a café shift-board API |
+| `workshops` | Three longer workshops |
+| `interview-core` | 18 chapter labs on subjects such as concurrency, SQL, HTTP, errors and ledgers |
+| `disputes` | The card-disputes service in 75 steps, for the Domain-Driven and Event-Driven Go chapters |
+| `labs-part-1` to `labs-part-4`, `labs-redis`, `labs-disputes`, `labs-appendix` | The lab at the end of each of the 167 chapters |
+
+**Without the repository:** the site's `/practice` page has a download with the exercises and a smaller runner, `tools/bible`. It doesn't include the chapter labs. To add an exercise, read [`exercises/README.md`](exercises/README.md).
+
+### Checked on every change
+
+```bash
+pnpm verify:workshops                    # every exercise: the starter fails readably, the reference passes with -race
+go run -C tools/dojo . verify --labs     # every chapter lab: the starter fails, the solution passes with -race
+pnpm test                                # tests for the site and its tools
+pnpm audit:teaching                      # regenerates the structural review of the chapters
 ```
 
 ## Reading experience
 
 <p align="center">
-  <img src=".github/assets/screenshot-home.png" width="440" alt="The home page in the light theme: what to read next, progress by part, and the course as a table">
-  <img src=".github/assets/screenshot-stickers.png" width="400" alt="The sticker book with die-cut stickers and a Go-release timeline">
+  <img src=".github/assets/reader-home-dark.png" width="440" alt="The home page: what to read next, progress by part, and the course as a table">
+  <img src=".github/assets/reader-stickers-dark.png" width="440" alt="The sticker book: collected stickers and a timeline of Go releases">
 </p>
 
 - **Dark by default, light one click away.** The home page shows what to read next, your progress in every part, and the whole course as a table. The choice of theme is remembered and applied before the first paint.
@@ -134,7 +177,8 @@ golang-bible/
 │   ├── _REBUILD_STANDARD.md  # how a chapter is written and verified
 │   └── _verified.json        # per-chapter build results and toolchain
 ├── exercises/                # practice exercises: starters, acceptance tests, references
-├── tools/bible/              # the runner that guides readers through them
+├── tools/dojo/               # dojo: trains the exercises and the lab of every chapter
+├── tools/bible/              # the smaller runner in the /practice download
 ├── modules/                  # the larger Go programs behind the chapters, with their saved output
 ├── range/                    # practice targets for the security chapters
 ├── audit/                    # fact checks with sources, and reviews of the chapters

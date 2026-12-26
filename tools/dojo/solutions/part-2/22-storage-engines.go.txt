@@ -1,0 +1,211 @@
+package main
+
+import (
+	"cmp"
+	"fmt"
+	"hash/fnv"
+	"slices"
+)
+
+// A small LSM tree for seat states. Writes go to the memtable; Flush turns
+// the memtable into an immutable sorted run (what Pebble writes as an
+// SSTable file); Get looks in the memtable, then the runs from newest to
+// oldest; Compact merges all runs into one.
+
+type entry struct {
+	key, value string
+	deleted    bool // a tombstone: "this key was deleted"
+}
+
+type run struct {
+	entries []entry // sorted by key, one entry per key
+	filter  *Bloom
+}
+
+type LSM struct {
+	mem  map[string]entry
+	runs []*run // oldest first
+	// RunsSearched counts how many runs Get looked inside (a run whose
+	// Bloom filter said "definitely not" doesn't count).
+	RunsSearched int
+}
+
+func NewLSM() *LSM { return &LSM{mem: map[string]entry{}} }
+
+func (l *LSM) Set(key, value string) { l.mem[key] = entry{key: key, value: value} }
+
+func (l *LSM) Delete(key string) { l.mem[key] = entry{key: key, deleted: true} }
+
+// Flush writes the memtable out as a new sorted run with a Bloom filter.
+func (l *LSM) Flush() {
+	if len(l.mem) == 0 {
+		return
+	}
+	r := &run{filter: NewBloom(len(l.mem), 10)}
+	for _, e := range l.mem {
+		r.entries = append(r.entries, e)
+		r.filter.Add(e.key)
+	}
+	slices.SortFunc(r.entries, func(a, b entry) int {
+		return cmp.Compare(a.key, b.key)
+	})
+	l.runs = append(l.runs, r)
+	l.mem = map[string]entry{}
+}
+
+func (l *LSM) Get(key string) (string, bool) {
+	if e, ok := l.mem[key]; ok {
+		if e.deleted {
+			return "", false
+		}
+		return e.value, true
+	}
+	for _, r := range slices.Backward(l.runs) {
+		if !r.filter.MayContain(key) {
+			continue
+		}
+		l.RunsSearched++
+		i, ok := slices.BinarySearchFunc(r.entries, key, func(e entry, target string) int {
+			return cmp.Compare(e.key, target)
+		})
+		if ok {
+			if r.entries[i].deleted {
+				return "", false
+			}
+			return r.entries[i].value, true
+		}
+	}
+	return "", false
+}
+
+func (l *LSM) Compact() {
+	if len(l.runs) == 0 {
+		return
+	}
+	merged := make(map[string]entry)
+	for _, r := range l.runs {
+		for _, e := range r.entries {
+			merged[e.key] = e
+		}
+	}
+	entries := make([]entry, 0, len(merged))
+	for _, e := range merged {
+		if !e.deleted {
+			entries = append(entries, e)
+		}
+	}
+	slices.SortFunc(entries, func(a, b entry) int {
+		return cmp.Compare(a.key, b.key)
+	})
+	filter := NewBloom(len(entries), 10)
+	for _, e := range entries {
+		filter.Add(e.key)
+	}
+	l.runs = []*run{{entries: entries, filter: filter}}
+}
+
+// Bloom is a Bloom filter: m bits, k hash functions.
+type Bloom struct {
+	bits []uint64
+	m, k uint64
+}
+
+func NewBloom(n, bitsPerKey int) *Bloom {
+	m := uint64(max(64, n*bitsPerKey))
+	return &Bloom{bits: make([]uint64, (m+63)/64), m: m, k: 7}
+}
+
+func (b *Bloom) Add(key string) {
+	h1, h2 := hashes(key)
+	for i := range b.k {
+		bit := (h1 + i*h2) % b.m
+		b.bits[bit/64] |= 1 << (bit % 64)
+	}
+}
+
+func (b *Bloom) MayContain(key string) bool {
+	h1, h2 := hashes(key)
+	for i := range b.k {
+		bit := (h1 + i*h2) % b.m
+		if b.bits[bit/64]&(1<<(bit%64)) == 0 {
+			return false
+		}
+	}
+	return true
+}
+
+func hashes(key string) (uint64, uint64) {
+	h := fnv.New64a()
+	h.Write([]byte(key))
+	h1 := h.Sum64()
+	h.Write([]byte{0xff})
+	return h1, h.Sum64() | 1
+}
+
+// ── below this line: do not edit ──
+
+func main() {
+	allOK := true
+	fail := func(format string, a ...any) { fmt.Printf("FAIL "+format+"\n", a...); allOK = false }
+	seat := func(i int) string { return fmt.Sprintf("inception/show-%03d/%c%d", i/40, 'A'+i%40/8, 1+i%8) }
+
+	// Three generations of writes, each flushed to its own run.
+	l := NewLSM()
+	for i := range 4000 {
+		l.Set(seat(i), "held")
+	}
+	l.Flush()
+	for i := range 2000 {
+		l.Set(seat(i), "booked")
+	}
+	l.Flush()
+	for i := range 500 {
+		l.Delete(seat(i)) // released
+	}
+	l.Flush()
+	l.Set(seat(3999), "booked") // still in the memtable
+
+	check := func(when string) {
+		for _, tc := range []struct {
+			i     int
+			want  string
+			found bool
+		}{{10, "", false}, {499, "", false}, {500, "booked", true}, {1999, "booked", true}, {2000, "held", true}, {3998, "held", true}, {3999, "booked", true}} {
+			v, ok := l.Get(seat(tc.i))
+			if v != tc.want || ok != tc.found {
+				fail("%s: Get(%s) = %q, %v; want %q, %v", when, seat(tc.i), v, ok, tc.want, tc.found)
+			}
+		}
+	}
+	check("before compaction")
+
+	// Bloom filters: absent keys should rarely be searched for in a run.
+	l.RunsSearched = 0
+	for i := range 10000 {
+		l.Get(fmt.Sprintf("dune/show-%03d/Z%d", i/40, i%40))
+	}
+	if l.RunsSearched > 3*10000/50 { // 3 runs; allow a 2% false-positive rate
+		fail("bloom: 10,000 lookups of absent keys searched inside %d runs; with working filters it's under %d", l.RunsSearched, 3*10000/50)
+	}
+	for _, r := range l.runs {
+		for _, e := range r.entries {
+			if !r.filter.MayContain(e.key) {
+				fail("bloom: MayContain(%q) = false for a key that was added", e.key)
+				break
+			}
+		}
+	}
+
+	l.Flush()
+	l.Compact()
+	if len(l.runs) != 1 {
+		fail("compact: %d runs left, want 1", len(l.runs))
+	} else if n := len(l.runs[0].entries); n != 3500 {
+		fail("compact: %d entries in the merged run, want 3500 (4000 seats, 500 deleted: no tombstones, no old versions)", n)
+	}
+	check("after compaction")
+
+	if allOK {
+		fmt.Println("ALL CHECKS PASS")
+	}
+}

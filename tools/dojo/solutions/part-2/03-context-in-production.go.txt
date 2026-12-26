@@ -1,0 +1,128 @@
+package main
+
+import (
+	"context"
+	"crypto/sha256"
+	"fmt"
+	"net/http"
+	"net/http/httptest"
+	"runtime"
+	"sync"
+	"sync/atomic"
+	"time"
+)
+
+// A downstream service that does real work: it hashes a block of data over
+// and over (a stand-in for a real risk-scoring model), checking its request
+// context between rounds so it can stop when nobody is waiting any more.
+type scorer struct {
+	rounds    int
+	stopped   atomic.Int32 // requests abandoned mid-work because the caller left
+	completed atomic.Int32
+}
+
+func (s *scorer) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+	sum := sha256.Sum256([]byte(r.URL.Query().Get("account")))
+	for i := range s.rounds {
+		if i%1000 == 0 && r.Context().Err() != nil {
+			s.stopped.Add(1)
+			return
+		}
+		sum = sha256.Sum256(sum[:])
+	}
+	s.completed.Add(1)
+	fmt.Fprintf(w, "%x", sum[:4])
+}
+
+// checkout calls the fraud and limits services concurrently and must answer
+// within the request's budget.
+func checkout(fraudURL, limitsURL string) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		budget, _ := time.ParseDuration(r.URL.Query().Get("budget"))
+		ctx, cancel := context.WithTimeout(r.Context(), budget)
+		defer cancel()
+
+		var wg sync.WaitGroup
+		errs := make(chan error, 2)
+		for _, url := range []string{fraudURL, limitsURL} {
+			wg.Go(func() {
+				req, err := http.NewRequestWithContext(ctx, http.MethodGet, url+"?account=acc-42", nil)
+				if err != nil {
+					errs <- err
+					return
+				}
+				resp, err := http.DefaultClient.Do(req)
+				if err == nil {
+					resp.Body.Close()
+				}
+				errs <- err
+			})
+		}
+		wg.Wait()
+		close(errs)
+		if ctx.Err() != nil {
+			http.Error(w, "checkout timed out", http.StatusGatewayTimeout)
+			return
+		}
+		for err := range errs {
+			if err != nil {
+				http.Error(w, "downstream failed", http.StatusBadGateway)
+				return
+			}
+		}
+		w.Write([]byte("approved"))
+	}
+}
+
+// ── checks: do not edit below this line ──
+
+func main() {
+	// Calibrate: how many rounds take ~300ms on this machine?
+	start := time.Now()
+	sum := sha256.Sum256(nil)
+	for range 200_000 {
+		sum = sha256.Sum256(sum[:])
+	}
+	rounds := int(float64(200_000) * (300 * time.Millisecond).Seconds() / time.Since(start).Seconds())
+
+	fraud, limits := &scorer{rounds: rounds}, &scorer{rounds: rounds}
+	fs, ls := httptest.NewServer(fraud), httptest.NewServer(limits)
+	defer fs.Close()
+	defer ls.Close()
+	shop := httptest.NewServer(checkout(fs.URL, ls.URL))
+	defer shop.Close()
+	http.Get(shop.URL + "?budget=5s") // warm up connections
+	time.Sleep(50 * time.Millisecond)
+	fraud.completed.Store(0)
+	limits.completed.Store(0)
+
+	baseline := runtime.NumGoroutine()
+	t0 := time.Now()
+	resp, err := http.Get(shop.URL + "?budget=50ms")
+	took := time.Since(t0)
+	status := 0
+	if err == nil {
+		status = resp.StatusCode
+		resp.Body.Close()
+	}
+	time.Sleep(400 * time.Millisecond) // give abandoned work time to notice, or finish
+
+	allOK := true
+	check := func(label string, ok bool, detail string) {
+		if ok {
+			fmt.Println("PASS", label)
+		} else {
+			fmt.Printf("FAIL %s (%s)\n", label, detail)
+			allOK = false
+		}
+	}
+	check("checkout answers within its 50ms budget", took < 150*time.Millisecond, fmt.Sprintf("took %v", took.Round(time.Millisecond)))
+	check("the timeout is reported as 504 Gateway Timeout", status == http.StatusGatewayTimeout, fmt.Sprintf("got %d", status))
+	stopped := fraud.stopped.Load() + limits.stopped.Load()
+	check("both downstream services stopped their work early", stopped == 2,
+		fmt.Sprintf("%d stopped, %d ran to completion for nobody", stopped, fraud.completed.Load()+limits.completed.Load()))
+	check("no goroutines left behind", runtime.NumGoroutine() <= baseline+1, fmt.Sprintf("%d before, %d after", baseline, runtime.NumGoroutine()))
+	if allOK {
+		fmt.Println("ALL CHECKS PASS")
+	}
+}

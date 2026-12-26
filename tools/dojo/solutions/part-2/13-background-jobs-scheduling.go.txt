@@ -1,0 +1,213 @@
+package main
+
+import (
+	"bufio"
+	"context"
+	"fmt"
+	"net"
+	"net/smtp"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"time"
+)
+
+// Job is one booking-confirmation email. The queue delivers every job
+// at least once: after a crash, or a lease that ran out, it can deliver the
+// same job again, even while the first delivery is still running.
+type Job struct {
+	BookingID string
+	To        string
+	Seat      string
+}
+
+// Marks stands in for Redis (SET NX, GET, SET, DEL): atomic, and shared
+// by every worker.
+type Marks interface {
+	SetNX(key, value string) bool // sets key only if absent; reports whether it did
+	Get(key string) string        // "" if absent
+	Set(key, value string)
+	Del(key string)
+}
+
+// handle sends the confirmation for job at most once across redeliveries
+// and concurrent deliveries, while allowing retries after a failed send.
+func handle(ctx context.Context, smtpAddr string, marks Marks, job Job) error {
+	key := "confirm:" + job.BookingID
+	if !marks.SetNX(key, "sending") {
+		if marks.Get(key) == "sent" {
+			return nil
+		}
+		return fmt.Errorf("booking %s is already being sent", job.BookingID)
+	}
+	msg := "To: " + job.To + "\r\nSubject: Your seat " + job.Seat + "\r\n\r\nBooking " + job.BookingID + "\r\n"
+	if err := smtp.SendMail(smtpAddr, nil, "tickets@cinema.example", []string{job.To}, []byte(msg)); err != nil {
+		marks.Del(key)
+		return err
+	}
+	marks.Set(key, "sent")
+	return nil
+}
+
+// ── below this line: do not edit ──
+
+type memMarks struct {
+	mu sync.Mutex
+	m  map[string]string
+}
+
+func (s *memMarks) SetNX(k, v string) bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if _, ok := s.m[k]; ok {
+		return false
+	}
+	s.m[k] = v
+	return true
+}
+func (s *memMarks) Get(k string) string { s.mu.Lock(); defer s.mu.Unlock(); return s.m[k] }
+func (s *memMarks) Set(k, v string)     { s.mu.Lock(); defer s.mu.Unlock(); s.m[k] = v }
+func (s *memMarks) Del(k string)        { s.mu.Lock(); defer s.mu.Unlock(); delete(s.m, k) }
+
+// smtpServer is a small real SMTP server: it speaks enough of RFC 5321 for
+// net/smtp, holds each DATA for delay, and counts messages per recipient.
+// While down is set, it rejects every message with 451.
+type smtpServer struct {
+	ln    net.Listener
+	delay time.Duration
+	down  atomic.Bool
+	mu    sync.Mutex
+	got   map[string]int
+}
+
+func newSMTP(delay time.Duration) *smtpServer {
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		panic(err)
+	}
+	s := &smtpServer{ln: ln, delay: delay, got: map[string]int{}}
+	go func() {
+		for {
+			c, err := ln.Accept()
+			if err != nil {
+				return
+			}
+			go s.serve(c)
+		}
+	}()
+	return s
+}
+
+func (s *smtpServer) serve(c net.Conn) {
+	defer c.Close()
+	r := bufio.NewReader(c)
+	say := func(line string) { fmt.Fprintf(c, "%s\r\n", line) }
+	say("220 lab ESMTP")
+	var rcpt string
+	for {
+		line, err := r.ReadString('\n')
+		if err != nil {
+			return
+		}
+		cmd := strings.ToUpper(strings.TrimSpace(line))
+		switch {
+		case strings.HasPrefix(cmd, "EHLO"), strings.HasPrefix(cmd, "HELO"):
+			say("250 lab")
+		case strings.HasPrefix(cmd, "MAIL FROM"):
+			say("250 ok")
+		case strings.HasPrefix(cmd, "RCPT TO"):
+			rcpt = strings.Trim(strings.TrimSpace(line)[8:], "<> ")
+			say("250 ok")
+		case cmd == "DATA":
+			say("354 go ahead")
+			for {
+				l, err := r.ReadString('\n')
+				if err != nil {
+					return
+				}
+				if l == ".\r\n" {
+					break
+				}
+			}
+			time.Sleep(s.delay)
+			if s.down.Load() {
+				say("451 try again later")
+				continue
+			}
+			s.mu.Lock()
+			s.got[rcpt]++
+			s.mu.Unlock()
+			say("250 queued")
+		case cmd == "QUIT":
+			say("221 bye")
+			return
+		default:
+			say("250 ok")
+		}
+	}
+}
+
+func (s *smtpServer) count(to string) int { s.mu.Lock(); defer s.mu.Unlock(); return s.got[to] }
+
+func main() {
+	allOK := true
+	fail := func(format string, a ...any) { fmt.Printf("FAIL "+format+"\n", a...); allOK = false }
+	job := func(i int) Job {
+		return Job{BookingID: fmt.Sprintf("bk-%04d", i), To: fmt.Sprintf("customer%d@example.com", i), Seat: fmt.Sprintf("A%d", i)}
+	}
+	ctx := context.Background()
+
+	// Check 1: every job is delivered twice, one after the other (the
+	// worker crashed before acking the first delivery).
+	srv, marks := newSMTP(0), &memMarks{m: map[string]string{}}
+	for i := 1; i <= 10; i++ {
+		for range 2 {
+			if err := handle(ctx, srv.ln.Addr().String(), marks, job(i)); err != nil {
+				fail("redelivery: job %d returned %v", i, err)
+			}
+		}
+	}
+	for i := 1; i <= 10; i++ {
+		if n := srv.count(job(i).To); n != 1 {
+			fail("redelivery: %s got %d emails, want 1", job(i).To, n)
+			break
+		}
+	}
+
+	// Check 2: the same job delivered to two workers at the same moment
+	// (a lease ran out while the first was still sending).
+	srv, marks = newSMTP(50*time.Millisecond), &memMarks{m: map[string]string{}}
+	var wg sync.WaitGroup
+	for i := 1; i <= 10; i++ {
+		for range 2 {
+			wg.Go(func() { handle(ctx, srv.ln.Addr().String(), marks, job(i)) })
+		}
+	}
+	wg.Wait()
+	for i := 1; i <= 10; i++ {
+		if n := srv.count(job(i).To); n != 1 {
+			fail("concurrent: %s got %d emails, want 1", job(i).To, n)
+			break
+		}
+	}
+
+	// Check 3: the mail server is down for the first attempt. The job
+	// must report the error (so the queue retries it), and the retry must
+	// send the email.
+	srv, marks = newSMTP(0), &memMarks{m: map[string]string{}}
+	srv.down.Store(true)
+	if err := handle(ctx, srv.ln.Addr().String(), marks, job(1)); err == nil {
+		fail("retry: the send failed but handle returned nil, so the queue would drop the job")
+	}
+	srv.down.Store(false)
+	if err := handle(ctx, srv.ln.Addr().String(), marks, job(1)); err != nil {
+		fail("retry: second attempt returned %v", err)
+	}
+	if n := srv.count(job(1).To); n != 1 {
+		fail("retry: customer1 got %d emails after the retry, want 1", n)
+	}
+
+	if allOK {
+		fmt.Println("ALL CHECKS PASS")
+	}
+}

@@ -65,7 +65,6 @@ const files = {
   "public/icon-512.png": await png(logo, 512),
   "app/icon.svg": tab,
   "app/apple-icon.png": await png(square, 180),
-  ".github/assets/go-bible-icon.svg": logo,
   ".github/assets/go-bible-icon-dark.svg": logoDark,
 };
 for (const [name, body] of Object.entries(files)) writeFileSync(at(name), body);

@@ -1,0 +1,242 @@
+package main
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"sync"
+	"time"
+)
+
+// Clock is a version vector: writer → how many writes it has made.
+type Clock map[string]int
+
+// Version is a value with the clock it was written with.
+type Version struct {
+	Value string
+	Clock Clock
+}
+
+type Order int
+
+const (
+	Equal Order = iota
+	Before
+	After
+	Concurrent
+)
+
+// compare reports how a relates to b: Before if b has seen everything a
+// has and more, After the other way round, Equal, or Concurrent if each
+// has seen a write the other hasn't. A missing writer counts as 0.
+func compare(a, b Clock) Order {
+	var aGreater, bGreater bool
+	for k, va := range a {
+		vb := b[k]
+		if va > vb {
+			aGreater = true
+		} else if va < vb {
+			bGreater = true
+		}
+	}
+	for k, vb := range b {
+		if _, seen := a[k]; seen {
+			continue
+		}
+		if vb > 0 {
+			bGreater = true
+		} else if vb < 0 {
+			aGreater = true
+		}
+	}
+	switch {
+	case aGreater && bGreater:
+		return Concurrent
+	case aGreater:
+		return After
+	case bGreater:
+		return Before
+	default:
+		return Equal
+	}
+}
+
+// latest reduces read replies to the versions nothing else supersedes:
+// drop any version that is Before another, and keep one copy of Equal
+// ones. One version normally; several (siblings) after concurrent writes.
+func latest(vs []Version) []Version {
+	var out []Version
+	for i, v := range vs {
+		superseded := false
+		for j, o := range vs {
+			if i != j && compare(v.Clock, o.Clock) == Before {
+				superseded = true
+				break
+			}
+		}
+		if superseded {
+			continue
+		}
+		duplicate := false
+		for _, kept := range out {
+			if compare(v.Clock, kept.Clock) == Equal {
+				duplicate = true
+				break
+			}
+		}
+		if !duplicate {
+			out = append(out, v)
+		}
+	}
+	return out
+}
+
+// put writes v to every node in parallel and returns as soon as w have
+// acknowledged, with the count. It returns ErrQuorum as soon as enough
+// nodes have failed that w can no longer be reached. It must not wait for
+// slow nodes once the quorum is in.
+func put(ctx context.Context, nodes []Node, key string, v Version, w int) (int, error) {
+	if w <= 0 {
+		return 0, nil
+	}
+	if w > len(nodes) {
+		return 0, ErrQuorum
+	}
+	results := make(chan error, len(nodes))
+	for _, n := range nodes {
+		go func(node Node) {
+			results <- node.Set(ctx, key, v)
+		}(n)
+	}
+	acked, failed := 0, 0
+	maxFailures := len(nodes) - w
+	for range len(nodes) {
+		select {
+		case err := <-results:
+			if err == nil {
+				acked++
+				if acked >= w {
+					return acked, nil
+				}
+			} else {
+				failed++
+				if failed > maxFailures {
+					return acked, ErrQuorum
+				}
+			}
+		case <-ctx.Done():
+			return acked, ctx.Err()
+		}
+	}
+	return acked, ErrQuorum
+}
+
+// ── below this line: do not edit ──
+
+var ErrQuorum = errors.New("quorum not reached")
+
+// Node is one replica. The harness's nodes stand in for Redis servers:
+// they can be slow, or down (refusing at once), and that's all that
+// matters to the quorum logic you're writing.
+type Node interface {
+	Set(ctx context.Context, key string, v Version) error
+}
+
+type memNode struct {
+	mu    sync.Mutex
+	data  map[string]Version
+	down  bool
+	delay time.Duration
+}
+
+func (n *memNode) Set(ctx context.Context, key string, v Version) error {
+	if n.down {
+		return errors.New("connection refused")
+	}
+	select {
+	case <-time.After(n.delay):
+	case <-ctx.Done():
+		return ctx.Err()
+	}
+	n.mu.Lock()
+	defer n.mu.Unlock()
+	n.data[key] = v
+	return nil
+}
+
+func main() {
+	allOK := true
+	fail := func(format string, a ...any) { fmt.Printf("FAIL "+format+"\n", a...); allOK = false }
+	names := map[Order]string{Equal: "Equal", Before: "Before", After: "After", Concurrent: "Concurrent"}
+
+	// Check 1: comparing clocks.
+	for _, tc := range []struct {
+		a, b Clock
+		want Order
+	}{
+		{Clock{"web-1": 1}, Clock{"web-1": 1}, Equal},
+		{Clock{"web-1": 1}, Clock{"web-1": 2}, Before},
+		{Clock{"web-1": 2}, Clock{"web-1": 1}, After},
+		{Clock{"web-1": 1}, Clock{"web-2": 1}, Concurrent},
+		{Clock{"web-1": 1}, Clock{"web-1": 1, "web-2": 1}, Before},
+		{Clock{"web-1": 2, "web-2": 1}, Clock{"web-1": 1, "web-2": 2}, Concurrent},
+		{Clock{}, Clock{"web-1": 1}, Before},
+		{Clock{"web-1": 0}, Clock{}, Equal},
+	} {
+		if got := compare(tc.a, tc.b); got != tc.want {
+			fail("compare(%v, %v) = %s, want %s", tc.a, tc.b, names[got], names[tc.want])
+		}
+	}
+
+	// Check 2: reducing replies.
+	alice1 := Version{"alice-hold", Clock{"web-1": 1}}
+	alice2 := Version{"alice-booked", Clock{"web-1": 2}}
+	bob := Version{"bob-hold", Clock{"web-2": 1}}
+	for _, tc := range []struct {
+		name string
+		in   []Version
+		want []string
+	}{
+		{"one node behind", []Version{alice1, alice2, alice2}, []string{"alice-booked"}},
+		{"the same version twice", []Version{alice2, alice2}, []string{"alice-booked"}},
+		{"concurrent writes", []Version{alice1, bob}, []string{"alice-hold", "bob-hold"}},
+		{"concurrent, and a stale copy", []Version{alice1, bob, alice2}, []string{"bob-hold", "alice-booked"}},
+	} {
+		got := latest(tc.in)
+		var vals []string
+		for _, v := range got {
+			vals = append(vals, v.Value)
+		}
+		ok := len(vals) == len(tc.want)
+		for _, w := range tc.want {
+			found := false
+			for _, g := range vals {
+				found = found || g == w
+			}
+			ok = ok && found
+		}
+		if !ok {
+			fail("latest (%s): got %v, want %v", tc.name, vals, tc.want)
+		}
+	}
+
+	// Check 3: W=2 of 3, one node slow (1 s): return as soon as two acknowledge.
+	nodes := []Node{&memNode{data: map[string]Version{}}, &memNode{data: map[string]Version{}}, &memNode{data: map[string]Version{}, delay: time.Second}}
+	start := time.Now()
+	acked, err := put(context.Background(), nodes, "seat:A7", alice1, 2)
+	if took := time.Since(start); err != nil || acked < 2 || took > 200*time.Millisecond {
+		fail("put W=2 with one slow node: %d acked, err=%v, took %v; want 2+, nil, well under 1s", acked, err, took.Round(time.Millisecond))
+	}
+
+	// Check 4: two of three down, one slow (1 s): W=2 must fail at once with ErrQuorum.
+	nodes = []Node{&memNode{data: map[string]Version{}, delay: time.Second}, &memNode{data: map[string]Version{}, down: true}, &memNode{data: map[string]Version{}, down: true}}
+	start = time.Now()
+	_, err = put(context.Background(), nodes, "seat:A7", alice1, 2)
+	if took := time.Since(start); !errors.Is(err, ErrQuorum) || took > 200*time.Millisecond {
+		fail("put W=2 with two nodes down: err=%v after %v, want ErrQuorum at once", err, took.Round(time.Millisecond))
+	}
+
+	if allOK {
+		fmt.Println("ALL CHECKS PASS")
+	}
+}

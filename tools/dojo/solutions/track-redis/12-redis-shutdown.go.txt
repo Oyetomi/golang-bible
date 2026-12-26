@@ -1,0 +1,192 @@
+package main
+
+import (
+	"bufio"
+	"context"
+	"errors"
+	"fmt"
+	"net"
+	"strconv"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"time"
+)
+
+// Server answers every line with a count of the lines it has answered so
+// far: ":1\r\n", ":2\r\n", and so on.
+type Server struct {
+	answered atomic.Int64
+
+	mu           sync.Mutex
+	listener     net.Listener
+	conns        map[net.Conn]struct{}
+	shuttingDown bool
+	handlers     sync.WaitGroup
+}
+
+func (s *Server) Serve(l net.Listener) error {
+	s.mu.Lock()
+	s.listener = l
+	s.conns = map[net.Conn]struct{}{}
+	s.mu.Unlock()
+	for {
+		conn, err := l.Accept()
+		if err != nil {
+			return err
+		}
+		s.mu.Lock()
+		if s.shuttingDown {
+			s.mu.Unlock()
+			conn.Close()
+			return net.ErrClosed
+		}
+		s.conns[conn] = struct{}{}
+		s.handlers.Add(1)
+		s.mu.Unlock()
+		go s.handle(conn)
+	}
+}
+
+func readLine(r *bufio.Reader) error {
+	for {
+		_, err := r.ReadSlice('\n')
+		if err != bufio.ErrBufferFull {
+			return err
+		}
+	}
+}
+
+func (s *Server) handle(conn net.Conn) {
+	defer func() {
+		conn.Close()
+		s.mu.Lock()
+		delete(s.conns, conn)
+		s.mu.Unlock()
+		s.handlers.Done()
+	}()
+	r := bufio.NewReader(conn)
+	w := bufio.NewWriter(conn)
+	var line [32]byte
+	for {
+		if err := readLine(r); err != nil {
+			_ = w.Flush()
+			return
+		}
+		b := append(line[:0], ':')
+		b = strconv.AppendInt(b, s.answered.Add(1), 10)
+		b = append(b, '\r', '\n')
+		if _, err := w.Write(b); err != nil {
+			return
+		}
+		if r.Buffered() == 0 {
+			if w.Flush() != nil {
+				return
+			}
+		}
+	}
+}
+
+// Shutdown should stop accepting, let every connection finish the lines it
+// has already received and send their answers, and give up when ctx ends.
+func (s *Server) Shutdown(ctx context.Context) error {
+	s.mu.Lock()
+	s.shuttingDown = true
+	if s.listener != nil {
+		s.listener.Close()
+	}
+	now := time.Now()
+	for conn := range s.conns {
+		conn.SetReadDeadline(now)
+	}
+	s.mu.Unlock()
+
+	done := make(chan struct{})
+	go func() {
+		s.handlers.Wait()
+		close(done)
+	}()
+
+	select {
+	case <-done:
+		return nil
+	case <-ctx.Done():
+		s.mu.Lock()
+		for conn := range s.conns {
+			conn.Close()
+		}
+		s.mu.Unlock()
+		<-done
+		return ctx.Err()
+	}
+}
+
+// ── below this line: do not edit ──
+
+func main() {
+	ok := true
+	fail := func(f string, a ...any) { fmt.Printf("FAIL "+f+"\n", a...); ok = false }
+
+	// 1. A client mid-pipeline: every line the server answered must reach it.
+	s := &Server{}
+	l, _ := net.Listen("tcp", "127.0.0.1:0")
+	served := make(chan error, 1)
+	go func() { served <- s.Serve(l) }()
+	c, _ := net.Dial("tcp", l.Addr().String())
+	fmt.Fprint(c, strings.Repeat("go\n", 20000))
+	r := bufio.NewReader(c)
+	r.ReadString('\n') // it has started answering
+	done := make(chan error, 1)
+	go func() { done <- s.Shutdown(context.Background()) }()
+	got := 1
+	for {
+		if _, err := r.ReadString('\n'); err != nil {
+			break
+		}
+		got++
+	}
+	select {
+	case <-done:
+	case <-time.After(1500 * time.Millisecond):
+		fail("Shutdown didn't return within 1.5s with one well-behaved client")
+	}
+	if int64(got) != s.answered.Load() {
+		fail("the server answered %d lines, the client received %d", s.answered.Load(), got)
+	}
+	select {
+	case err := <-served:
+		if err == nil {
+			fail("Serve returned nil after Shutdown")
+		}
+	case <-time.After(time.Second):
+		fail("Serve still running after Shutdown")
+	}
+
+	// 2. A client that never reads: Shutdown must give up when ctx ends.
+	s = &Server{}
+	l, _ = net.Listen("tcp", "127.0.0.1:0")
+	go s.Serve(l)
+	c2, _ := net.Dial("tcp", l.Addr().String())
+	go c2.Write([]byte(strings.Repeat("go\n", 3_000_000)))
+	time.Sleep(300 * time.Millisecond)
+	ctx, cancel := context.WithTimeout(context.Background(), 500*time.Millisecond)
+	defer cancel()
+	start := time.Now()
+	res := make(chan error, 1)
+	go func() { res <- s.Shutdown(ctx) }()
+	select {
+	case err := <-res:
+		if !errors.Is(err, context.DeadlineExceeded) {
+			fail("Shutdown with a stuck client returned %v, want context.DeadlineExceeded", err)
+		}
+		if d := time.Since(start); d > 1500*time.Millisecond {
+			fail("Shutdown took %v with a 500ms deadline", d)
+		}
+	case <-time.After(2 * time.Second):
+		fail("Shutdown with a stuck client and a 500ms deadline was still waiting after 2s")
+	}
+
+	if ok {
+		fmt.Println("ALL CHECKS PASS")
+	}
+}

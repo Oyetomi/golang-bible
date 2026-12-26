@@ -1,0 +1,264 @@
+package main
+
+import (
+	"errors"
+	"fmt"
+	"strings"
+	"sync"
+	"sync/atomic"
+)
+
+// Span represents a telemetry trace span with attributes
+type Span struct {
+	TraceID    string
+	SpanID     string
+	Name       string
+	Attributes map[string]string
+}
+
+// BatchProcessor buffers spans and flushes when batchSize is reached or flushed manually.
+type BatchProcessor struct {
+	mu           sync.Mutex
+	batchSize    int
+	maxMemory    int64
+	currentBytes int64
+	buffer       []Span
+	sink         func([]Span)
+	droppedCount atomic.Int64
+}
+
+func NewBatchProcessor(batchSize int, maxMemory int64, sink func([]Span)) *BatchProcessor {
+	return &BatchProcessor{
+		batchSize: batchSize,
+		maxMemory: maxMemory,
+		buffer:    make([]Span, 0, batchSize),
+		sink:      sink,
+	}
+}
+
+// ErrMemoryExhausted is returned when memory threshold is exceeded.
+var ErrMemoryExhausted = errors.New("collector memory limit exceeded: shedding load")
+
+// IsValidLuhn checks whether a 16-digit ASCII string passes the Luhn checksum (MOD 10).
+func IsValidLuhn(s string) bool {
+	if len(s) != 16 {
+		return false
+	}
+	sum := 0
+	double := false
+	for i := len(s) - 1; i >= 0; i-- {
+		c := s[i]
+		if c < '0' || c > '9' {
+			return false
+		}
+		d := int(c - '0')
+		if double {
+			d *= 2
+			if d > 9 {
+				d -= 9
+			}
+		}
+		sum += d
+		double = !double
+	}
+	return sum%10 == 0
+}
+
+func isAllDigits(s string) bool {
+	for i := 0; i < len(s); i++ {
+		if s[i] < '0' || s[i] > '9' {
+			return false
+		}
+	}
+	return len(s) > 0
+}
+
+// maskEmbeddedPANs masks digits 7-12 of every standalone 16-digit Luhn-valid number in val.
+func maskEmbeddedPANs(val string) (string, bool) {
+	var buf []byte
+	changed := false
+
+	for i := 0; i < len(val); {
+		if val[i] < '0' || val[i] > '9' {
+			i++
+			continue
+		}
+		start := i
+		for i < len(val) && val[i] >= '0' && val[i] <= '9' {
+			i++
+		}
+		if i-start == 16 && IsValidLuhn(val[start:i]) {
+			if buf == nil {
+				buf = []byte(val)
+			}
+			for j := start + 6; j < start+12; j++ {
+				buf[j] = '*'
+			}
+			changed = true
+		}
+	}
+
+	if !changed {
+		return val, false
+	}
+	return string(buf), true
+}
+
+// RedactSpanAttributes masks CVVs, bank routing numbers, and full or embedded 16-digit Luhn PANs.
+func RedactSpanAttributes(span *Span) int {
+	if span == nil || len(span.Attributes) == 0 {
+		return 0
+	}
+
+	redacted := 0
+	for k, v := range span.Attributes {
+		lowerKey := strings.ToLower(k)
+
+		if lowerKey == "payment.cvv" || lowerKey == "card.cvv" || lowerKey == "cvv" {
+			span.Attributes[k] = "***"
+			redacted++
+			continue
+		}
+
+		if (lowerKey == "bank.routing_number" || lowerKey == "routing_number") && len(v) == 9 && isAllDigits(v) {
+			span.Attributes[k] = "*****" + v[5:]
+			redacted++
+			continue
+		}
+
+		if masked, ok := maskEmbeddedPANs(v); ok {
+			span.Attributes[k] = masked
+			redacted++
+		}
+	}
+
+	return redacted
+}
+
+// Ingest enforces the memory cap, appends the span to the batch buffer, and flushes at batchSize.
+func (bp *BatchProcessor) Ingest(span Span) error {
+	spanBytes := int64(128 + len(span.Name) + len(span.TraceID))
+	for k, v := range span.Attributes {
+		spanBytes += int64(len(k) + len(v))
+	}
+
+	bp.mu.Lock()
+	defer bp.mu.Unlock()
+
+	if bp.currentBytes+spanBytes > bp.maxMemory {
+		bp.droppedCount.Add(1)
+		return ErrMemoryExhausted
+	}
+
+	bp.buffer = append(bp.buffer, span)
+	bp.currentBytes += spanBytes
+
+	if len(bp.buffer) >= bp.batchSize {
+		bp.flushLocked()
+	}
+	return nil
+}
+
+func (bp *BatchProcessor) Flush() {
+	bp.mu.Lock()
+	defer bp.mu.Unlock()
+	bp.flushLocked()
+}
+
+func (bp *BatchProcessor) flushLocked() {
+	if len(bp.buffer) == 0 {
+		return
+	}
+	batch := make([]Span, len(bp.buffer))
+	copy(batch, bp.buffer)
+	bp.buffer = bp.buffer[:0]
+	bp.currentBytes = 0
+
+	if bp.sink != nil {
+		bp.sink(batch)
+	}
+}
+
+// ── checks: do not edit. Run to verify your fix. ──
+func main() {
+	span := &Span{
+		TraceID: "4bf92f3577b34da6a3ce929d0e0e4736",
+		SpanID:  "00f067aa0ba902b7",
+		Name:    "AuthorizePayment",
+		Attributes: map[string]string{
+			"payment.pan":            "4111111111111111", // Valid Visa test card
+			"payment.cvv":            "842",
+			"bank.routing_number":    "123456780",
+			"transaction.id":         "1234567890123456", // 16 digits, but invalid Luhn!
+			"embedded.desc":          "charge to 4111111111111111 now",
+		},
+	}
+
+	if !IsValidLuhn("4111111111111111") {
+		fmt.Println("FAIL check 1: valid visa card should pass Luhn")
+		return
+	}
+	if IsValidLuhn("1234567890123456") {
+		fmt.Println("FAIL check 2: random digits should fail Luhn")
+		return
+	}
+
+	redacted := RedactSpanAttributes(span)
+	if redacted < 4 {
+		fmt.Printf("FAIL check 3: expected at least 4 redacted attributes, got %d\n", redacted)
+		return
+	}
+
+	if span.Attributes["payment.pan"] != "411111******1111" {
+		fmt.Printf("FAIL check 4: expected 411111******1111, got %s\n", span.Attributes["payment.pan"])
+		return
+	}
+
+	if span.Attributes["payment.cvv"] != "***" {
+		fmt.Printf("FAIL check 5: expected ***, got %s\n", span.Attributes["payment.cvv"])
+		return
+	}
+
+	if span.Attributes["bank.routing_number"] != "*****6780" {
+		fmt.Printf("FAIL check 6: expected *****6780, got %s\n", span.Attributes["bank.routing_number"])
+		return
+	}
+
+	if span.Attributes["transaction.id"] != "1234567890123456" {
+		fmt.Println("FAIL check 7: non-card transaction ID must remain untouched")
+		return
+	}
+
+	if span.Attributes["embedded.desc"] != "charge to 411111******1111 now" {
+		fmt.Printf("FAIL check 8: expected embedded PAN redacted, got %s\n", span.Attributes["embedded.desc"])
+		return
+	}
+
+	var flushedBatches [][]Span
+	sink := func(batch []Span) {
+		flushedBatches = append(flushedBatches, batch)
+	}
+
+	bp := NewBatchProcessor(3, 1000, sink)
+	bp.Ingest(Span{Name: "span-1"})
+	bp.Ingest(Span{Name: "span-2"})
+	if len(flushedBatches) != 0 {
+		fmt.Println("FAIL check 9: batch flushed prematurely")
+		return
+	}
+	bp.Ingest(Span{Name: "span-3"})
+	if len(flushedBatches) != 1 || len(flushedBatches[0]) != 3 {
+		fmt.Println("FAIL check 10: batch did not flush at threshold 3")
+		return
+	}
+
+	smallBP := NewBatchProcessor(100, 200, sink)
+	_ = smallBP.Ingest(Span{Name: "normal-span"})
+	err := smallBP.Ingest(Span{Name: strings.Repeat("X", 300)})
+	if !errors.Is(err, ErrMemoryExhausted) {
+		fmt.Printf("FAIL check 11: expected ErrMemoryExhausted, got %v\n", err)
+		return
+	}
+
+	fmt.Println("ALL CHECKS PASS")
+}

@@ -1,0 +1,186 @@
+package main
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"io"
+	"math/rand/v2"
+	"net/http"
+	"net/http/httptest"
+	"sync"
+	"sync/atomic"
+	"time"
+)
+
+var ErrTaken = errors.New("seat is taken by someone else")
+
+func holdOnce(ctx context.Context, base, seat, user string) (int, error) {
+	actx, cancel := context.WithTimeout(ctx, 100*time.Millisecond)
+	defer cancel()
+	req, err := http.NewRequestWithContext(actx, http.MethodPost, base+"/seats/"+seat+"/hold", nil)
+	if err != nil {
+		return 0, err
+	}
+	req.Header.Set("X-User", user)
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		return 0, err
+	}
+	defer resp.Body.Close()
+	io.Copy(io.Discard, resp.Body)
+	return resp.StatusCode, nil
+}
+
+func seatHolder(ctx context.Context, base, seat string) (string, error) {
+	actx, cancel := context.WithTimeout(ctx, 100*time.Millisecond)
+	defer cancel()
+	req, err := http.NewRequestWithContext(actx, http.MethodGet, base+"/seats/"+seat, nil)
+	if err != nil {
+		return "", err
+	}
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		return "", err
+	}
+	defer resp.Body.Close()
+	b, err := io.ReadAll(resp.Body)
+	if err != nil {
+		return "", err
+	}
+	return string(b), nil
+}
+
+// holdWithRetry holds seat for user through the booking API. Each attempt
+// has a 100 ms timeout; it retries up to 3 times with randomized backoff,
+// stopping immediately when ctx is done, and checks GET /seats/{seat} on
+// 409 to distinguish an earlier attempt's success from another holder.
+func holdWithRetry(ctx context.Context, base, seat, user string) error {
+	const maxRetries = 3
+	var lastErr error
+	for attempt := 0; attempt <= maxRetries; attempt++ {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		status, err := holdOnce(ctx, base, seat, user)
+		if err == nil {
+			switch status {
+			case http.StatusCreated:
+				return nil
+			case http.StatusConflict:
+				holder, herr := seatHolder(ctx, base, seat)
+				if herr == nil {
+					if holder == user {
+						return nil
+					}
+					return ErrTaken
+				}
+				lastErr = herr
+			default:
+				lastErr = fmt.Errorf("hold %s: status %d", seat, status)
+			}
+		} else {
+			lastErr = err
+		}
+		if attempt == maxRetries {
+			break
+		}
+		maxDelay := (20 * time.Millisecond) << attempt
+		delay := time.Duration(rand.Int64N(int64(maxDelay)))
+		timer := time.NewTimer(delay)
+		select {
+		case <-ctx.Done():
+			timer.Stop()
+			return ctx.Err()
+		case <-timer.C:
+		}
+	}
+	return lastErr
+}
+
+// ── below this line: do not edit ──
+
+// The booking API: POST /seats/{seat}/hold, GET /seats/{seat}. The first
+// hold of every seat is applied at once but answered 300 ms later, as when
+// a reply is lost in a slow network.
+func server() (*httptest.Server, *atomic.Int64) {
+	var mu sync.Mutex
+	holder := map[string]string{"C1": "mallory"}
+	answered := map[string]bool{}
+	var holds atomic.Int64
+	mux := http.NewServeMux()
+	mux.HandleFunc("POST /seats/{seat}/hold", func(w http.ResponseWriter, r *http.Request) {
+		holds.Add(1)
+		seat, user := r.PathValue("seat"), r.Header.Get("X-User")
+		mu.Lock()
+		taken := holder[seat] != ""
+		if !taken {
+			holder[seat] = user
+		}
+		slow := !answered[seat]
+		answered[seat] = true
+		mu.Unlock()
+		if slow {
+			time.Sleep(300 * time.Millisecond)
+		}
+		if taken {
+			w.WriteHeader(http.StatusConflict)
+			return
+		}
+		w.WriteHeader(http.StatusCreated)
+	})
+	mux.HandleFunc("GET /seats/{seat}", func(w http.ResponseWriter, r *http.Request) {
+		mu.Lock()
+		defer mu.Unlock()
+		io.WriteString(w, holder[r.PathValue("seat")])
+	})
+	return httptest.NewServer(mux), &holds
+}
+
+func main() {
+	srv, holds := server()
+	defer srv.Close()
+	_ = rand.IntN
+	allOK := true
+
+	// Check 1: 20 customers, 20 different seats: all must be told they have it.
+	var wg sync.WaitGroup
+	var failed atomic.Int64
+	for i := range 20 {
+		wg.Go(func() {
+			seat := fmt.Sprintf("%c%d", 'A'+i/10, 1+i%10)
+			if err := holdWithRetry(context.Background(), srv.URL, seat, fmt.Sprint("user-", i)); err != nil {
+				failed.Add(1)
+			}
+		})
+	}
+	wg.Wait()
+	if n := failed.Load(); n > 0 {
+		fmt.Printf("FAIL holds: %d of 20 customers were told they didn't get a seat they now hold\n", n)
+		allOK = false
+	}
+	if n := holds.Load(); n > 20*4 {
+		fmt.Printf("FAIL attempts: %d hold requests for 20 customers, want at most 4 each\n", n)
+		allOK = false
+	}
+
+	// Check 2: C1 really belongs to mallory: that must still be ErrTaken.
+	if err := holdWithRetry(context.Background(), srv.URL, "C1", "bob"); !errors.Is(err, ErrTaken) {
+		fmt.Printf("FAIL taken: holding mallory's seat returned %v, want ErrTaken\n", err)
+		allOK = false
+	}
+
+	// Check 3: a cancelled context stops retrying at once.
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	start := time.Now()
+	holdWithRetry(ctx, srv.URL, "D1", "carol")
+	if took := time.Since(start); took > 50*time.Millisecond {
+		fmt.Printf("FAIL cancel: took %v with a cancelled context, want under 50ms\n", took.Round(time.Millisecond))
+		allOK = false
+	}
+
+	if allOK {
+		fmt.Println("ALL CHECKS PASS")
+	}
+}

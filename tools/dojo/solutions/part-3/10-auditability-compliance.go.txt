@@ -1,0 +1,175 @@
+package main
+
+import (
+	"bytes"
+	"crypto/ed25519"
+	"crypto/sha256"
+	"encoding/binary"
+	"fmt"
+)
+
+// Entry is one row of Meridian's audit log.
+type Entry struct {
+	Seq      int64
+	Actor    string
+	Action   string
+	Entity   string
+	After    string
+	PrevHash [32]byte // the previous entry's Hash; all zeros for seq 1
+	Hash     [32]byte // hashOf(this entry)
+}
+
+// hashOf is SHA-256 over the previous hash and every field, each written
+// with its length first. (Given, and correct.)
+func hashOf(e Entry) [32]byte {
+	var b bytes.Buffer
+	b.Write(e.PrevHash[:])
+	for _, f := range []string{fmt.Sprint(e.Seq), e.Actor, e.Action, e.Entity, e.After} {
+		b.Write(binary.BigEndian.AppendUint32(nil, uint32(len(f))))
+		b.WriteString(f)
+	}
+	return sha256.Sum256(b.Bytes())
+}
+
+// Checkpoint is the chain's head at one moment, signed with a key that
+// never touches the database.
+type Checkpoint struct {
+	Seq       int64
+	Hash      [32]byte
+	Signature []byte
+}
+
+// message is the bytes a checkpoint's signature covers. (Given.)
+func (c Checkpoint) message() []byte {
+	return fmt.Appendf(nil, "audit checkpoint %d %x", c.Seq, c.Hash)
+}
+
+// verify checks an audit log, in the order given, against a signed
+// checkpoint, and returns the seq of the first entry where it breaks and
+// why, or 0 and "" if everything holds. For a missing or moved row,
+// report the seq that was expected at that position. It must catch:
+//   - an entry whose Hash doesn't match its contents (edited)
+//   - a seq that isn't the one expected (a row deleted or moved)
+//   - a PrevHash that isn't the previous entry's Hash
+//   - a checkpoint whose signature doesn't verify, or whose seq is
+//     missing from the log, or whose hash isn't that entry's Hash
+//     (history rewritten, or cut short): report the checkpoint's seq.
+func verify(log []Entry, cp Checkpoint, pub ed25519.PublicKey) (int64, string) {
+	var prevHash [32]byte
+	for i, e := range log {
+		wantSeq := int64(i + 1)
+		if e.Seq != wantSeq {
+			return wantSeq, fmt.Sprintf("expected seq %d, got %d", wantSeq, e.Seq)
+		}
+		if e.PrevHash != prevHash {
+			return e.Seq, "prev_hash doesn't match previous entry"
+		}
+		if hashOf(e) != e.Hash {
+			return e.Seq, "hash doesn't match the contents: edited"
+		}
+		prevHash = e.Hash
+	}
+	if !ed25519.Verify(pub, cp.message(), cp.Signature) {
+		return cp.Seq, "checkpoint signature invalid"
+	}
+	if cp.Seq < 1 || int(cp.Seq) > len(log) {
+		return cp.Seq, "log does not reach checkpoint seq"
+	}
+	if log[cp.Seq-1].Hash != cp.Hash {
+		return cp.Seq, "checkpoint hash doesn't match log"
+	}
+	return 0, ""
+}
+
+// ── below this line: do not edit ──
+
+func build(n int) []Entry {
+	actors := []string{"ops:dana", "ops:erin", "svc:onboarding", "ops:sam"}
+	var log []Entry
+	var prev [32]byte
+	for i := 1; i <= n; i++ {
+		e := Entry{Seq: int64(i), Actor: actors[i%4], Action: "merchant.payout_account.change",
+			Entity: fmt.Sprintf("merchant:m%03d", i*7%50), After: fmt.Sprintf(`{"iban": "GB%02d MRDN %08d"}`, i, i*7919), PrevHash: prev}
+		e.Hash = hashOf(e)
+		prev = e.Hash
+		log = append(log, e)
+	}
+	return log
+}
+
+// rehash recomputes every hash from index i on, the way a careful attacker
+// who has read the source code would.
+func rehash(log []Entry, i int) {
+	for ; i < len(log); i++ {
+		if i > 0 {
+			log[i].PrevHash = log[i-1].Hash
+		}
+		log[i].Hash = hashOf(log[i])
+	}
+}
+
+func main() {
+	pub, key, _ := ed25519.GenerateKey(nil)
+	clean := build(20)
+	cp := Checkpoint{Seq: 20, Hash: clean[19].Hash}
+	cp.Signature = ed25519.Sign(key, cp.message())
+	fresh := func() []Entry { return append([]Entry(nil), clean...) }
+
+	type tc struct {
+		name string
+		log  []Entry
+		cp   Checkpoint
+		want int64
+	}
+	var cases []tc
+	cases = append(cases, tc{"untouched", fresh(), cp, 0})
+
+	l := fresh()
+	l[6].After = `{"iban": "GB99 EVIL 00000001"}`
+	cases = append(cases, tc{"seq 7 edited", l, cp, 7})
+
+	l = fresh()
+	l = append(l[:4], l[5:]...)
+	cases = append(cases, tc{"seq 5 deleted", l, cp, 5})
+
+	l = fresh()
+	l[7], l[8] = l[8], l[7]
+	cases = append(cases, tc{"seq 8 and 9 swapped", l, cp, 8})
+
+	l = fresh()
+	l = append(l[:9], l[10:]...)
+	for i := 9; i < len(l); i++ {
+		l[i].Seq--
+		l[i].Hash = hashOf(l[i]) // renumbered and rehashed, but still linked to the deleted row
+	}
+	cases = append(cases, tc{"seq 10 deleted, later rows renumbered", l, cp, 10})
+
+	l = fresh()
+	l[11].After = `{"iban": "GB99 EVIL 00000001"}`
+	rehash(l, 11)
+	cases = append(cases, tc{"seq 12 edited, every later hash recomputed", l, cp, 20})
+
+	forged := cp
+	forged.Hash = l[19].Hash // the rewritten chain's head, with the old signature
+	cases = append(cases, tc{"rewritten, and the checkpoint's hash forged to match", l, forged, 20})
+
+	cases = append(cases, tc{"last 3 entries removed", fresh()[:17], cp, 20})
+
+	failed := 0
+	for _, c := range cases {
+		got, why := verify(c.log, c.cp, pub)
+		if got != c.want || (c.want != 0) != (why != "") {
+			fmt.Printf("FAIL %s: verify = %d %q, want seq %d\n", c.name, got, why, c.want)
+			failed++
+		} else if c.want != 0 {
+			fmt.Printf("ok   %s: seq %d, %s\n", c.name, got, why)
+		} else {
+			fmt.Printf("ok   %s: all %d entries verified\n", c.name, len(c.log))
+		}
+	}
+	if failed > 0 {
+		fmt.Printf("FAIL %d of %d checks\n", failed, len(cases))
+		return
+	}
+	fmt.Println("ALL CHECKS PASS")
+}

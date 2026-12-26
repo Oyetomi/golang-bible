@@ -1,0 +1,126 @@
+package main
+
+import (
+	"context"
+	"crypto/pbkdf2"
+	"crypto/sha256"
+	"crypto/subtle"
+	"fmt"
+	"net/http"
+	"net/http/httptest"
+	"net/url"
+	"runtime"
+	"sync"
+	"sync/atomic"
+	"time"
+)
+
+// slots limits how many logins may hash at the same time: half the Ps,
+// so the other half stay free for cheap requests like /balance.
+var slots = make(chan struct{}, max(1, runtime.GOMAXPROCS(0)/2))
+
+var salt = []byte("per-user-salt-16")
+var stored = derive("correct horse")
+
+// login is the handler under test. It caps concurrent password hashing
+// using slots and bails out if the client gives up while waiting.
+func login(w http.ResponseWriter, r *http.Request) {
+	select {
+	case slots <- struct{}{}:
+		defer func() { <-slots }()
+	case <-r.Context().Done():
+		return
+	}
+	if r.Context().Err() != nil {
+		return
+	}
+	if !checkPassword(r.FormValue("password")) {
+		http.Error(w, "wrong password", http.StatusUnauthorized)
+		return
+	}
+	fmt.Fprintln(w, "ok")
+}
+
+// ── below this line: do not edit ──
+
+var hashing, peak, hashed atomic.Int64
+
+func derive(password string) []byte {
+	key, err := pbkdf2.Key(sha256.New, password, salt, 200_000, 32)
+	if err != nil {
+		panic(err)
+	}
+	return key
+}
+
+// checkPassword runs PBKDF2 (pure CPU work) and records how many run at once.
+func checkPassword(password string) bool {
+	now := hashing.Add(1)
+	defer hashing.Add(-1)
+	for {
+		p := peak.Load()
+		if now <= p || peak.CompareAndSwap(p, now) {
+			break
+		}
+	}
+	ok := subtle.ConstantTimeCompare(derive(password), stored) == 1
+	hashed.Add(1)
+	return ok
+}
+
+func main() {
+	srv := httptest.NewServer(http.HandlerFunc(login))
+	defer srv.Close()
+	form := url.Values{"password": {"correct horse"}}
+	allOK := true
+
+	// Check 1: a burst of 8 logins never has more than cap(slots) hashing.
+	var wg sync.WaitGroup
+	var failed atomic.Int64
+	for range 8 {
+		wg.Go(func() {
+			resp, err := http.PostForm(srv.URL, form)
+			if err != nil || resp.StatusCode != 200 {
+				failed.Add(1)
+				return
+			}
+			resp.Body.Close()
+		})
+	}
+	wg.Wait()
+	if failed.Load() > 0 {
+		fmt.Printf("FAIL burst: %d of 8 logins did not return 200\n", failed.Load())
+		allOK = false
+	}
+	if peak.Load() > int64(cap(slots)) {
+		fmt.Printf("FAIL burst: %d logins hashed at once, want at most %d\n", peak.Load(), cap(slots))
+		allOK = false
+	}
+
+	// Check 2: every slot is busy; a client waits 100ms, then gives up.
+	for range cap(slots) {
+		slots <- struct{}{}
+	}
+	before := hashed.Load()
+	ctx, cancel := context.WithTimeout(context.Background(), 100*time.Millisecond)
+	req, _ := http.NewRequestWithContext(ctx, "POST", srv.URL+"?"+form.Encode(), nil)
+	if resp, err := http.DefaultClient.Do(req); err == nil {
+		resp.Body.Close()
+		fmt.Println("FAIL give-up: request answered while every slot was busy")
+		allOK = false
+	}
+	cancel()
+	time.Sleep(100 * time.Millisecond) // the busy logins finish a little later
+	for range cap(slots) {
+		<-slots
+	}
+	time.Sleep(500 * time.Millisecond)
+	if n := hashed.Load() - before; n != 0 {
+		fmt.Printf("FAIL give-up: hashed %d password(s) for a client that had already left\n", n)
+		allOK = false
+	}
+
+	if allOK {
+		fmt.Println("ALL CHECKS PASS")
+	}
+}
