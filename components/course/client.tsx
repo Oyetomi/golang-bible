@@ -24,6 +24,9 @@ import { playSuccess, playBuzzer, playFlag, playClick } from "@/lib/sound";
 import { triggerConfetti } from "@/lib/confetti";
 import { highlightGo } from "@/lib/highlight";
 import { formatGo } from "@/lib/gofmt";
+import { useChapterProgress, usePlayerProfile, useTaskKey } from "./Progress";
+import { taskSolved } from "@/lib/progress-keys.mjs";
+import { useMounted } from "@/lib/use-mounted";
 
 /* ──────────────────────────────────────────────
    Interactive (client) course components.
@@ -137,7 +140,7 @@ const KIND_LABEL: Record<StepKind, string> = {
 /* compact glyphs for collapsed (already-played) steps */
 const KIND_GLYPH: Record<StepKind, string> = {
   run: "▸",
-  block: "⛔",
+  block: "■",
   send: "►",
   recv: "◄",
   spawn: "✦",
@@ -284,6 +287,10 @@ export function ExecTimeline({
     setPlaying(false);
     setCur((c) => Math.min(c + 1, steps.length - 1));
   };
+  const stepBack = () => {
+    setPlaying(false);
+    setCur((c) => Math.max(-1, c - 1));
+  };
   const toggle = () => {
     if (cur >= steps.length - 1) setCur(-1);
     setPlaying((p) => !p);
@@ -307,10 +314,13 @@ export function ExecTimeline({
             {speedLabel(speed)}
           </button>
           <button className="xt-btn" onClick={reset} aria-label="Reset">
-            ⤺
+            Reset
           </button>
-          <button className="xt-btn" onClick={stepOnce} aria-label="Step forward">
-            ⏭
+          <button className="xt-btn" onClick={stepBack} disabled={cur < 0} aria-label="Step backward">
+            Back
+          </button>
+          <button className="xt-btn" onClick={stepOnce} disabled={cur >= steps.length - 1} aria-label="Step forward">
+            Step
           </button>
           <button className="xt-btn xt-play" onClick={toggle}>
             {playing ? "❚❚ Pause" : "▶ Play"}
@@ -541,7 +551,7 @@ export function Scene({
     done: "happy",
   };
 
-  const gridCells: SceneCell[] =
+  const definedCells: SceneCell[] =
     rows && cols
       ? Array.from({ length: rows * cols }, (_, i) => {
           const r = String.fromCharCode(65 + Math.floor(i / cols));
@@ -550,6 +560,24 @@ export function Scene({
           return { id, label: base?.label ?? id, state: base?.state };
         })
       : baseCells;
+
+  const definedIds = new Set(definedCells.map((c) => c.id));
+  const extraIds: string[] = [];
+  for (const fr of frames) {
+    for (const fc of fr.cells ?? []) {
+      if (!definedIds.has(fc.id)) {
+        definedIds.add(fc.id);
+        extraIds.push(fc.id);
+      }
+    }
+  }
+  if (extraIds.length > 0 && process.env.NODE_ENV !== "production") {
+    console.error(`Scene "${title ?? "Scenario"}" references undefined cell id(s): ${extraIds.join(", ")}`);
+  }
+  const gridCells: SceneCell[] = [
+    ...definedCells,
+    ...extraIds.map((id) => ({ id, label: id })),
+  ];
 
   const cellState = (id: string, fallback?: SceneState): SceneState =>
     frame.cells?.find((c) => c.id === id)?.state ?? fallback ?? "idle";
@@ -574,8 +602,9 @@ export function Scene({
           >
             {speedLabel(speed)}
           </button>
-          <button className="scn-btn" onClick={() => { setPlaying(false); setCur(0); }} aria-label="Reset">⤺</button>
-          <button className="scn-btn" onClick={() => { setPlaying(false); setCur((c) => Math.min(c + 1, frames.length - 1)); }} aria-label="Step">⏭</button>
+          <button className="scn-btn" onClick={() => { setPlaying(false); setCur(0); }} aria-label="Reset">Reset</button>
+          <button className="scn-btn" onClick={() => { setPlaying(false); setCur((c) => Math.max(0, c - 1)); }} disabled={cur <= 0} aria-label="Step backward">Back</button>
+          <button className="scn-btn" onClick={() => { setPlaying(false); setCur((c) => Math.min(c + 1, frames.length - 1)); }} disabled={cur >= frames.length - 1} aria-label="Step">Step</button>
           <button className="scn-btn scn-play" onClick={toggle}>{playing ? "❚❚ Pause" : "▶ Play"}</button>
         </div>
       </div>
@@ -668,7 +697,13 @@ export function QuickCheck({
   answer: number;
   explain?: string;
 }) {
+  const taskKey = useTaskKey("check", question);
+  const profile = usePlayerProfile();
+  const task = useChapterProgress().tasks.find((item) => item.id === taskKey);
   const [picked, setPicked] = useState<number | null>(null);
+  useEffect(() => {
+    if (task && taskSolved(task, profile)) setPicked(answer);
+  }, [task, profile, answer]);
   const [showExplanation, setShowExplanation] = useState(false);
   const done = picked !== null;
   const isCorrect = picked === answer;
@@ -677,7 +712,7 @@ export function QuickCheck({
     if (done && isCorrect) return;
     setPicked(i);
     if (i === answer) {
-      recordQuickCheck(question);
+      recordQuickCheck(taskKey);
       playSuccess();
       triggerConfetti();
     } else {
@@ -828,13 +863,22 @@ export function Lab({
   children?: ReactNode;
   onCapture?: (flag: string, hintsUsed: number) => void;
 }) {
+  const taskKey = useTaskKey("lab", title);
+  const profile = usePlayerProfile();
+  const task = useChapterProgress().tasks.find((t) => t.id === taskKey);
   const [revealed, setRevealed] = useState(0);
   const [captured, setCaptured] = useState(false);
+  const [verified, setVerified] = useState(false);
+  useEffect(() => {
+    if (task && taskSolved(task, profile)) setCaptured(true);
+  }, [task, profile]);
   const [copiedFlag, setCopiedFlag] = useState(false);
   const [copiedCode, setCopiedCode] = useState(false);
   const [gofmtToast, setGofmtToast] = useState(false);
+  const [formatError, setFormatError] = useState("");
   const [ran, setRan] = useState(false);
   const snippetRef = useRef<HTMLElement | null>(null);
+  const mounted = useMounted();
   const codeId = "lab-" + useId().replace(/[^a-zA-Z0-9_-]/g, "");
 
   // Watch real Codapi runs. Auto-unlock only on a clean build whose output
@@ -848,9 +892,10 @@ export function Lab({
         | undefined;
       setRan(true);
       if (captured) return;
-      if (!expect || (d?.ok && (d.stdout ?? "").includes(expect))) {
+      if (expect && d?.ok && (d.stdout ?? "").split(/\r?\n/).some((line) => line.trim() === expect)) {
         setCaptured(true);
-        recordLab(title, flag);
+        setVerified(true);
+        recordLab(taskKey, flag);
         playFlag();
         triggerConfetti();
         onCapture?.(flag, revealed);
@@ -858,11 +903,14 @@ export function Lab({
     };
     host.addEventListener("result", onResult as EventListener);
     return () => host.removeEventListener("result", onResult as EventListener);
-  }, [captured, expect, flag, revealed, onCapture, title]);
+  }, [captured, expect, flag, revealed, onCapture, taskKey, mounted]);
 
+  // Manual reveal: an honest fallback for when the learner cannot run the
+  // checks (or gives up). It records the flag but never claims the checks
+  // passed — `verified` stays false and the copy below says so.
   const revealManually = () => {
     setCaptured(true);
-    recordLab(title, flag);
+    recordLab(taskKey, flag);
     playFlag();
     triggerConfetti();
     onCapture?.(flag, revealed);
@@ -888,11 +936,14 @@ export function Lab({
     playClick();
   };
 
-  const handleGofmt = () => {
+  const handleGofmt = async () => {
     const el = document.getElementById(codeId);
     if (!el) return;
     const text = el.textContent ?? "";
-    const { formatted } = formatGo(text);
+    const { formatted, error } = await formatGo(text);
+    if (error) { setFormatError(error); return; }
+    setFormatError("");
+    if ((el.textContent ?? "") !== text) { setFormatError("Code changed while formatting. Please format again."); return; }
     const codeEl = el.querySelector("code") || el;
     codeEl.innerHTML = highlightGo(formatted);
     playClick();
@@ -902,6 +953,7 @@ export function Lab({
 
   return (
     <section className="lab">
+      {formatError && <p className="format-error" role="status">Formatting left your code unchanged: {formatError}</p>}
       <div className="lab-head">
         <span className="lab-kicker">Lab — Capture the Flag</span>
         <div className="lab-tags">
@@ -927,7 +979,7 @@ export function Lab({
         <div className="lab-starter gb-ide-window" style={{ position: "relative" }}>
           {gofmtToast && (
             <div className="gb-gofmt-toast">
-              ⚡ gofmt applied
+              gofmt applied
             </div>
           )}
           <div className="lab-starter-bar gb-ide-bar">
@@ -938,8 +990,8 @@ export function Lab({
                 <i className="gb-dot-g" />
               </span>
               <div className="gb-ide-tab">
-                <span className="gb-ide-folder">📁 lab / </span>
-                <span className="gb-ide-file">📄 starter.go</span>
+                <span className="gb-ide-folder">lab / </span>
+                <span className="gb-ide-file">starter.go</span>
               </div>
             </div>
             <div className="gb-ide-right">
@@ -949,7 +1001,7 @@ export function Lab({
                 type="button"
                 title="Reset starter code"
               >
-                ↺ Reset
+                Reset
               </button>
               <button
                 className="lab-reset-btn"
@@ -957,7 +1009,7 @@ export function Lab({
                 type="button"
                 title="Format with gofmt (⌘S / Ctrl+S)"
               >
-                ⚡ Format
+                Format
               </button>
               <button
                 className="gb-ide-copy"
@@ -981,7 +1033,7 @@ export function Lab({
             <code dangerouslySetInnerHTML={{ __html: highlightGo(starter.replace(/^\n+|\n+$/g, "")) }} />
           </pre>
           <div className="lab-snippet">
-            {createElement("codapi-snippet", {
+            {mounted && createElement("codapi-snippet", {
               ref: snippetRef,
               sandbox: "go",
               editor: "basic",
@@ -1023,17 +1075,17 @@ export function Lab({
 
       <div className="lab-run">
         {captured ? (
-          <span className="lab-run-state">Flag unlocked</span>
+          <span className="lab-run-state">{verified ? "Flag unlocked — verified" : "Flag revealed"}</span>
         ) : (
           <div className="lab-actions-row">
             <button className="lab-run-btn" onClick={revealManually} type="button">
-              {expect && starter ? "Verify & Unlock Flag" : "Reveal Flag"}
+              {expect && starter ? "Reveal Flag Without Verification" : "Reveal Flag"}
             </button>
             {expect && starter && (
               <span className="lab-run-note">
                 {ran
-                  ? "Output not matching yet — fix the code or click Verify & Unlock."
-                  : "Edit the code and click Run above, or click Verify & Unlock."}
+                  ? "Run did not check out yet — fix the code and Run again, or reveal without verification."
+                  : "Run your fix above: the flag unlocks by itself when the checks pass — or reveal without verification."}
               </span>
             )}
           </div>
@@ -1057,9 +1109,11 @@ export function Lab({
           </div>
           <code className="lab-flag-code">{flag}</code>
           <p className="lab-flag-note">
-            {expect && starter
+            {verified
               ? "Verified — your code built clean and satisfied the verification criteria."
-              : "Completed on the honor system. Check your solution against the objective and hints above."}
+              : expect && starter
+                ? "Revealed without verification — the checks did not confirm this fix. Run your code above; it must print the sentinel before anyone believes you."
+                : "Completed on the honor system. Check your solution against the objective and hints above."}
           </p>
         </div>
       )}
@@ -1088,64 +1142,34 @@ export function Scoreboard({
   items?: ScoreItem[];
   flag?: { label: string; captured?: boolean; points?: number };
 }) {
-  const all: ScoreItem[] = [
-    ...items,
-    ...(flag
-      ? [
-          {
-            label: flag.label,
-            kind: "lab" as const,
-            points: flag.points ?? 50,
-            done: flag.captured,
-          },
-        ]
-      : []),
-  ];
-  const computedTotal =
-    total ?? all.reduce((s, i) => s + (i.points ?? 10), 0);
-  const computedPoints =
-    points ?? all.reduce((s, i) => s + (i.done ? i.points ?? 10 : 0), 0);
-  const pct = computedTotal
-    ? Math.round((computedPoints / computedTotal) * 100)
-    : 0;
-
-  const [w, setW] = useState(0);
-  useEffect(() => {
-    const t = setTimeout(() => setW(pct), 120);
-    return () => clearTimeout(t);
-  }, [pct]);
-
+  const { tasks } = useChapterProgress();
+  const profile = usePlayerProfile();
+  const all = tasks.map((task) => ({ ...task, done: taskSolved(task, profile) }));
+  const computedTotal = all.reduce((sum, task) => sum + task.points, 0);
+  const computedPoints = all.reduce((sum, task) => sum + (task.done ? task.points : 0), 0);
+  const pct = computedTotal ? Math.round(computedPoints / computedTotal * 100) : 0;
   return (
-    <section className="sb">
+    <section className="sb" aria-label="Your chapter practice">
       <div className="sb-head">
-        <span className="sb-kicker">Scoreboard</span>
-        {typeof streak === "number" && (
-          <span className="sb-streak">{streak} day streak</span>
-        )}
+        <span className="sb-kicker">Your chapter practice</span>
+        {profile && <span className="sb-streak">{profile.streak} day streak</span>}
       </div>
       <div className="sb-score">
         <span className="sb-pts">{computedPoints}</span>
-        <span className="sb-of">/ {computedTotal} pts</span>
+        <span className="sb-of">/ {computedTotal} practice pts</span>
         <span className="sb-pct">{pct}%</span>
       </div>
-      <div className="sb-track">
-        <div className="sb-fill" style={{ width: `${w}%` }} />
-      </div>
+      <div className="sb-track"><div className="sb-fill" style={{ width: `${pct}%` }} /></div>
       <ul className="sb-items">
-        {all.map((it, i) => (
-          <li
-            key={i}
-            className={`sb-item ${it.done ? "done" : ""} ${
-              it.kind === "lab" ? "sb-lab" : ""
-            }`}
-          >
-            <span className="sb-check">{it.done ? "✓" : "○"}</span>
-            <span className="sb-label">{it.label}</span>
-            <span className="sb-ip">{it.points ?? 10}</span>
+        {all.map((task) => (
+          <li key={task.id} className={`sb-item ${task.done ? "done" : ""} ${task.kind === "lab" ? "sb-lab" : ""}`}>
+            <span className="sb-check">{task.done ? "✓" : "○"}</span>
+            <span className="sb-label">{task.label}</span>
+            <span className="sb-ip">{task.points}</span>
           </li>
         ))}
       </ul>
+      <p className="practice-note">Checks and lab results update this panel. Exercises are self-reported practice; chapter reading is tracked separately. Saved in this browser.</p>
     </section>
   );
 }
-

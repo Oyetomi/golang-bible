@@ -10,9 +10,19 @@ heavy: true
 
 <HeroCard label="Appendix · Deep Dive" title="Time, Backoff & Jitter: Retrying Without Making It Worse">
 
-Here's the thing. A retry is the most dangerous line of code in your service, because it's the one that looks the most harmless. "The call failed? Just try again." And then the payment processor has a three-second hiccup, your 500 instances all notice at the same millisecond, they all wait the same backoff, they all retry at the same instant — and the gentle hiccup becomes a self-inflicted DDoS that keeps the processor down long after the original problem healed. You didn't recover from the outage. You *became* the outage.
+Here's the thing. A retry is the most dangerous line of code in your service, because it's the one that looks the most harmless. "The call failed? Just try again." And then the payment processor has a three-second hiccup, your 500 instances all notice at the same millisecond, they all wait the same backoff, they all retry at the same instant — and the gentle hiccup becomes a self-inflicted DDoS (Distributed Denial of Service) that keeps the processor down long after the original problem healed. You didn't recover from the outage. You *became* the outage.
 
 This chapter is the deep treatment of doing retries right — the timing math that turns a stampede into a drizzle. You've met the pieces before (the **time-clocks-timers** chapter for the clock, the **reliability-patterns** chapter for the basic retry loop); here we go all the way down. We'll measure elapsed time with the *monotonic* clock (and see why the Go 1.23 timer change means your retry loop no longer leaks), build capped exponential backoff, watch the thundering herd form, then work through the full **jitter taxonomy** from Amazon's canonical backoff study — no jitter, full jitter, equal jitter, decorrelated jitter — with the actual simulation result that tells you which to pick. Then the parts nobody teaches: **retry amplification** across tiers (why a 3× retry at four layers is 81× load), **retry budgets**, and **deadline propagation** so a retry never outlives the request that asked for it. Every algorithm is runnable stdlib Go. By the end you'll write a retry loop you'd trust with money.
+
+Seven stops. If you get lost, come back here:
+
+1. **Measuring Time Correctly.** The monotonic clock reading — and the Go 1.23 timer change that stopped retry loops leaking.
+2. **Exponential Backoff.** `min(cap, base × 2ⁿ)`: double the wait after each failure, then clamp it.
+3. **The Thundering Herd.** Why identical, deterministic backoff makes a fleet retry in lockstep and turns a hiccup into a storm.
+4. **The Jitter Taxonomy.** No jitter, full jitter, equal jitter, decorrelated jitter — and which one the AWS study measured as least work.
+5. **Retry Budgets & Amplification.** Why 3× at four tiers is 81× load, and how a 10% budget caps it.
+6. **Deadline Propagation.** Carry the deadline in `context`, check it before sleeping, and interrupt the sleep.
+7. **The Production Retry Loop.** Jitter, cap, deadline, interruptible sleep, and idempotency in one shipped function.
 
 </HeroCard>
 
@@ -55,7 +65,9 @@ A retry is the most dangerous line in your service because it looks the most har
 
 ## Measuring Time Correctly
 
-Before any backoff math, one rule: **measure elapsed time with the monotonic clock, never the wall clock.** Your backoff says "wait 200ms" — but if you compute that from `time.Now()` wall-clock readings and an NTP adjustment or a DST jump lands mid-retry, your "200ms" could become "minus four hours." Go's `time` package solves this *for you*, if you let it.
+*Stop 1 of 7.*
+
+Before any backoff math, one rule: **measure elapsed time with the monotonic clock, never the wall clock.** Your backoff says "wait 200ms" — but if you compute that from `time.Now()` wall-clock readings and an NTP (Network Time Protocol) adjustment or a DST (Daylight Saving Time) jump lands mid-retry, your "200ms" could become "minus four hours." Go's `time` package solves this *for you*, if you let it.
 
 <Define term="Monotonic clock reading">
 Every `time.Now()` in Go carries **two** readings: a **wall-clock** time (calendar date, adjustable by NTP/DST/manual changes) and a **monotonic** reading (nanoseconds from an arbitrary fixed start, only ever moving forward, never adjusted). When you subtract two `time.Time` values from the same process — `time.Since(start)` or `end.Sub(start)` — Go uses the **monotonic** readings, so the result is immune to wall-clock jumps. The catch: operations that *strip* the monotonic reading (`t.Round(0)`, `t.UTC()`, marshalling to JSON and back) leave you with wall-clock-only times, and subtracting *those* can go backward. **For retry timing, always subtract two raw `time.Now()` values** — never a deserialized timestamp.
@@ -112,7 +124,7 @@ From the Go 1.23 release notes, two changes — both active only when your `go.m
 
 > "**The timer channel associated with a `Timer` or `Ticker` is now unbuffered, with capacity 0.** … Go now guarantees that for any call to a `Reset` or `Stop` method, no stale values prepared before that call will be sent or received after the call."
 
-The practical upshot for retry loops: `case <-time.After(backoff)` no longer leaks if you leave the `select` early, and after `Stop()`/`Reset()` you no longer have to drain the channel to avoid a stale tick. The `GODEBUG=asynctimerchan=1` escape hatch that restored the old buffered behaviour was **removed permanently in Go 1.27**, so there is no longer any way back. This course targets 1.27, so you get the synchronous behaviour by default — but on an older `go.mod` the language version still decides, so prefer an explicit `timer := time.NewTimer(d); defer timer.Stop()` there.
+The practical upshot for retry loops: `case <-time.After(backoff)` no longer leaks if you leave the `select` early, and after `Stop()`/`Reset()` you no longer have to drain the channel to avoid a stale tick. The `GODEBUG=asynctimerchan=1` escape hatch that restored the old buffered behaviour was **removed permanently in Go 1.27** — setting it on 1.27 makes the runtime refuse to start (`fatal error: removed GODEBUG "asynctimerchan" set to old value "1" in environment`) — so there is no longer any way back. This course targets 1.27, so you get the synchronous behaviour by default — but on an older `go.mod` the language version still decides, so prefer an explicit `timer := time.NewTimer(d); defer timer.Stop()` there.
 </Callout>
 
 With time measured correctly, the math can begin.
@@ -121,11 +133,31 @@ With time measured correctly, the math can begin.
 
 ## Exponential Backoff
 
+*Stop 2 of 7.*
+
 The first failure mode to kill: the immediate retry. If a downstream is failing because it's overwhelmed, retrying instantly makes it *more* overwhelmed. The fix is to wait longer after each failure — **exponentially** longer — with a ceiling.
 
 <Define term="Capped exponential backoff">
 **Exponential backoff** sets the wait before retry *n* to `base × 2ⁿ`: each failure doubles the delay, so a struggling downstream gets geometrically more breathing room. The **cap** (`min(cap, base × 2ⁿ)`) stops the delay growing without bound — without it, attempt 20 would wait `base × 2²⁰` ≈ a million × base. The canonical shape (from Amazon's backoff study) is `sleep = min(cap, base × 2ᵃᵗᵗᵉᵐᵖᵗ)`. Typical values: `base` = 100ms, `cap` = 10–30s. The cap matters because real retries also have an overall **deadline** — there's no point computing a 17-minute backoff for a request that dies in 30 seconds.
 </Define>
+
+<ExecTimeline
+  title="One retry cycle: attempt → capped sleep → attempt"
+  lanes={[
+    { id: "op", label: "retry loop", role: "worker" },
+    { id: "sleep", label: "backoff sleep", role: "timekeeper" },
+    { id: "ctx", label: "context deadline", role: "guard" }
+  ]}
+  steps={[
+    { lane: "op", kind: "run", label: "attempt 1 → fails", note: "The call returns an error — a 503, a timeout, a refused connection. attempt is 0, and there is no sleep before the first try." },
+    { lane: "ctx", kind: "block", label: "check remaining deadline", note: "Before sleeping, the loop compares time.Now()+backoff against ctx's deadline. A sleep that would cross it is pointless: stop retrying now and return the last error." },
+    { lane: "sleep", kind: "block", label: "sleep min(cap, base·2⁰) = 100ms", note: "The capped-exponential delay for attempt 0. Each further failure doubles it — 100 → 200 → 400ms — until it clamps at the cap (10s)." },
+    { lane: "op", kind: "run", label: "attempt 2 → fails again", note: "Same cycle, twice the room for the downstream. The sleep runs inside a select on ctx.Done(), so a caller giving up interrupts the wait instead of leaving a goroutine parked on the timer." },
+    { lane: "sleep", kind: "block", label: "sleep 200ms → 400ms → … → cap", note: "The doubling gives a recovering downstream geometrically more breathing room; the cap keeps every later wait finite so it fits inside the overall deadline." },
+    { lane: "op", kind: "done", label: "success → return nil (or attempts exhausted)", note: "The loop ends at min(maxAttempts, deadline). Success returns nil; exhaustion returns the last error, and the caller knows retries happened — which is why only idempotent work belongs in the loop." }
+  ]}
+  caption="The retry cycle: attempt → fail → capped sleep (jitter added next section) → attempt. The deadline check bounds the loop from above, and the sleep itself is interruptible by ctx.Done()."
+/>
 
 <AlgoGrid
   title="Capped exponential backoff: min(cap, base·2ⁿ), base=100ms cap=10s"
@@ -172,10 +204,12 @@ This is correct, deterministic, and — across a fleet — **catastrophic**. Her
 
 ## The Thundering Herd
 
+*Stop 3 of 7.*
+
 Exponential backoff fixes *one* client hammering a downstream. It does nothing about *many* clients hammering in unison — and in production you always have many.
 
 <Define term="Thundering herd (retry storm)">
-A **thundering herd** is when a large number of clients, having failed at nearly the same moment (a downstream restart, a brief network partition, a dependency timeout), all compute the **same** backoff delay and therefore all retry at the **same instant**. Pure exponential backoff makes this *worse*, not better: because the delay is deterministic, it perfectly synchronizes the fleet. The recovering downstream gets hit by a wall of simultaneous retries, fails again, and the herd re-synchronizes for the next wave. A 10% transient failure on a 500-instance fleet can become a sustained 100% failure — a self-sustaining retry storm that outlives the original fault.
+A **thundering herd** is the general failure mode where many waiting clients or workers hit the same backend resource at the exact same instant, overwhelming it. This chapter focuses on the **retry storm** form: a large number of clients, having failed at nearly the same moment (a downstream restart, a brief network partition, a dependency timeout), all compute the **same** backoff delay and therefore retry at the **same instant**. (Part 1's caching chapter covers the other common form, a **cache stampede**, where many requests miss an expired key together.) Pure exponential backoff makes a retry storm *worse*, not better: because the delay is deterministic, it perfectly synchronizes the fleet. The recovering downstream gets hit by a wall of simultaneous retries, fails again, and the herd re-synchronizes for the next wave. A 10% transient failure on a 500-instance fleet can become a sustained 100% failure — a self-sustaining retry storm that outlives the original fault.
 </Define>
 
 <Scene
@@ -184,8 +218,14 @@ A **thundering herd** is when a large number of clients, having failed at nearly
     { id: "fleet", label: "500-instance fleet", role: "operator" },
     { id: "down", label: "recovering downstream", role: "librarian" }
   ]}
-  rows={2}
+  rows={4}
   cols={4}
+  cells={[
+    { id: "A1", state: "idle", label: "" }, { id: "A2", state: "idle", label: "" }, { id: "A3", state: "idle", label: "" }, { id: "A4", state: "idle", label: "" },
+    { id: "B1", state: "idle", label: "" }, { id: "B2", state: "idle", label: "" }, { id: "B3", state: "idle", label: "" }, { id: "B4", state: "idle", label: "" },
+    { id: "C1", state: "idle", label: "" }, { id: "C2", state: "idle", label: "" }, { id: "C3", state: "idle", label: "" }, { id: "C4", state: "idle", label: "" },
+    { id: "D1", state: "idle", label: "" }, { id: "D2", state: "idle", label: "" }, { id: "D3", state: "idle", label: "" }, { id: "D4", state: "idle", label: "" }
+  ]}
   frames={[
     {
       caption: "A downstream blips. All 500 instances fail at ~the same millisecond — their requests were in flight together.",
@@ -208,7 +248,7 @@ A **thundering herd** is when a large number of clients, having failed at nearly
       beat: "problem",
       cells: [
         { id: "C1", state: "bad", label: "▌500 at once" }, { id: "C2", state: "bad", label: "▌" },
-        { id: "C3", state: "bad", label: "▌" }, { id: "C4", state: "bad", label: "💥 re-fail" }
+        { id: "C3", state: "bad", label: "▌" }, { id: "C4", state: "bad", label: "re-fail!" }
       ]
     },
     {
@@ -225,9 +265,18 @@ A **thundering herd** is when a large number of clients, having failed at nearly
 
 The cure is **jitter**: don't wait *exactly* the backoff — wait a *random amount up to* (or around) it, so the fleet spreads out. But there's more than one way to add randomness, and the choice measurably matters.
 
+<QuickCheck
+  question="Why does pure (unjittered) exponential backoff cause a retry storm?"
+  options={["Because failed clients retry immediately with no wait", "Because every client computes the same delay for the same attempt, so a fleet retries in synchronized waves", "Because the cap is set too high", "Because TCP retransmissions collide with the retries"]}
+  answer={1}
+  explain="Backoff delays the retries but keeps them deterministic: all 500 instances fail at the same moment and therefore wake at the same moment, 100ms, then 200ms, then 400ms later — a spike instead of a drizzle. Randomizing each client's delay inside its window (jitter) is what breaks the synchrony."
+/>
+
 ---
 
 ## The Jitter Taxonomy
+
+*Stop 4 of 7.*
 
 This is the heart of the chapter. Amazon's well-known study *"Exponential Backoff And Jitter"* (Marc Brooker, AWS Architecture Blog) ran simulations of these strategies against a contended resource and measured both **total work** (number of calls) and **completion time**. Here are all four, with the exact formulas from that article.
 
@@ -279,16 +328,16 @@ The study's result: **full jitter and decorrelated jitter perform best**; both m
   caption="Same window, four spreads. No jitter spikes; full jitter flattens completely; equal jitter keeps a floor; decorrelated wanders and climbs. The AWS study: full and decorrelated win — full does less work, decorrelated adapts. Equal trails both."
 />
 
-All four, runnable, with a seeded RNG so you can see the spread deterministically:
+All four, runnable, with a seeded RNG (random number generator) so you can see the spread deterministically:
 
 <CodeWalk
   title="The four backoff strategies, in code"
   steps={[
-    { lines: "13-15", note: "temp = min(cap, base·2ⁿ) — the shared capped-exponential delay every strategy starts from. The strategies differ only in how they randomize around temp.", pose: "scribe", role: "scientist", state: "active", beat: "neutral" },
-    { lines: "18", note: "Full jitter: random(0, temp). Uniform across the whole window — maximum spread, the study's least-work strategy. One line.", pose: "guard", role: "scientist", state: "ok", beat: "solution" },
-    { lines: "21-22", note: "Equal jitter: temp/2 + random(0, temp/2). The temp/2 floor guarantees a minimum wait; the random half spreads the rest. Keeps clients from retrying TOO eagerly.", pose: "run", role: "scientist", state: "active", beat: "neutral" },
-    { lines: "26-28", note: "Decorrelated jitter is STATEFUL: it takes the previous sleep and picks random(base, prev·3), capped. The delay climbs and wanders under sustained failure instead of resetting each attempt — it self-tunes to contention.", pose: "run", role: "scientist", state: "active", beat: "solution" },
-    { lines: "37-46", note: "Run each across 6 attempts with a seeded PCG rng (math/rand/v2). Watch full jitter scatter widely, equal jitter stay in the upper half, decorrelated wander off its own previous value. Same backoff window, four different fleet behaviors.", pose: "happy", role: "scientist", state: "done", beat: "solution" }
+    { lines: "11-14", note: "temp = min(cap, base·2ⁿ) — the shared capped-exponential delay every strategy starts from. The strategies differ only in how they randomize around temp.", pose: "scribe", role: "scientist", state: "active", beat: "neutral" },
+    { lines: "17-19", note: "Full jitter: random(0, temp). Uniform across the whole window — maximum spread, the study's least-work strategy. One line.", pose: "guard", role: "scientist", state: "ok", beat: "solution" },
+    { lines: "22-25", note: "Equal jitter: temp/2 + random(0, temp/2). The temp/2 floor guarantees a minimum wait; the random half spreads the rest. Keeps clients from retrying TOO eagerly.", pose: "run", role: "scientist", state: "active", beat: "neutral" },
+    { lines: "28-32", note: "Decorrelated jitter is STATEFUL: it takes the previous sleep and picks random(base, prev·3), capped. The delay climbs and wanders under sustained failure instead of resetting each attempt — it self-tunes to contention.", pose: "run", role: "scientist", state: "active", beat: "solution" },
+    { lines: "35-51", note: "Run each across 6 attempts with a seeded PCG (Permuted Congruential Generator) rng (math/rand/v2). Watch full jitter scatter widely, equal jitter stay in the upper half, decorrelated wander off its own previous value. Same backoff window, four different fleet behaviors.", pose: "happy", role: "scientist", state: "done", beat: "solution" }
   ]}
   caption="Four strategies, one helper for temp. Full and equal are stateless functions of the attempt; decorrelated threads the previous delay through. The seeded rng makes the spread reproducible so you can study it — in production you'd use an unseeded source."
 >
@@ -358,6 +407,13 @@ func main() {
 **Don't seed the RNG with the clock in production retry code, and don't share one `*rand.Rand` across goroutines without a lock.** If every instance seeds its jitter RNG with `time.Now().UnixNano()` at startup and they all start together (a fleet deploy), they can produce *correlated* jitter — partially re-synchronizing the herd you were trying to scatter. Prefer `math/rand/v2`'s top-level functions (`rand.Float64()`), which are automatically and independently seeded per process and safe for concurrent use, or give each goroutine its own `rand.New`. The whole point of jitter is decorrelation; a shared seed quietly undoes it.
 </Gotcha>
 
+<QuickCheck
+  question="The AWS backoff study measured total work and completion time for each strategy. Which one uses the least total work?"
+  options={["Full jitter — uniform over [0, temp]", "No jitter", "Equal jitter — half the temp guaranteed", "A fixed one-second delay"]}
+  answer={0}
+  explain="Full jitter spreads delays uniformly across the whole window, which minimizes total calls made: most retries land late in the window, when the resource has had the most time to recover. It completes slightly slower than equal/decorrelated jitter on average — the study's trade-off."
+/>
+
 ---
 
 <MentalModel
@@ -372,6 +428,8 @@ func main() {
 />
 
 ## Retry Budgets & Amplification
+
+*Stop 5 of 7.*
 
 Jitter fixes *timing*. It does nothing about *volume* — and volume is where retries get truly dangerous, because retries **multiply through tiers**.
 
@@ -403,7 +461,7 @@ Jitter fixes *timing*. It does nothing about *volume* — and volume is where re
       caption: "Tier 3 retries 3× into the database client, which retries 3× into the DB. Each layer multiplies: 3 × 3 × 3 × 3 = 81 DB calls — from ONE user request.",
       beat: "problem",
       cells: [
-        { id: "C1", state: "bad", label: "27 → db-client" }, { id: "C2", state: "bad", label: "81 → DB" }, { id: "C3", state: "bad", label: "💥" }, { id: "C4", state: "bad", label: "💥" }
+        { id: "C1", state: "bad", label: "27 → db-client" }, { id: "C2", state: "bad", label: "81 → DB" }, { id: "C3", state: "bad", label: "DB stalled" }, { id: "C4", state: "bad", label: "cascading fail" }
       ]
     },
     {
@@ -466,9 +524,18 @@ func main() {
 
 </GoPlayground>
 
+<QuickCheck
+  question="A retry budget of 10% — what exactly does it bound?"
+  options={["Retries allowed across the fleet, to ≤10% of total requests", "The backoff cap", "The per-request timeout", "Attempts per request, to 10% of the usual count"]}
+  answer={0}
+  explain="A retry budget is a fleet-wide ratio: count successful requests and retries, and refuse to retry once retries exceed a fraction (commonly 10%) of requests. During a broad outage every request wants to retry, so the budget denies ~90% of them and caps the amplification — the whole point of the pattern."
+/>
+
 ---
 
 ## Deadline Propagation
+
+*Stop 6 of 7.*
 
 The last piece: a retry must never outlive the request that asked for it. If the client gave you a 2-second deadline, computing a 10-second backoff is not just useless — it holds a goroutine and a connection hostage for 8 seconds after anyone stopped caring.
 
@@ -498,16 +565,18 @@ The last piece: a retry must never outlive the request that asked for it. If the
 
 ## The Production Retry Loop
 
+*Stop 7 of 7.*
+
 Everything assembles into one function: capped backoff + jitter + deadline awareness + an interruptible sleep + retry-only-idempotent. This is the loop you'd actually ship.
 
 <CodeWalk
   title="A retry loop you'd trust with money"
   steps={[
-    { lines: "13-17", note: "The signature takes a context (carrying the deadline), a max attempt count, and the operation. The op returns an error; a nil error means success. Only pass idempotent operations here — retrying a non-idempotent charge double-charges.", pose: "scribe", role: "captain", state: "active", beat: "neutral" },
-    { lines: "20-24", note: "Try the operation. On success, return immediately. On failure, remember the error — if we exhaust attempts or the deadline, this is what we return.", pose: "run", role: "captain", state: "active", beat: "neutral" },
-    { lines: "27-30", note: "Compute the jittered backoff (full jitter here). But before sleeping, check the deadline: if now + backoff is past ctx's deadline, there's no point sleeping — break and return.", pose: "guard", role: "guard", state: "ok", beat: "solution" },
-    { lines: "33-39", note: "Sleep on a select: time.After(backoff) OR ctx.Done(). A cancellation or deadline fires the second case and we return ctx.Err() INSTANTLY — no waiting out a backoff nobody's waiting for. This is the interruptible sleep.", pose: "run", role: "guard", state: "active", beat: "solution" },
-    { lines: "49-58", note: "Drive it: a flaky op that fails twice then succeeds, under a 2s deadline. It retries with jittered backoff and returns success on attempt 3 — or ctx.Err() if the deadline had hit first. Backoff, jitter, deadline, interruptibility — all in ~30 lines.", pose: "happy", role: "captain", state: "done", beat: "solution" }
+    { lines: "14-16", note: "The signature takes a context (carrying the deadline), a max attempt count, and the operation. The op returns an error; a nil error means success. Only pass idempotent operations here — retrying a non-idempotent charge double-charges.", pose: "scribe", role: "captain", state: "active", beat: "neutral" },
+    { lines: "17-21", note: "Try the operation. On success, return immediately. On failure, remember the error — if we exhaust attempts or the deadline, this is what we return.", pose: "run", role: "captain", state: "active", beat: "neutral" },
+    { lines: "24-30", note: "Compute the jittered backoff (full jitter here). But before sleeping, check the deadline: if now + backoff is past ctx's deadline, there's no point sleeping — break and return.", pose: "guard", role: "guard", state: "ok", beat: "solution" },
+    { lines: "33-38", note: "Sleep on a select: time.After(backoff) OR ctx.Done(). A cancellation or deadline fires the second case and we return ctx.Err() INSTANTLY — no waiting out a backoff nobody's waiting for. This is the interruptible sleep.", pose: "run", role: "guard", state: "active", beat: "solution" },
+    { lines: "47-60", note: "Drive it: a flaky op that fails twice then succeeds, under a 2s deadline. It retries with jittered backoff and returns success on attempt 3 — or ctx.Err() if the deadline had hit first. Backoff, jitter, deadline, interruptibility — all in ~30 lines.", pose: "happy", role: "captain", state: "done", beat: "solution" }
   ]}
   caption="The whole discipline in one function: try, on failure compute jittered backoff, refuse to sleep past the deadline, sleep interruptibly on ctx.Done(), and only ever wrap idempotent work. This is the retry loop the rest of the chapter was building toward."
 >
@@ -590,9 +659,9 @@ Before you ship any retry, run this list: **(1)** Is the operation idempotent (o
 
 Understanding why retry systems fail requires dissecting both the Go runtime timer implementation and the mathematical distributions that govern backoff curves.
 
-### 1. The Runtime Timer Architecture (Go 1.14 $\to$ Go 1.23+)
+### 1. The Runtime Timer Architecture (Go 1.14 → Go 1.23+)
 Timers in Go are not standalone OS threads or POSIX signals; they are managed directly by the Go runtime scheduler.
-- **Go 1.14–1.22 (Per-P Timer Heaps):** Each logical processor (`runtime.p`) maintains a four-ary min-heap of active timers. When a goroutine creates a `time.Timer`, it is inserted into the local $P$'s heap. The scheduler checks the heap head during `findrunnable` and context switches, stealing timer events across $P$s if necessary. However, unexpired timers held strong references in the runtime, meaning calling `time.After()` in a retry loop leaked memory until each timer expired.
+- **Go 1.14–1.22 (Per-P Timer Heaps):** Each logical processor (`runtime.p`) maintains a four-ary min-heap of active timers. When a goroutine creates a `time.Timer`, it is inserted into the local P's heap. The scheduler checks the heap head during `findrunnable` and context switches, stealing timer events across Ps if necessary. However, unexpired timers held strong references in the runtime, meaning calling `time.After()` in a retry loop leaked memory until each timer expired.
 - **Go 1.23 Timer GC Revolution:** In Go 1.23, timers that are no longer referenced by user code are **immediately garbage collected**, even if they have not yet fired. Furthermore, the channel associated with a timer (`t.C`) is now unbuffered: `cap(t.C)` and `len(t.C)` are both 0 (measured on Go 1.27), and the runtime hands the value over synchronously when you receive. Calling `t.Reset(d)` on a timer that fired but was never received discards the pending tick (`Reset` returns `true`; a following non-blocking receive finds nothing), so it reliably reschedules the timer without needing the historical `if !t.Stop() { <-t.C }` drain pattern that plagued older Go code with deadlocks.
 
 ### 2. The `select` Race & Context Deadlines
@@ -626,18 +695,18 @@ Let `c = cap`, `b = base`, and `v_i = min(cap, base * 2^attempt)`:
 | Strategy | Mathematical Formula | Distribution Characteristic | Workload Impact |
 | :--- | :--- | :--- | :--- |
 | **No Jitter** | `t_i = v_i` | Discrete deterministic pulses | Severe stampedes; high collision |
-| **Full Jitter** | `t_i ~ Uniform(0, v_i)` | Uniform spread across `[0, v_i]` | Lowest total work; fastest recovery |
+| **Full Jitter** | `t_i ~ Uniform(0, v_i)` | Uniform spread across `[0, v_i]` | Lowest total work; completes slightly slower than equal/decorrelated |
 | **Equal Jitter** | `t_i = (v_i / 2) + Uniform(0, v_i / 2)` | Guaranteed floor `v_i / 2`, bounded spread | Smooth queueing; moderate delay |
 | **Decorrelated Jitter** | `t_i = min(cap, Uniform(base, 3 * t_prev))` | Random walk with autocorrelation | Excellent desynchronization under high concurrency |
 
 **Why Full Jitter outperforms Equal Jitter under heavy contention:**
 Full Jitter allows retries to fire almost immediately (`t ≈ 0`) if lucky, draining queues rapidly when transient hiccups clear, while still distributing the aggregate retry load smoothly over the full backoff window.
 
-### 4. PRNG Concurrency & `math/rand/v2`
+### 4. PRNG (Pseudo-Random Number Generator) Concurrency & `math/rand/v2`
 Older Go code using `math/rand.Int63n()` suffered from contention on a single global `sync.Mutex` inside the default source. Under 10,000 concurrent goroutines retrying simultaneously, the lock contention in `math/rand` often consumed more CPU than the actual network payloads.
 
 In modern Go (Go 1.22+), always use `math/rand/v2`:
-- Default functions (`rand.N`, `rand.Float64`) use lock-free, per-thread ChaCha8 or PCG-DXSM generators.
+- Default functions (`rand.N`, `rand.Float64`) read from the runtime's per-M (per OS thread) **ChaCha8** generator with no global mutex (while **PCG** is available when explicitly constructed via `rand.NewPCG`).
 - Zero allocation, zero global mutex locks, and uniform statistical properties across high concurrency.
 
 </UnderTheHood>
@@ -790,14 +859,18 @@ import (
 )
 
 func retryUntil(ctx context.Context, base, cap time.Duration, op func() error) error {
+	var lastErr error
 	for attempt := 0; ; attempt++ {
 		if err := op(); err == nil {
 			return nil
+		} else {
+			lastErr = err
 		}
 		t := math.Min(float64(base)*math.Pow(2, float64(attempt)), float64(cap))
 		backoff := time.Duration(rand.Float64() * t)
 		if dl, ok := ctx.Deadline(); ok && time.Now().Add(backoff).After(dl) {
-			return ctx.Err() // next backoff would cross the deadline — stop now
+			// ctx hasn't expired YET so ctx.Err() would be nil — return DeadlineExceeded + lastErr.
+			return fmt.Errorf("%w: %w", context.DeadlineExceeded, lastErr)
 		}
 		select {
 		case <-time.After(backoff):
@@ -819,7 +892,7 @@ func main() {
 }
 ```
 
-The loop is unbounded in *attempts* but bounded in *time* — the deadline check and the `ctx.Done()` select guarantee it terminates at the budget. A retry that can't end at the deadline is a goroutine leak waiting to happen.
+The loop is unbounded in *attempts* but bounded in *time* — the deadline check and the `ctx.Done()` select guarantee it terminates at the budget. Notice why the pre-sleep deadline guard wraps `context.DeadlineExceeded` and `lastErr` instead of returning `ctx.Err()`: because the deadline hasn't passed *yet*, `ctx.Err()` is still `nil` at that line, which would falsely report success! A retry that can't end cleanly at the deadline is a goroutine leak or silent failure waiting to happen.
 
 </Solution>
 
@@ -886,7 +959,7 @@ Self-contained — pure stdlib, no real network, deterministic with a seeded RNG
   hintCost={15}
   verify="self-check"
   expect="ALL CHECKS PASS"
-  objective="Two bugs in the retry simulator. (1) nextBackoff returns the raw exponential delay with NO jitter, so all clients synchronize — change it to full jitter: random in [0, min(cap, base*2^attempt)] using the passed *rand.Rand. (2) the loop never stops at the deadline — add a check that breaks when elapsed (attempt*avgStep) would exceed the deadline budget. main is the self-check harness — do not edit it. It runs many simulated clients and checks that (a) their backoffs are spread (not all identical) and (b) every client stops by the deadline. When both hold it prints ALL CHECKS PASS."
+  objective="Two bugs in the retry simulator. (1) nextBackoff returns the raw exponential delay with NO jitter, so all clients synchronize — change it to full jitter: random in [0, min(cap, base*2^attempt)] using the passed *rand.Rand. (2) the loop never stops at the deadline — add a check that breaks when the cumulative backoff wait would exceed the deadline budget. main is the self-check harness — do not edit it. It runs many simulated clients and checks that (a) their backoffs are spread (not all identical) and (b) every client stops by the deadline. When both hold it prints ALL CHECKS PASS."
   starter={`package main
 
 import (
@@ -936,7 +1009,7 @@ func main() {
 		seen[d]++
 	}
 	if len(seen) < 10 { // no jitter → 1 distinct value
-		fmt.Printf("FAIL check 1: backoffs not spread (%d distinct values)\n", len(seen))
+		fmt.Printf("FAIL check 1: backoffs not spread (%d distinct values)\\n", len(seen))
 		allOK = false
 	}
 
@@ -948,7 +1021,7 @@ func main() {
 			total += float64(d / time.Millisecond)
 		}
 		if total > deadlineMs+1 { // allow rounding slop
-			fmt.Printf("FAIL check 2: client ran %0.fms past the %0.fms deadline\n", total, deadlineMs)
+			fmt.Printf("FAIL check 2: client ran %0.fms past the %0.fms deadline\\n", total, deadlineMs)
 			allOK = false
 			break
 		}
@@ -976,7 +1049,7 @@ Bug 1 builds the herd (no jitter → synchronized retries); Bug 2 lets clients h
 <Recap>
 
 - **Measure elapsed time with the monotonic clock.** Subtracting two raw `time.Now()` values (`time.Since`) uses the monotonic reading and is immune to NTP/DST jumps; a deserialized or `Round(0)`'d timestamp has the monotonic reading stripped and can go backward. Never compute backoff from wall-clock-only times.
-- **Go 1.23 made timers safer for retry loops:** unstopped `Timer`s/`Ticker`s are GC'd immediately, and timer channels are unbuffered so `Stop`/`Reset` guarantee no stale value — `case <-time.After(d)` no longer leaks when you leave the `select` early (on `go.mod` ≥ 1.23.0; revert via `GODEBUG=asynctimerchan=1`).
+- **Go 1.23 made timers safer for retry loops:** unstopped `Timer`s/`Ticker`s are GC'd immediately, and timer channels are unbuffered so `Stop`/`Reset` guarantee no stale value — `case <-time.After(d)` no longer leaks when you leave the `select` early (on `go.mod` ≥ 1.23.0; the `GODEBUG=asynctimerchan=1` revert hatch was removed in Go 1.27, where setting it refuses to start).
 - **Capped exponential backoff** is `min(cap, base·2ⁿ)`: double each failure, clamp at the cap so the delay stays inside the request deadline.
 - **The thundering herd** is the failure mode of *pure* backoff: deterministic delays synchronize a fleet into simultaneous retries that flatten a recovering downstream. Jitter is the cure.
 - **The jitter taxonomy** (AWS backoff study): *no jitter* synchronizes; *full jitter* `random(0, temp)` spreads maximally and does the least work; *equal jitter* `temp/2 + random(0, temp/2)` keeps a floor; *decorrelated jitter* `min(cap, random(base, prev·3))` is stateful and self-tunes. The study's winners are **full and decorrelated** — full does less work, decorrelated adapts. Don't share/clock-seed the RNG or you re-correlate the herd.
@@ -994,6 +1067,8 @@ Bug 1 builds the herd (no jitter → synchronized retries); Bug 2 lets clients h
   streak={14}
   items={[
     { label: "Quick check — why pure backoff causes a storm", kind: "quiz", points: 10, done: false },
+    { label: "Quick check — which jitter uses the least work", kind: "quiz", points: 10, done: false },
+    { label: "Quick check — what a retry budget bounds", kind: "quiz", points: 10, done: false },
     { label: "Exercise 1 — Capped exponential backoff", kind: "exercise", points: 10, done: false },
     { label: "Exercise 2 — Full vs equal jitter", kind: "exercise", points: 15, done: false },
     { label: "Exercise 3 — Decorrelated jitter walk", kind: "exercise", points: 15, done: false },

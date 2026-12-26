@@ -1,11 +1,13 @@
 "use client";
 
 import { useEffect, useMemo, useRef, useState } from "react";
+import Link from "next/link";
 import { useRouter } from "next/navigation";
+import { chapters } from "@/lib/manifest";
 import {
   loadIndex,
   search,
-  partLabel,
+  resultLabel,
   type SearchEntry,
   type ChapterGroup,
   type Hit,
@@ -127,8 +129,10 @@ export function Search() {
           )}
           {index && !q && (
             <div className="sr-hint">
-              Type to search 64 chapters. <kbd>↑</kbd>
+              Type to search {chapters.length} chapters. <kbd>↑</kbd>
               <kbd>↓</kbd> to navigate, <kbd>↵</kbd> to open.
+              <br />
+              Looking for one word? <Link href="/glossary" prefetch={false} style={{ color: "var(--accent-strong)" }} onClick={() => setOpen(false)}>Open the glossary</Link>.
             </div>
           )}
           {groups.map((g) => (
@@ -136,7 +140,7 @@ export function Search() {
               <div className="sr-group-head">
                 <span className="sr-chapter">{g.chTitle}</span>
                 <span className={`sr-part sr-part-${g.type}`}>
-                  {partLabel(g.part)}
+                  {resultLabel(g.part)}
                   {g.type === "project" ? " · Project" : ""}
                 </span>
               </div>

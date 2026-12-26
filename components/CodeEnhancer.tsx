@@ -2,11 +2,12 @@
 
 import { useEffect } from "react";
 import { usePathname } from "next/navigation";
+import { scheduleIdle } from "@/lib/idle";
 
 /* Progressive enhancement for prose code blocks:
    1. Detects file path comments at the top (e.g. `// cmd/server/main.go`, `// types.go`, `# script.sh`).
    2. Automatically lifts them into a sleek IDE Window Header Bar with macOS dots,
-      folder breadcrumbs (📁 dir/ 📄 file.go), language badge, and 1-click Copy button.
+ * folder breadcrumbs (dir/ file.go), language badge, and 1-click Copy button.
    3. Hides the redundant first comment line so code starts on line 1 cleanly.
    4. For tall snippets (>= THRESHOLD lines), adds 2-column side-by-side view toggle. */
 const THRESHOLD = 30;
@@ -15,6 +16,7 @@ export function CodeEnhancer() {
   const pathname = usePathname();
 
   useEffect(() => {
+    return scheduleIdle(() => {
     const pres = Array.from(
       document.querySelectorAll<HTMLElement>(".prose pre")
     );
@@ -25,6 +27,9 @@ export function CodeEnhancer() {
       // Skip elements that already render their own window chrome
       if (
         pre.closest(".ply") ||
+        pre.closest(".slice-workbench") ||
+        pre.closest(".fundamentals-workbench") ||
+        pre.closest(".race-workbench") ||
         pre.closest(".cw") ||
         pre.closest(".codapi-pre") ||
         pre.closest(".pl-code") ||
@@ -74,16 +79,20 @@ export function CodeEnhancer() {
         }
         existingFigcaption.style.display = "none";
       } else {
-        const lang = (pre.getAttribute("data-language") || "go").toLowerCase();
+        const lang = (pre.getAttribute("data-language") || "text").toLowerCase();
+        // Name a block main.go only when it is one. A piece of a file is a snippet.
+        const source = pre.textContent ?? "";
+        const pkg = source.match(/^\s*(?:\/\/[^\n]*\n\s*)*package (\w+)/)?.[1];
+        const goFile = !pkg ? "snippet.go" : /\bfunc (?:Test|Benchmark|Fuzz)\w*\(\w+ \*testing\./.test(source) ? `${pkg}_test.go` : `${pkg}.go`;
         const fallbackFiles: Record<string, string> = {
-          go: "main.go",
+          go: goFile,
           bash: "terminal.sh",
           sh: "terminal.sh",
           zsh: "terminal.sh",
           sql: "query.sql",
-          json: "data.json",
-          yaml: "config.yaml",
-          yml: "config.yaml",
+          json: "snippet.json",
+          yaml: "snippet.yaml",
+          yml: "snippet.yaml",
           docker: "Dockerfile",
           dockerfile: "Dockerfile",
           proto: "service.proto",
@@ -91,7 +100,7 @@ export function CodeEnhancer() {
         filePart = fallbackFiles[lang] || `snippet.${lang}`;
       }
 
-      const langAttr = (pre.getAttribute("data-language") || "go").toUpperCase();
+      const langAttr = (pre.getAttribute("data-language") || "text").toUpperCase();
 
       // Construct IDE Window Bar
       const ideBar = document.createElement("div");
@@ -104,8 +113,8 @@ export function CodeEnhancer() {
             <i class="gb-dot-g"></i>
           </span>
           <div class="gb-ide-tab">
-            ${folderPart ? `<span class="gb-ide-folder">📁 ${folderPart}</span>` : ""}
-            <span class="gb-ide-file">📄 ${filePart}</span>
+            ${folderPart ? `<span class="gb-ide-folder">${folderPart}</span>` : ""}
+            <span class="gb-ide-file">${filePart}</span>
           </div>
         </div>
         <div class="gb-ide-right">
@@ -145,10 +154,15 @@ export function CodeEnhancer() {
       }
 
       // Column toggle for tall snippets
-      const linesCount = pre.querySelectorAll("code [data-line]").length;
-      if (linesCount >= THRESHOLD) {
+      const codeLines = Array.from(pre.querySelectorAll<HTMLElement>("code [data-line]"));
+      if (codeLines.length >= THRESHOLD) {
         pre.classList.add("gb-tall");
-        if (window.innerWidth >= 1100) pre.classList.add("gb-2col");
+        // Start in two columns only when every line fits in half the width. A
+        // wrapped comment loses its // and reads like code.
+        const longest = Math.max(...codeLines.map((l) => (l.textContent ?? "").replace(/\t/g, "    ").length));
+        const charWidth = parseFloat(getComputedStyle(codeLines[0]).fontSize) * 0.6; // monospace
+        const half = (pre.clientWidth - 80) / 2; // both paddings and the gap
+        if (window.innerWidth >= 1100 && longest * charWidth <= half) pre.classList.add("gb-2col");
 
         const colBtn = document.createElement("button");
         colBtn.type = "button";
@@ -167,6 +181,7 @@ export function CodeEnhancer() {
       pre.insertAdjacentElement("beforebegin", ideBar);
       pre.dataset.enhanced = "1";
     }
+    }, 800);
   }, [pathname]);
 
   return null;

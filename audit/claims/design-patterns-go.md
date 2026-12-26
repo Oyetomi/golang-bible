@@ -1,7 +1,38 @@
 # Accuracy audit — design-patterns-go
 
 Chapter: `content/part-1/13-design-patterns-go.mdx`
-Mode: REPORT ONLY (no content file edited). Fixes are proposed, not applied.
+Mode: REPORT ONLY (prior audit below) + Proofread pass applied on 2026-12-25.
+
+## Proofread pass updates (2026-12-25)
+
+| Claim / item | Verdict | Source / verification | Status |
+|---|---|---|---|
+| Prior audit: `iter.Pull` "runs on a separate goroutine" UnderTheHood note | Removed in earlier revision | Verified absent in chapter; `$GOROOT/src/iter/iter.go` uses internal coroutines (`newcoro`/`coroswitch`) | ALREADY FIXED |
+| Prior audit: `sync.WaitGroup.Go` (Go 1.25) | Removed in earlier revision | Verified absent in current chapter (uses `wg.Add(1)` / `defer wg.Done()`) | ALREADY FIXED |
+| HeroCard: "dismantle all 23 classic Gang of Four (GoF) patterns" | Inaccurate (Interpreter and Abstract Factory hierarchies are not covered) | Audited chapter headings & body | FIXED |
+| `sync.OnceValue` / `OnceValues`: "requires runtime parameters" + error caching caveat | Imprecise (`OnceValue` takes `func() T`, zero args; `OnceValues` caches errors permanently) | `go doc sync.OnceValue`, `go doc sync.OnceValues` (Go 1.27.4) | FIXED |
+| `sync.Pool` `FormatAuditLog`: comment claimed "ZERO allocations"; `Reset()` only called after `Get()` despite UnderTheHood saying "before returning" | False / inconsistent (measured `4 allocs/op, 104 B/op` due to `out := make(...)` copy + `fmt.Fprintf`) | `go test -bench=. -benchmem` on Go 1.27.4; `$GOROOT/src/sync/pool.go` (`Get`, `getSlow`, `poolCleanup`) | FIXED |
+| `sync.Pool` UnderTheHood rules ("Never store stateful connections...", "Always call `Reset()`...") lacked "why" | Rule without reason | Added concrete consequences (GC eviction leaks sockets/FDs; stale bytes/pointers retained or leaked) | FIXED |
+| Prototype comment: `Tiers map[string]float64 // pointer/reference type!` | Imprecise Go terminology | Reworded to "map header points to shared underlying data" | FIXED |
+| Interface `<UnderTheHood>`: `tab` (`*itab`) / `data` ("concrete heap instance") / nil rule | Imprecise for `any` (`eface`) and non-escaping/pointer values | Verified `$GOROOT/src/runtime/runtime2.go` lines 184–192 (`iface` & `eface`) | FIXED |
+| Decorator comments: "Generic Decorator" on non-generic `FeeCalculator` wrappers | Misleading | Reworded to `// Decorator:` (generic `Memoize[K, V]` is in Exercise 7) | FIXED |
+| Flyweight comment: `CurrencyDescriptor` size claimed "48 bytes" | Wrong (`16 + 16 + 8 = 40` bytes on 64-bit) | Verified `unsafe.Sizeof(CurrencyDescriptor{}) == 40`, `unsafe.Sizeof(*CurrencyDescriptor) == 8` on Go 1.27.4 | FIXED |
+| Strategy `main()` `Printf`: labeled total (`10030` / `2010000` cents) as "Flat fee" / "Tiered fee" | Misleading output | Updated labels to "Total with flat fee" / "Total with tiered fee"; re-ran on Go 1.27.4 | FIXED |
+| State & Observer `<RuntimeStage>` diagrams lacked `width` (default 760px, height 300/440) | Mobile 390px crowding | Resized both to `width={500}`, `height={400}` with 235px (10px gap) / 480px zones and concise labels | FIXED |
+| Observer prose: "A generic `EventBroker`" (non-generic struct) | Imprecise | Changed to "A topic-based `EventBroker`" | FIXED |
+| Iterator section: bullet omitted `iter.Pull2` while code called `iter.Pull2`; `if !yield` and `defer stop()` rules lacked "why" | Incomplete / rule without reason | Verified `go doc iter.Pull2` and Go 1.27.4 runtime panic (`range function continued iteration after function for loop body returned false`) | FIXED |
+| Fan-In/Fan-Out: competing workers on one channel named `"Velocity"` and `"Sanctions"` | Semantically misleading | Renamed to `"Worker-1"` / `"Worker-2"` (`riskWorker`) and clarified competing-consumers fan-out | FIXED |
+| Repository & Unit of Work: `TransferFunds` ignored errors with `_`, `Get` returned `(nil, nil)` on miss, never called `Rollback()` | Real error-handling bug | Added missing-account error, balance check, error propagation, and `uow.Rollback()` demonstration | FIXED |
+| Actor pattern: `inbox` channel never closed in `main()` | Minor goroutine hygiene | Added `defer close(inbox)` | FIXED |
+| Singleflight & Circuit Breaker: `Singleflight.Do` called `c.wg.Done()` before `delete(g.m, key)` without `defer`; section had zero Circuit Breaker code | Concurrency ordering bug + missing promised pattern | Fixed `Group.Do` with `defer` deleting before `wg.Done()`; added runnable 3-state `CircuitBreaker` `<GoPlayground>` and explained thundering herd | FIXED |
+| Sealed Sum Types prose: "enabling exhaustive compiler-checkable type switches" | False (Go compiler does not check type-switch exhaustiveness) | Corrected to explain package-sealing + `default: panic` / external linter (`go-check-sumtype`) and defined `bps` | FIXED |
+| Error Wrapping section (`%w`, `errors.Is`, `errors.As`): snippet never used `%w` | Missing advertised feature | Added `Checkout` wrapping `ProcessCharge` via `fmt.Errorf("checkout failed: %w", err)` | FIXED |
+| Exercise 5 solution: never chained `StorageError` and `ValidationError` despite prompt requiring multi-level chain | Buggy solution | Chained `&StorageError{Op: "INSERT", Wrapped: &ValidationError{Field: "cents", Wrapped: ErrInvalidCents}}` and tested both `errors.As` + `errors.Is` | FIXED |
+| Lab hint 2: single quotes `'rate limit exceeded'` inside Go snippet | Compile error if copied | Fixed to `\"rate limit exceeded\"` | FIXED |
+| Recap: "zero-overhead" functional options, "compiler-verified transitions" for State, `NopLogger` | Internal contradictions / inaccuracies | Updated to "low-overhead", "type-dispatched transitions", `iter.Pull` / `iter.Pull2`, `NopMetricsSink` | FIXED |
+| Scoreboard QuickCheck #3 label: `"Quick check — middleware chain order"` vs actual worker-pool `resultCh` QuickCheck | Title mismatch | Fixed to `"Quick check — closing resultCh after wg.Wait()"` | FIXED |
+| Hard words / acronyms (`GC`, `RBAC`, `mTLS`, `AST`, `bps`, `saga`, double-dispatch) & typo ("reflection ... reflection") | Clarity / typo | Expanded acronyms on first use, glossed jargon, removed duplicate "reflection" | FIXED |
+| `<CodeWalk>` #1 (4 steps, 99 lines) & #2 (6 steps, 132 lines), all 46 standalone Go snippets, `<Lab>` starter + fixed | Verified on Go 1.27.4 | `lint-mdx.mjs` exit 0; `test-snippets.mjs --strict --vet` 46/46 passed; `-race` clean; Lab starter fails 2 checks, fixed prints `ALL CHECKS PASS` | Verified |
 
 ## Flagged rows
 

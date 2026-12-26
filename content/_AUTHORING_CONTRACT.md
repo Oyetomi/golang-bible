@@ -1,6 +1,6 @@
 # Chapter Authoring Contract (read before writing any chapter)
 
-You are authoring ONE chapter of "The Go Bible" — a visualization-heavy, Boot.dev-style Go course. This is the distilled contract. The full brief is `go-course-author-prompt.md` (repo root); read it too. The approved exemplar is `content/part-1/01-go-fundamentals.mdx` — **match its shape, density, and voice exactly.**
+You are authoring ONE chapter of "The Go Bible" — a visualization-heavy, Boot.dev-style Go course. This is the whole contract. The approved exemplar is `content/part-1/01-go-fundamentals.mdx` — **match its shape, density, and voice exactly.**
 
 ## Output: exactly one MDX file
 
@@ -70,7 +70,7 @@ They are auto-injected (see `site/mdx-components.tsx`). Props are illustrative; 
 - `<UnderTheHood title="…">…internals…</UnderTheHood>` — the depth layer.
 - `<Callout kind="note|warn|pro" title="…">…</Callout>` — asides.
 - `<QuickCheck question={"…"} options={["…"]} answer={0} explain="…" />` — after each major concept. (Brace-wrap any string containing quotes/`<`/`{`.)
-- `<GoPlayground code={`…`} />` — runnable runner after each snippet.
+- `<GoPlayground>` wrapping a fenced Go block — see the runnable code rule above.
 - `<Exercise n={1} title="…" level="easy|medium|hard"> … <Solution>```go …``` explanation</Solution> </Exercise>` — 3–5, easy→hard, each with a `<Solution>`.
 - `<Lab title archetype difficulty points hintCost objective starter={`…`} verifier hints={["…"]} flag="GO{…}">brief</Lab>` — see below.
 - `<Scoreboard streak items={[{label,kind,points,done}]} flag={{label,captured,points}} />` — last component.
@@ -93,7 +93,7 @@ The `<Lab>` starter is a **live, editable, runnable** Codapi Go snippet. The fla
 - `main` runs the checks and prints the sentinel **`ALL CHECKS PASS`** on the **last line, only if every check passed** (early-`return` or track an `ok` bool on any failure; print a `FAIL …` line so the learner sees what broke). Use that exact phrase — never a bare `PASS` (it collides with per-check `PASS` lines).
 - Set `expect="ALL CHECKS PASS"` and `verify="self-check"`.
 - The check must be **un-cheatable by the shipped starter**: as authored, the starter must either fail to compile (best — make `main` call the *fixed* API so wrong signatures won't build) or print a `FAIL` line. Verify both states: shipped starter does NOT print the sentinel; the intended fix DOES.
-- Must build & run on **Go 1.24 via `go run`** — stdlib only, no external services, no `-race`/`go test`. For HTTP, use in-memory `httptest.NewRecorder()` + `httptest.NewRequest()` (NOT `httptest.NewServer`, which needs a loopback socket). No network, no real DB/redis/kafka/docker — model the logic in-process.
+- Must build & run on the Codapi sandbox — **plain `go run` only** (no `go test`, `-race`, fuzzing, or benchmarks through the widget). Measured 2026-10-17: the sandbox runs **go1.27.2**; loopback sockets work (`httptest.NewServer` is fine — prefer in-memory `httptest.NewRecorder()` when it keeps the lab simpler); outbound network is blocked and there is no real DB/redis/kafka/docker — model external systems in-process. stdlib only, self-contained.
 - If a lab genuinely cannot run in the sandbox (needs real external systems), omit `expect`, set `verify="reference"`, and it falls back to an honest manual "Reveal flag" — never claim `verifier`/hidden tests.
 
 ## Lab (capture-the-flag) — mandatory, in persona
@@ -107,9 +107,9 @@ The content column is wide (~1180px) and visuals use the full width, but keep co
 - **`<BeforeAfter>`: keep code lines ≲ 50 chars** (the two panels sit side by side). Long lines soft-wrap, but short lines read best. Trim comments.
 - **Fenced ` ```go ` blocks** get the full width — fine for normal code; still avoid pathologically long lines.
 
-## Use modern Go (target Go 1.26)
+## Use modern Go (target Go 1.27)
 
-Assume **Go 1.26** (current stable, released Feb 2026). Prefer the latest idioms over legacy ones:
+Assume **Go 1.27**. Name older versions when explaining when a feature was introduced. Prefer the latest idioms over legacy ones:
 - Loop variables are **per-iteration** (Go 1.22+) — no more `v := v` shadow in loops/goroutines.
 - `for i := range n` over an int (Go 1.22+); **range-over-function iterators** + the `iter` package (Go 1.23) where they make an API cleaner.
 - The generic stdlib: **`slices`**, **`maps`**, **`cmp`** packages instead of hand-rolled helpers; `min`/`max`/`clear` builtins (Go 1.21).

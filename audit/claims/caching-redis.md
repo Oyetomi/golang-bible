@@ -3,6 +3,23 @@
 Chapter: `content/part-1/22-caching-redis.mdx`
 Mode: REPORT ONLY (no content file edited). Fixes are proposed, not applied.
 
+## Proofread pass updates (2026-12-25)
+
+| Claim / item checked | Verdict | Source / verification | Status |
+|---|---|---|---|
+| Prior audit WRONG: Exercise 3 `wg.Go(func() { ... }())` trailing `()` | ALREADY FIXED | Inspected all four `wg.Go` calls in chapter (L610, L622, L765, L1122); compiled & ran Exercise 3 under Go 1.27.4 `-race` against `golang.org/x/sync@v0.23.0` (`database loads: 1`, `shared: 50`). | ALREADY FIXED |
+| Redis `MULTI`/`EXEC` (`rdb.TxPipelined`) and Lua provide "all-or-nothing" | **WRONG** | Redis Transactions docs (`redis.io/docs/latest/develop/using-commands/transactions/`): `MULTI`/`EXEC` isolates a command batch from interleaving and aborts on pre-`EXEC` syntax errors, but Redis explicitly does **not** roll back earlier commands if a later command fails at runtime. Clarified isolation vs no rollback. | FIXED |
+| Redis lock command written as `SET key NX EX 10` (missing value argument) | **WRONG** | Redis `SET` docs (`redis.io/docs/latest/commands/set/`): syntax is `SET key value [NX\|XX] [EX seconds]`. Fixed to `SET lock:dashboard token NX EX 10` and explained `NX` and `EX`. | FIXED |
+| Write-through / Write-behind read path listed as `"Always a hit"` | **WRONG** | Overstated: evicted, expired, or post-restart keys still miss and fall back to the DB. Changed to `"Hit for recently written data (misses after eviction or restart)"` and `"Hit for buffered writes (misses for older or evicted keys)"`. | FIXED |
+| Sorted set example command `ZRANGEBYSCORE` | **OUTDATED** | Redis `ZRANGEBYSCORE` docs (`redis.io/docs/latest/commands/zrangebyscore/`): deprecated since Redis 6.2.0 in favor of `ZRANGE ... BYSCORE`. Updated to `ZRANGE ... BYSCORE`. | FIXED |
+| Cross-chapter definition: `Thundering herd` (`part-1/22:655` vs `appendix/24:211`) | **INCOMPLETE / ALIGNED** | Compared with `content/appendix/24-time-backoff-jitter.mdx:211`. Updated `<Define term="Cache stampede / thundering herd">` to define the general phenomenon (many waiting clients/workers hitting a backend simultaneously), state this chapter covers the cache-stampede form, and note Appendix 24 covers the retry-storm form. | FIXED |
+| Lab starter comments (`Add a Clock field` / `Add a sync.Mutex and an inFlight bool`) | **INCONSISTENT** | `clk Clock`, `mu sync.Mutex`, `inFlight bool`, and `waiting []chan string` were already declared on the next lines (and expected by hints). Updated comments to instruct using the existing fields; verified starter fails and fixed solution prints `ALL CHECKS PASS` under `-race`. | FIXED |
+| Scoreboard Exercise 4 label (`Exercise 4 — Invalidate on write`) | **MISMATCH** | Matched `<Exercise n={4} title="Invalidate on write, and prove it">`. | FIXED |
+| Exercise 3 `shared` metric wording (`"how many requests did deduplication absorb"`) | **IMPRECISE** | Verified in `golang.org/x/sync@v0.25.0/singleflight/singleflight.go`: original caller returns `c.dups > 0` (`true`), so all 50 callers (including the 1 executor) receive `shared == true`. Reworded to `"how many requests shared a deduplicated call"`. | FIXED |
+| Rules without reason & undefined jargon (`epoll/kqueue`, `SCAN` batching, `LRU`/`LFU`, `noeviction` memory-allocating writes, `RDB`/`AOF`, `go-redis` shared pool, `Sentinel`/`Cluster`, `I/O multiplexing`, `GC`, `jitter`, `CQRS`, `TTL`, `CDN`, `replica`, `WithoutCancel` timeout, caching errors) | **CLARITY** | Added concise 1–2 sentence reasons and inline plain-English glosses on first use. | FIXED |
+| Go 1.27 / `go-redis` v9.22 / `x/sync` v0.23 / Redis 2024 license + Valkey + Redis 8 AGPL / `context.WithoutCancel` (Go 1.21) / `math/rand/v2` `rand.N` (Go 1.22) / `go-redis` `TTL` returning `time.Duration` | **CORRECT** | Verified via `go version` (go1.27.4), `$GOMODCACHE` (`go-redis/v9@v9.22.0`, `x/sync@v0.23.0`), `go doc`, and primary docs (`redis.io`, `go.dev`, `deps.dev`). | Verified |
+| All 5 `<CodeWalk>` line ranges + prose `"Watch line N"` refs + all runnable GoPlayground / Exercise / PredictLab outputs | **CORRECT** | Line-counted every `<CodeWalk>` and executed all stdlib + `x/sync` snippets on Go 1.27.4; all outputs matched printed blocks exactly. | Verified |
+
 ## Flagged rows
 
 | Claim (as written) | Verdict | Source (quoted) | Proposed fix (NOT applied) |

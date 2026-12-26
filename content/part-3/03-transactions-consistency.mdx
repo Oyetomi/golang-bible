@@ -84,6 +84,8 @@ The same PostgreSQL 14.19 and the same ledger as chapter 2 (its schema, plus a v
 
 A database **transaction** groups statements so they take effect together or not at all: `BEGIN`, the statements, `COMMIT`. If the process dies, the connection drops, or any statement fails before `COMMIT`, Postgres discards everything the transaction did. That's the **A** in ACID (atomicity). The other three: **C**onsistency (the constraints hold after every commit: chapter 2's balance trigger is one), **I**solation (stop 2), and **D**urability (once `COMMIT` returns, the change survives a crash, because it's in the write-ahead log on disk).
 
+<Define term="Write-ahead log (WAL)">An append-only file the database writes before it changes its data files. At commit, the transaction's log records are flushed to disk; after a crash, the database replays them to rebuild every committed change. That is why a committed transaction survives a power cut while an uncommitted one leaves no trace.</Define>
+
 ### Step 2: chapter 2's loop, in one transaction
 
 The same random transfers between two wallets, but both `UPDATE`s inside `pgx.BeginFunc`, which commits if the function returns `nil` and rolls back otherwise:
@@ -137,7 +139,9 @@ Ten out of ten intact. A kill between the two statements now kills an uncommitte
 
 ### Step 1: what a transaction sees
 
-When transactions run at the same time, **isolation** decides what each sees of the others. The SQL standard defines levels by the anomalies they allow; Postgres implements three:
+<Define term="Isolation level">The rule for how much of another transaction's work one transaction can see while both run. A weaker level allows more concurrency and more anomalies; a stronger one prevents more of them.</Define>
+
+When transactions run at the same time, **isolation** decides what each sees of the others. The SQL standard defines four levels by the anomalies they allow; Postgres implements three (accepting Read Uncommitted as a synonym for Read Committed):
 
 - **Read Committed** (the default): each statement sees everything committed before *it* started. Two `SELECT`s in one transaction can see different data.
 - **Repeatable Read**: the whole transaction sees one **snapshot**, taken at its first statement. Rows updated by others after that are invisible, and updating a row someone else changed and committed meanwhile aborts with a serialization failure (SQLSTATE `40001`).
@@ -179,7 +183,9 @@ At Read Committed, read-modify-write lost **6,856 of 8,000** additions: two work
 
 ### Step 3: write skew, the anomaly with no shared row
 
-The payout rule reads many rows (a merchant's postings) and writes new ones (a payout's postings). No two payouts update the same row, so nothing in stop 2's list conflicts. Fifty $10.00 payouts race for a merchant's $100.00, five rounds per strategy:
+<Define term="Write skew">An anomaly where two transactions read overlapping data but write different rows. Each decision is correct for the snapshot it read, and together they break a rule. Nothing conflicts at the row level, so only a stronger isolation level or a lock on something they both read can stop it.</Define>
+
+The payout rule reads many rows (a merchant's postings) and writes new ones (a payout's postings). No two payouts update the same row, so nothing in stop 2's list conflicts. Fifty $10.00 payouts race for a merchant's $100.00, five rounds per strategy. Watch `Naive`: it checks and posts inside one transaction, but takes no lock and writes only new rows.
 
 ```go noverify
 // payouts.go, lines 18–72
@@ -293,7 +299,21 @@ Read the first two rows. At **Read Committed**, $150 and then $500 paid out from
 
 ### Step 1: lock first, then check
 
+<Define term="Pessimistic locking">Locking a resource before reading or changing it, so conflicting transactions wait their turn. The cost is waiting; the benefit is that the next reader sees the previous writer's committed result.</Define>
+
 If every payout for a merchant must take the same lock before reading the balance, they run one at a time, and each sees the previous one's postings. `SELECT ... FOR UPDATE` on the merchant's row in `accounts` is that lock: the row isn't changed, it's used as a turnstile:
+
+<LockLanesAnim
+  title="Fifty payouts queue for one merchant's row"
+  frames={[
+    { note: "Fifty $10.00 payouts for the same merchant arrive together. The rule depends on the merchant's balance, so every one of them needs the same row.", lanes: [{ name: "merchant acme row", keys: "accounts.id = 'acme'", mode: "free", holders: [], waiting: ["payout 1 … payout 50"] }] },
+    { note: "Payout 1 runs SELECT ... FOR UPDATE first. It holds the row lock, reads $100.00 available, and posts its $10.00 payout. The other forty-nine wait.", beat: "neutral", lanes: [{ name: "merchant acme row", keys: "accounts.id = 'acme'", mode: "write", holders: ["payout 1: holds the row lock"], waiting: ["payout 2 … payout 50"] }], meters: [{ label: "paid out so far", value: "$10.00 of $100.00" }] },
+    { note: "Payout 1 commits. The lock is released, and only then does payout 2 acquire it. Payout 2 reads the postings payout 1 just committed, so it sees $90.00, not $100.00.", beat: "solution", lanes: [{ name: "merchant acme row", keys: "accounts.id = 'acme'", mode: "write", holders: ["payout 2: sees $90.00"], waiting: ["payout 3 … payout 50"] }], meters: [{ label: "paid out so far", value: "$20.00 of $100.00" }] },
+    { note: "The queue drains one transaction at a time. The tenth payout is the last that finds $10.00 available; the eleventh finds $0.00 and is refused.", beat: "solution", lanes: [{ name: "merchant acme row", keys: "accounts.id = 'acme'", mode: "write", holders: ["payout n: checks the balance"], waiting: ["the rest"] }], meters: [{ label: "paid out", value: "$100.00 exactly" }, { label: "retries", value: "0" }, { label: "time per round", value: "16 ms" }] },
+    { note: "Measured: exactly $100.00 every round, no retries, 16 ms per round. The lock is held until commit, so the slow work must stay outside it.", beat: "solution", lanes: [{ name: "merchant acme row", keys: "accounts.id = 'acme'", mode: "free", holders: [], waiting: [] }], meters: [{ label: "paid out", value: "$100.00" }, { label: "retries", value: "0" }] }
+  ]}
+  caption="One row acts as the turnstile. Waiting is the price; seeing every earlier payout is the payoff."
+/>
 
 ```go noverify
 // payouts.go, lines 74–91
@@ -341,7 +361,23 @@ The lock is held until the transaction commits, so everything the transaction do
 
 ### Step 1: check at the end
 
+<Define term="Optimistic concurrency control">Doing the work without a lock, then committing only if the data you read is still the version you read. If someone else committed first, the conditional update matches no row and the transaction retries. The cost moves from waiting to wasted work.</Define>
+
 **Optimistic** concurrency control takes no lock while working. It reads a **version** number along with the data, does its work, and commits only if the version is still the same, bumping it in the same statement. If someone else committed first, the version has moved, the update matches no row, and the transaction starts over:
+
+<LockLanesAnim
+  title="Two payouts, one version number"
+  frames={[
+    { note: "Payout A and payout B read the merchant's version, both see version 0, and both read the same $100.00 available. Neither takes a lock.", lanes: [{ name: "merchant acme version", keys: "account_versions.version", mode: "free", holders: ["A: read version 0", "B: read version 0"] }], meters: [{ label: "rows locked", value: "0", tone: "good" }] },
+    { note: "Both do their work at the same time: check the balance, post the payout. Because no row is locked, neither waits for the other.", lanes: [{ name: "merchant acme version", keys: "account_versions.version", mode: "free", holders: ["A: working", "B: working"] }], meters: [{ label: "rows locked", value: "0", tone: "good" }] },
+    { note: "A commits first. Its conditional UPDATE changes version 0 to 1. B's UPDATE says WHERE version = 0, matches no row, and reports zero rows affected.", beat: "problem", lanes: [{ name: "merchant acme version", keys: "account_versions.version", mode: "write", holders: ["A: version 0 → 1"], waiting: [], bad: "B: version = 0 (0 rows)" }], meters: [{ label: "A committed", value: "version 1" }, { label: "B", value: "must retry", tone: "bad" }] },
+    { note: "B starts over: it re-reads the version (now 1) and the balance (now $90.00), and tries again. The retry is the price of not having waited.", beat: "solution", lanes: [{ name: "merchant acme version", keys: "account_versions.version", mode: "write", holders: ["B: re-read version 1, retry"], waiting: [] }], meters: [{ label: "B retries", value: "1" }] },
+    { note: "Measured with fifty payouts all starting together: exactly $100.00 paid, but 1,173 retries over five rounds and 51 ms per round. Optimistic control wins when conflicts are rare, not when fifty writers aim at one row.", beat: "solution", lanes: [{ name: "merchant acme version", keys: "account_versions.version", mode: "free", holders: [] }], meters: [{ label: "paid out", value: "$100.00", tone: "good" }, { label: "retries", value: "1,173", tone: "bad" }, { label: "time per round", value: "51 ms" }] }
+  ]}
+  caption="No lock while you work, then a compare-and-set at commit. The loser throws its work away and starts over."
+/>
+
+Watch `RowsAffected()`: zero rows is the conflict, and the loop is the retry.
 
 ```go noverify
 // payouts.go, lines 93–130
@@ -397,7 +433,7 @@ In the table: **$100 every round**, and **1,173 retries**. Fifty payouts all sta
 | `SELECT ... FOR UPDATE` | yes | 0 | 16 ms |
 | optimistic version + retry | yes | 1,173 | 51 ms |
 
-With fifty writers aimed at one merchant, the pessimistic lock won: waiting in line is cheaper than doing the work and throwing it away. Optimistic control wins in the opposite case, when conflicts are rare (payouts spread over many merchants) or when the "transaction" spans a user's think time and can't hold a lock that long (an edit form that saves with `WHERE version = $n`). Serializable is the most general (it catches conflicts you didn't think of) and needs every caller to retry on `40001`, and so do the other two retry-based strategies.
+With fifty writers aimed at one merchant, the pessimistic lock won: waiting in line is cheaper than doing the work and throwing it away. Optimistic control wins in the opposite case, when conflicts are rare (payouts spread over many merchants) or when the "transaction" spans a user's think time and can't hold a lock that long (an edit form that saves with `WHERE version = $n`). Serializable is the most general (it catches conflicts you didn't think of), and it requires every caller to retry on SQLSTATE `40001` — just as Repeatable Read does on concurrent row updates and optimistic locking does when its version check updates zero rows.
 
 <QuickCheck
   question="Optimistic locking needed 1,173 retries for fifty payouts to one merchant. When would it be the better choice?"
@@ -417,6 +453,8 @@ With fifty writers aimed at one merchant, the pessimistic lock won: waiting in l
 
 ### Step 1: two transfers, waiting for each other
 
+<Define term="Deadlock">A circular wait where two or more concurrent operations (goroutines, threads, or database transactions) each hold a resource the next one needs, so none can finish on its own. In a database, PostgreSQL detects the cycle when a lock wait passes `deadlock_timeout` (1 second by default), aborts one transaction with SQLSTATE `40P01`, and lets the others proceed; the aborted one is expected to retry.</Define>
+
 Transfers between wallets lock both rows. If a transfer from Alice to Bob locks Alice, and at the same moment a transfer from Bob to Alice locks Bob, each then waits for the row the other holds. Neither can proceed: a **deadlock**. Postgres checks for one when a lock wait passes `deadlock_timeout` (1 second by default), and breaks it by aborting one transaction with SQLSTATE `40P01`.
 
 ```go noverify
@@ -430,7 +468,8 @@ Transfers between wallets lock both rows. If a transfer from Alice to Bob locks 
 		}
 		return move(ctx, tx, from, to, amt)
 	}
-	// ordered locks both rows in one statement, always in id order.
+	// ordered asks for both rows in one statement, lowest id first (the plan
+	// locks them in that order here; the docs don't promise it in general).
 	ordered := func(tx pgx.Tx, from, to string, amt int64) error {
 		if _, err := tx.Exec(ctx, `SELECT 1 FROM wallets WHERE id IN ($1, $2) ORDER BY id FOR UPDATE`, from, to); err != nil {
 			return err
@@ -448,6 +487,8 @@ lock both in id order    121312 transfers in 20 s,    0 deadlocks (each retried)
 
 **28 transfers in 20 seconds**, 51 deadlocks, and one transfer that waited 34 seconds, because a retry mostly walked into the next deadlock and the next 1-second detection. Locking both rows in a fixed order (by id) makes a cycle impossible: whoever holds the lower id can always get the higher one eventually. **121,312 transfers, no deadlocks.**
 
+One honesty note: Postgres doesn't promise that `ORDER BY id ... FOR UPDATE` takes the *locks* in id order in every query — on this single-table query Postgres runs `LockRows` after `Sort` (locking lowest id first as long as `id` doesn't change), but SQL doesn't guarantee lock acquisition order in general and joins or subqueries can change the plan. When the order has to be guaranteed regardless of plan, lock the rows in separate statements, sorted. Either way, keep the `40P01` retry as the safety net.
+
 <BankAnim
   title="Alice → Bob and Bob → Alice, at the same moment"
   kicker="deadlock · live"
@@ -461,7 +502,7 @@ lock both in id order    121312 transfers in 20 s,    0 deadlocks (each retried)
     { at: 2.6, banner: "1 s later: Postgres aborts one (40P01)", note: "After deadlock_timeout (1 s), Postgres finds the cycle and kills one transaction. The other finishes; the victim retries, often straight into the next deadlock." },
     { at: 3.4, who: "y", to: "queue", say: "aborted: retry", mood: "bad" }, { at: 3.4, who: "x", to: "w1", say: "locked bob" },
     { at: 4.2, who: "x", to: "street", say: "done", banner: null, note: "Measured: 28 transfers in 20 s, 51 deadlocks, a slowest transfer of 34 s." },
-    { at: 5.4, who: "x", to: "w0", say: "alice, then bob", mood: "ok", beat: "solution", note: "The fix: every transfer locks the two rows in the same order, lowest id first, in one statement." },
+    { at: 5.4, who: "x", to: "w0", say: "alice, then bob", mood: "ok", beat: "solution", note: "The fix: every transfer goes for the lowest id first, both rows in one statement." },
     { at: 5.4, who: "y", to: "queue", say: "alice first too: wait", mood: "wait" },
     { at: 6.4, who: "x", to: "street", say: null }, { at: 6.4, who: "y", to: "w0", say: "alice, then bob", mood: "ok", note: "Bob → Alice also starts with Alice, so it waits instead of grabbing Bob. No cycle can form. Measured: 121,312 transfers in 20 s, no deadlocks." },
     { at: 7.4, who: "y", to: "street", say: null }
@@ -481,6 +522,16 @@ lock both in id order    121312 transfers in 20 s,    0 deadlocks (each retried)
   explain="A deadlock is a cycle: A waits for B's lock while B waits for A's. With a global order, the transaction holding the higher lock already holds everything below it, so it can always finish."
 />
 
+<UnderTheHood title="How Postgres finds the deadlock">
+
+A cycle check is relatively expensive, and almost every lock wait ends in milliseconds, so Postgres doesn't run one per wait: a backend that blocks on a lock arms a **deadlock timer** instead. If the lock arrives before the timer, the timer is cancelled and nothing was spent. That's why the unordered run's ordinary transfers were fast, with only the 51 deadlocks paying the one-second price for detection — and why one transfer in that run paid 34.112 seconds, retrying straight into the next deadlock.
+
+When a timer does fire, that backend walks the **waits-for graph**: each waiting process, the lock it waits for, and the process holding that lock, following the edges until it either reaches a process waiting on nothing (no cycle) or returns to a node it has visited (a cycle). It is a local search from the woken backend, not a global sweep.
+
+When it finds one, Postgres aborts one transaction in the cycle and it dies with `deadlock detected` (SQLSTATE `40P01`). Which transaction loses is not documented and the docs say not to rely on it; only the retry is guaranteed. The error is an ordinary transaction failure: the victim rolls back, releasing every lock it held, so the cycle breaks and the survivors proceed. The retry code in this chapter catches `40P01` like any other error. Locking both rows in id order didn't detect anything faster — it made cycles unformable, so no timer ever fires and the check never runs. That's the difference between 28 transfers in 20 seconds and 121,312.
+
+</UnderTheHood>
+
 ## Sagas
 
 *Stop 6 of 6.*
@@ -489,13 +540,19 @@ lock both in id order    121312 transfers in 20 s,    0 deadlocks (each retried)
 
 A payout ends with a bank transfer, and the bank isn't in Meridian's database: no `BEGIN ... COMMIT` can include both. The bank here is a separate HTTP service (`cmd/bank`) that behaves like a real partner: it deduplicates by transfer id, refuses closed accounts with `422`, answers `503` to about one request in ten, and for about one in twenty **executes the transfer but answers after 2 seconds**, long after Meridian's 500 ms timeout.
 
-A **saga** splits the work into local transactions, each committed on its own, and gives every step that can't be undone by rollback a **compensating** step:
+<Define term="Saga">A sequence of local transactions, each committed on its own, where every step that cannot be rolled back has a compensating action that undoes its effect if a later step fails. There is no global rollback: after a crash, recovery finishes or compensates each recorded step.</Define>
+
+<SagaAnim title="Distributed saga: local commits forward, compensating actions backward" />
+
+A saga splits the work into local transactions, each committed on its own, and gives every step that can't be undone by rollback a **compensating** step:
 
 1. **Reserve**: move the amount from the merchant's account to `liabilities:payouts-pending`, and record the payout as `reserved`, in one database transaction.
 2. **Send** to the bank with the payout's id.
 3. **Settle** (pending → Meridian's bank account; state `settled`) if the bank paid, or **compensate** (pending → back to the merchant; state `compensated`) if it definitely won't.
 
 ### Step 2: the naive version
+
+Watch the error branch: every error, including a timeout, triggers a compensation. That is the bug, and it is where the measured overpayment comes from.
 
 ```go noverify
 // saga.go, lines 165–192
@@ -917,8 +974,8 @@ func main() {
 		if total != 3_000_000 {
 			fail("money in the system is %d, want 3000000", total)
 		}
-	case <-time.After(10 * time.Second):
-		fail("transfers still running after 10 s: deadlock")
+	case <-time.After(3 * time.Second):
+		fail("transfers still running after 3 s: deadlock")
 	}
 
 	// Check 3: refusals.
@@ -934,7 +991,7 @@ func main() {
 		fmt.Println("ALL CHECKS PASS")
 	}
 }`}
-  verifier="Races 50 payouts of $10.00 for $100.00 twenty times (exactly 10 must succeed each round); runs 8 workers doing 20,000 random transfers each between three accounts in every direction, which must finish within 10 seconds and conserve every cent; and checks that overdrafts return ErrInsufficient and move nothing, and that zero, negative and self transfers are refused. Prints ALL CHECKS PASS."
+  verifier="Races 50 payouts of $10.00 for $100.00 twenty times (exactly 10 must succeed each round); runs 8 workers doing 20,000 random transfers each between three accounts in every direction, which must finish within 3 seconds and conserve every cent; and checks that overdrafts return ErrInsufficient and move nothing, and that zero, negative and self transfers are refused. Prints ALL CHECKS PASS."
   hints={[
     "The balance check and the debit must happen while the payer's lock is held, with no unlock in between. Otherwise another goroutine can spend the money after you checked it.",
     "Lock the two accounts in a fixed order, lower ID first, whichever is the payer. That's stop 5's rule, with mutexes instead of rows.",
@@ -943,7 +1000,7 @@ func main() {
   flag="GO{one_transfer_at_a_time}"
 >
 
-The same three rules as the database version: check under the lock, take locks in one order, and keep the locked section short. With `-race`, your fix should also run clean.
+The same three rules as the database version: check under the lock, take locks in one order, and keep the locked section short. The verifier above races eight workers at your fix with plain Go; follow the three rules and every cent survives.
 
 </Lab>
 

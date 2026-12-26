@@ -18,6 +18,8 @@ export default function sitemap(): MetadataRoute.Sitemap {
       changeFrequency: "daily",
       priority: 1.0,
     },
+    { url: `${baseUrl}/practice`, changeFrequency: "monthly", priority: 0.9 },
+    { url: `${baseUrl}/glossary`, changeFrequency: "monthly", priority: 0.7 },
     ...chapterEntries,
   ];
 }

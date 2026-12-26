@@ -1,0 +1,1 @@
+-- Nothing is left for this file as long as 0009 checks all old rows itself.

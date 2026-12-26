@@ -46,3 +46,16 @@ Password-hash threat model (fast hashes crackable on GPU; bcrypt/argon2id delibe
 - CORRECT (verified): ~30
 - WRONG: 0 · OUTDATED: 0 · IMPRECISE: 1 (crypto/rand 1.26 framing) · UNVERIFIABLE: 2 (bcrypt ~250ms timing, cost-12 default timing)
 - Content file edited: NO (report-only)
+
+---
+
+## Proofread pass (2026-12-25)
+
+| Claim | Verdict | Source |
+|---|---|---|
+| Prior audit rows (`crypto/rand` Go 1.26 claim, bcrypt 72-byte limit, measured cost timing) | ALREADY FIXED | Confirmed `crypto/rand` 1.26 overstatement removed; bcrypt 72-byte limit and measured cost 10/12 timings already present in `content/part-1/20-auth-api-design.mdx`. |
+| Line 755: `<Define term="Permission-based access control (RBAC)">` | WRONG (fixed) | NIST RBAC standard (`https://csrc.nist.gov/projects/role-based-access-control`) & task conflict list: RBAC means **Role-Based Access Control** (roles bundle permissions, endpoints check permissions). |
+| `crypto/rand.Text()` (Go 1.24): "26 characters, 130 bits of randomness" | CORRECT | `$GOROOT/src/crypto/rand/text.go` (`src := make([]byte, 26)` mapped mod 32 = 26 base32 chars = 130 bits of randomness; godoc guarantees at least 128 bits). |
+| `http.CrossOriginProtection.AddTrustedOrigin` signature | IMPRECISE (fixed) | `go doc net/http.CrossOriginProtection.AddTrustedOrigin`: returns `error`; added error check in example. |
+| Exercise 5: `sig[0] ^= 1` on base64url signature string | BUG (fixed) | XORing a base64url character (e.g. `'-'` or `'A'`) can produce a non-base64url character (`','`, `'@'`), testing decoding instead of signature mismatch; replaced with `'A'`/`'B'` toggle. |
+| All 9 `<GoPlayground>` outputs & Lab starter | CORRECT | Ran all 9 playgrounds (PBKDF2 vs SHA-256, verification token digest, RSA/HS256 algorithm confusion, `requirePermission`, TOTP `196119`, `APIError`, `orderBy` safelist, `checkThenAct` vs `claimFirst`, CORS) and Lab starter (confirmed fails checks 2 & 3) on Go 1.27.4. |

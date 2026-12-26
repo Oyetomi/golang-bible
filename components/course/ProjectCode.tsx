@@ -60,7 +60,7 @@ export function ProjectCode({
                   className={`proj-code-tab ${isActive ? "active" : ""}`}
                   onClick={() => setActiveIdx(idx)}
                 >
-                  <span style={{ opacity: 0.6 }}>{slash !== -1 ? "📁 " : "📄 "}</span>
+                  <span style={{ opacity: 0.6 }}>{slash !== -1 ? "dir: " : ""}</span>
                   <span>{shortName}</span>
                 </button>
               );

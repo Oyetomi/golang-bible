@@ -5,8 +5,6 @@ import (
 	"fmt"
 	"strings"
 	"testing"
-
-	"github.com/jackc/pgx/v5/pgxpool"
 )
 
 // One row per (route, actor, resource-owner). Every cross-principal cell must be a denial.
@@ -54,11 +52,8 @@ type AppError struct {
 func (e *AppError) Error() string { return e.Public }
 
 func TestErrorSplit(t *testing.T) {
-	ctx := context.Background()
-	cfg, _ := pgxpool.ParseConfig("postgres://meridian_app:app@127.0.0.1:55432/acl")
-	pool, _ := pgxpool.NewWithConfig(ctx, cfg)
-	defer pool.Close()
-	_, err := pool.Exec(ctx, `DELETE FROM accounts WHERE id = 1001`) // app role has no DELETE
+	pool := testPool(t, appDSN())
+	_, err := pool.Exec(context.Background(), `DELETE FROM accounts WHERE id = 1001`) // app role has no DELETE
 	raw := &AppError{Public: "could not update account", Internal: err}
 	t.Logf("what the database said (log this): %v", raw.Internal)
 	t.Logf("what the client gets:              %q", raw.Error())

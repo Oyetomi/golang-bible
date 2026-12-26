@@ -1,8 +1,19 @@
 # Accuracy audit — part-3/04-idempotency-exactly-once
 
-Tier-2 chapter (correctness-critical: idempotency / exactly-once / outbox). Report-only; no edits applied to the content file.
+Tier-2 chapter (correctness-critical: idempotency / exactly-once / outbox). Proofread verified & updated (2026-12-25, Go 1.27.4).
 
-## Critical finding (the assigned landmine: "exactly-once delivery")
+## Proofread pass updates (2026-12-25)
+
+| Claim / item | Verdict | Source / verification | Status |
+|---|---|---|---|
+| Prior audit FLP citation nit | ALREADY REMOVED before this pass | Chapter was rebuilt on Go 1.27; framing cleanly separates impossible exactly-once delivery from achievable exactly-once effect (at-least-once + idempotent receiver). | Verified in file |
+| Stop 3 `UnderTheHood` (`Speculative insertion`, lines 336–338): claimed waiters sleep on the speculative token "rather than on the whole transaction" while also waiting for commit | **IMPRECISE (conflated two PG wait events; contradicted Exercise 3)** | PostgreSQL `INSERT ... ON CONFLICT` (`SpeculativeInsertionWait` vs `XactLockTableWait`): the speculative token wait lasts only until the winning `INSERT` finishes; afterward, concurrent inserters wait on the winning transaction to commit or roll back (`XactLockTableWait`), matching lines 176, 298, and Exercise 3 (line 638). | **FIXED** — separated the brief `SpeculativeInsertionWait` phase from the `XactLockTableWait` transaction-commit wait. |
+| Stop 5 bullet (line 426): "4 runs of 5 published an event for a payment that never committed" | **WRONG (count vs output)** | Output on lines 414–418 shows all 5 runs (`648/649`, `618/619`, `287/288`, `306/307`, `253/254`) published +1 phantom event. | **FIXED** — changed to "all 5 runs". |
+| `<Define term="Transactional outbox">` (line 433) vs `part-3/15:598` | **ALIGNED (cross-chapter harmonization)** | Defined as the pattern ("writes each outgoing event as a row in an outbox table inside the same database transaction as the business change"); `part-3/15:598` will be aligned to match. | **FIXED** |
+| Stop 5 `<CodeWalk>` line ranges on `relayBatch` (lines 456–458) | **WRONG (off by 1 line)** | Line 29 (`for _, e := range evs {`) was grouped into Step 2 (`14-29`) instead of Step 3 (`30-41`). | **FIXED** — updated to `8-13`, `14-28`, `29-41`. |
+| Exercise 1 reference (`chapter 13 of part 2`) & Lab starter (`Charge Once`) | VERIFIED | `content/part-2/13-background-jobs-scheduling.mdx` confirmed; Lab starter executed on Go 1.27.4 and failed all 6 checks cleanly. | Verified |
+
+## Critical finding (prior audit)
 
 **The chapter frames exactly-once correctly.** Every place it touches delivery guarantees it explicitly says true exactly-once *delivery* is impossible and that what you build is **at-least-once delivery + idempotent processing = effectively-once**. The `<Define>` for "Exactly-once delivery" reads: *"Theoretically impossible in an asynchronous distributed system (see the Two Generals Problem and FLP impossibility). What brokers call 'exactly-once' is always at-least-once + a dedup layer."* The Kafka EOS Under-the-Hood is also honest: *"What Kafka's EOS does not give you is exactly-once processing in your application."* No defect on the landmine. The one nit below is on the FLP citation, not the framing.
 

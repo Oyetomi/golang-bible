@@ -1,11 +1,16 @@
 /* Client-side search: lazy-loads the prebuilt index and scores it with a small
    field-weighted matcher (no external search dep). */
 
+import { partLabel, PART_TITLES, type Part } from "@/lib/manifest";
+
+/** Where a result lives: a part of the book, or the glossary page. */
+export type SearchPart = Part | "glossary";
+
 export type SearchEntry = {
   id: number;
   chTitle: string;
   href: string;
-  part: number | "redis" | "appendix";
+  part: SearchPart;
   type: "course" | "project";
   heading: string | null;
   anchor: string;
@@ -22,7 +27,7 @@ export type Hit = {
 export type ChapterGroup = {
   href: string;
   chTitle: string;
-  part: number | "redis" | "appendix";
+  part: SearchPart;
   type: "course" | "project";
   hits: Hit[];
 };
@@ -95,6 +100,9 @@ export function search(index: SearchEntry[], query: string): ChapterGroup[] {
       if (title.includes(q)) score += 8;
       if (heading.includes(q)) score += 5;
     }
+    // "heap" means the section or term called Heap before "Binary heap"
+    if (heading === q) score += 4;
+    else if (heading.startsWith(q)) score += 2;
     // prefer section hits over the broad intro entry on ties
     if (e.heading) score += 0.5;
 
@@ -117,7 +125,8 @@ export function search(index: SearchEntry[], query: string): ChapterGroup[] {
   return [...byHref.values()].slice(0, 8);
 }
 
-export function partLabel(part: number | "redis" | "appendix"): string {
-  if (part === "redis") return "Project Track";
-  return part === "appendix" ? "Appendix" : `Part ${part}`;
+/** The label on a result. There are two project tracks, so a track gives its name. */
+export function resultLabel(part: SearchPart): string {
+  if (part === "glossary") return "Definitions";
+  return part === "redis" || part === "disputes" ? PART_TITLES[part] : partLabel(part);
 }

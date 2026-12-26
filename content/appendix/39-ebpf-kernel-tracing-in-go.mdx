@@ -12,11 +12,20 @@ heavy: true
 
 Here's the thing. You think you understand what your Go service is doing because you put a logger in your middleware and an OpenTelemetry span around your database calls. That's adorable.
 
-Picture a Friday at 4:15 PM (an illustrative scenario, not a measured incident). Meridian's core wire settlement engine is dropping 30% of incoming settlement confirmations. The CPU is sitting at 98% utilization in `softirq`, the Go pprof profile shows literally *nothing* happening inside your goroutines, and your application metrics insist everything is fine while $42 million in Fedwire transfers sit stuck in limbo. You are blind. Your runtime lives in user space, and the carnage is happening beneath you in the Linux kernel network stack.
+Picture a Friday at 4:15 PM (an illustrative scenario, not a measured incident). Meridian's core wire settlement engine is dropping 30% of incoming settlement confirmations. The CPU is sitting at 98% utilization in `softirq` (kernel software interrupt processing), the Go pprof profile shows literally *nothing* happening inside your goroutines, and your application metrics insist everything is fine while $42 million in Fedwire transfers sit stuck in limbo. You are blind. Your runtime lives in user space, and the carnage is happening beneath you in the Linux kernel network stack.
 
 You don't fix that by adding another `slog.Info` call. You fix it by descending into the kernel itself.
 
-In this chapter, we take complete command of **eBPF (Extended Berkeley Packet Filter)** in Go. You will learn how to write in-kernel C programs, compile them to BPF bytecode with `clang`, load and attach them natively using `cilium/ebpf` and `bpf2go`, drop attack traffic at the NIC driver layer with **XDP**, before the kernel spends anything on it, trace kernel function latency with **kprobes** and **uprobes**, and stream telemetry directly into Go memory at zero-copy speeds with the **BPF ring buffer**. No guesswork. Pure kernel-level supremacy.
+In this chapter, we take complete command of **eBPF (Extended Berkeley Packet Filter)** in Go. You will learn how to write in-kernel C programs, compile them to BPF bytecode with `clang`, load and attach them natively using `cilium/ebpf` and `bpf2go`, drop attack traffic at the network interface card (NIC) driver layer with **XDP**, before the kernel spends anything on it, trace kernel function latency with **kprobes** and **uprobes**, and stream telemetry directly into Go memory at zero-copy speeds with the **BPF ring buffer**. No guesswork. Pure kernel-level supremacy.
+
+Six stops. If you get lost, come back here:
+
+1. **Why kernel tracing trumps user space.** What a user-space timer cannot see, and why the kernel is the only place that saw it.
+2. **eBPF architecture, the verifier, and bpf2go.** The sandbox that makes in-kernel code safe, and the toolchain that turns C into Go-loadable bytecode.
+3. **XDP: dropping packets at the NIC.** The earliest hook, the five return codes, and verifier-safe packet parsing in Go.
+4. **Kprobes and uprobes.** Entry/return probes that measure the time your application metrics miss.
+5. **The BPF ring buffer.** One mmap'd queue, ordered events, and a Go reader that sleeps until data arrives.
+6. **A production observability engine.** Maps, probes, backpressure and teardown assembled into one program.
 
 </HeroCard>
 
@@ -24,7 +33,11 @@ In this chapter, we take complete command of **eBPF (Extended Berkeley Packet Fi
 You think you know what your Go service is doing. The kernel knows better. eBPF lets you ask it directly, from inside, while everything runs. Seeing everything. I recommend it.
 </Narrator>
 
-<ChapterTabs tabs={["Why Kernel Tracing Trumps User Space", "eBPF Architecture & The Verifier", "Compiling & bpf2go Generation", "XDP: Dropping Packets at the NIC", "Kprobes & Uprobes: Latency Telemetry", "BPF Ring Buffer: Streaming to Go", "A Production Observability Engine"]} />
+<Callout kind="note" title="What you need first">
+This is a Linux chapter. You need **Building Security Tooling in Go** for the socket and syscall tooling it builds on, and **Concurrency: Goroutines, Channels & Select** for the goroutine/channel consumer at the end. You should also be able to read a little C: eBPF programs are C compiled to bytecode, not Go. The Go-only models here run anywhere; the real probes, `clang`/`bpf2go` build and ring-buffer attachment need a Linux host with the `bpf` filesystem mounted.
+</Callout>
+
+<ChapterTabs tabs={["Why Kernel Tracing Trumps User Space", "eBPF Architecture, the Verifier & bpf2go", "XDP: Dropping Packets at the NIC", "Kprobes & Uprobes: Latency Telemetry", "BPF Ring Buffer: Streaming to Go", "A Production Observability Engine"]} />
 
 <SpacedRecall
   role={"detective"}
@@ -70,9 +83,11 @@ fmt.Println(port)`}
 
 ## Why Kernel Tracing Trumps User Space
 
+*Stop 1 of 6.*
+
 Let me set the scene at Meridian Global Payments. Meridian processes tens of thousands of high-value interbank wire settlements per second. Each settlement requires a TLS-encrypted TCP handshake, an XML payload validation, a database transaction, and a confirmation callback.
 
-Under standard conditions, user-space APM tools report an average latency of 4.2ms. But during market opening, the 99.9th percentile latency explodes to 850ms. 
+Under standard conditions, user-space application performance monitoring (APM) tools report an average latency of 4.2ms. But during market opening, the 99.9th percentile latency explodes to 850ms. 
 
 <Scene
   title="Meridian Wire Settlement: User Space Blindness vs Kernel Observability"
@@ -120,7 +135,7 @@ Under standard conditions, user-space APM tools report an average latency of 4.2
         { id: "A1", state: "ok", label: "NIC Clean" },
         { id: "A2", state: "ok", label: "sk_buff (Clean)" },
         { id: "A3", state: "ok", label: "TCP 0 Drops" },
-        { id: "A4", state: "done", label: "Go 4.2ms P99" },
+        { id: "A4", state: "done", label: "Go 4.2ms avg" },
         { id: "B1", state: "done", label: "XDP_DROP (90%)" },
         { id: "B2", state: "done", label: "Drop Counter" },
         { id: "B3", state: "done", label: "Latency Stream" },
@@ -131,9 +146,13 @@ Under standard conditions, user-space APM tools report an average latency of 4.2
   caption="XDP discards hostile traffic at wire speed before the kernel allocates an sk_buff structure, while eBPF kprobes stream accurate socket latencies directly to Go."
 />
 
+<Define term="sk_buff (socket buffer)">
+The kernel's per-packet metadata and data buffer, allocated as a packet enters the network stack. XDP runs before this allocation; avoiding it is why dropping at XDP is much cheaper than dropping later.
+</Define>
+
 When you rely exclusively on user-space telemetry:
 1. **You cannot see kernel queue delays**: If a packet waits 300ms in the socket receive buffer (`SO_RCVBUF`) before Go's runtime netpoll calls `read()`, your application timer only measures from the moment `read()` returns. You miss the entire 300ms queue stall.
-2. **Context switch overhead destroys high packet rates**: A standard Linux system handling 1,000,000 packets per second spends over 60% of CPU cycles creating `sk_buff` structs, managing routing tables, and copying memory to user space.
+2. **Context switch overhead destroys high packet rates**: A standard Linux system handling 1,000,000 packets per second spends most of its CPU cycles creating `sk_buff` structs, managing routing tables, and copying memory to user space. That figure is the order of magnitude reported for busy servers, not a benchmark from this chapter.
 3. **Application crashes kill your visibility**: If a microservice panics or deadlocks, its internal metrics server dies with it. Kernel-level probes continue running unaffected.
 
 <Define term="eBPF (Extended Berkeley Packet Filter)">
@@ -147,27 +166,39 @@ func ReadPacketsNaive(handle *pcap.Handle) {
     src := gopacket.NewPacketSource(handle, handle.LinkType())
     for packet := range src.Packets() {
         if isAttack(packet) {
-            // Dropping here is too late! CPU already wasted 2 microseconds
+            // Dropping here is too late! Kernel already paid full stack + copy cost
             continue
         }
         process(packet)
     }
 }`}
   good={`// IDIOMATIC: Load in-kernel XDP filter via cilium/ebpf
-// Malicious packets are dropped in the NIC driver in ~10ns
-func AttachXDPGuard(ifaceName string) error {
-    spec, _ := loadXdpFilter()
-    objs := xdpFilterObjects{}
-    spec.LoadAndAssign(&objs, nil)
-    
-    // Attach to NIC driver hook
-    l, _ := link.AttachXDP(link.XDPOptions{
+// Malicious packets are dropped in the NIC driver before sk_buff allocation
+func AttachXDPGuard(ifaceName string) (link.Link, xdpFilterObjects, error) {
+    spec, err := loadXdpFilter()
+    if err != nil {
+        return nil, xdpFilterObjects{}, err
+    }
+    var objs xdpFilterObjects
+    if err := spec.LoadAndAssign(&objs, nil); err != nil {
+        return nil, xdpFilterObjects{}, err
+    }
+    iface, err := net.InterfaceByName(ifaceName)
+    if err != nil {
+        objs.Close()
+        return nil, xdpFilterObjects{}, err
+    }
+    // Attach to NIC driver hook; caller calls Close() on shutdown
+    l, err := link.AttachXDP(link.XDPOptions{
         Program:   objs.XdpDropAttacks,
         Interface: iface.Index,
         Flags:     link.XDPDriverMode,
     })
-    defer l.Close()
-    return nil
+    if err != nil {
+        objs.Close()
+        return nil, xdpFilterObjects{}, err
+    }
+    return l, objs, nil
 }`}
   badLabel="Naive User-Space Capture (pcap / raw socket)"
   goodLabel="In-Kernel XDP Filter (cilium/ebpf)"
@@ -186,9 +217,11 @@ func AttachXDPGuard(ifaceName string) error {
   role="kernel"
 />
 
-## eBPF Architecture & The Verifier
+## eBPF Architecture, the Verifier & bpf2go
 
-The eBPF engine is not an interpreter; it is a full in-kernel computing subsystem. When your Go program loads eBPF bytecode, the Linux kernel subjects it to a draconian safety inspection before running it through a Just-In-Time (JIT) compiler.
+*Stop 2 of 6.*
+
+In normal production configuration the eBPF engine runs JIT-compiled code, not an interpreter. When your Go program loads eBPF bytecode, the Linux kernel subjects it to a draconian safety inspection before running it through a Just-In-Time (JIT) compiler.
 
 ```
 ┌─────────────────────────────────────────────────────────────┐
@@ -205,8 +238,8 @@ The eBPF engine is not an interpreter; it is a full in-kernel computing subsyste
 │                             ▼                               │
 │  ┌───────────────────────────────────────────────────────┐  │
 │  │                   BPF Subsystem                       │  │
-│  │  1. In-Kernel Verifier (DAG static analysis)          │  │
-│  │  2. JIT Compiler (BPF Bytecode ➔ x86_64/ARM64)        │  │
+│  │  1. In-Kernel Verifier (path/state analysis)          │  │
+│  │  2. JIT Compiler (BPF Bytecode -> x86_64/ARM64)       │  │
 │  └───────────┬───────────────────────────────▲───────────┘  │
 │              │ attaches                      │ reads/writes │
 │              ▼                               ▼              │
@@ -224,7 +257,7 @@ The Linux kernel's static analysis engine that proves an eBPF program is 100% me
 </Define>
 
 The verifier enforces ruthless constraints:
-- **No unbounded loops**: As of modern kernels (Linux 5.3+), bounded loops are permitted, but the verifier must mathematically prove they terminate within instruction limits (up to 1,000,000 verified complexity states).
+- **No unbounded loops**: As of modern kernels (Linux 5.3+), bounded loops are permitted, but the verifier must mathematically prove they terminate within its instruction budget (a ceiling of one million instructions processed).
 - **Mandatory Bounds Checking**: Every packet memory access `data + offset` must be explicitly guarded with a conditional branch checking against `data_end`. If you omit a single check, the verifier rejects the program with `invalid access to packet`.
 - **Restricted Stack Size**: An eBPF program has a strict 512-byte stack limit. Large structures must be stored in BPF maps or per-CPU scratch buffers.
 - **Helper Functions Only**: eBPF code cannot call arbitrary C standard library functions or kernel functions; it can only invoke blessed in-kernel helper functions (`bpf_ktime_get_ns()`, `bpf_map_lookup_elem()`, `bpf_ringbuf_submit()`).
@@ -235,7 +268,13 @@ How does Go interact with kernel eBPF without CGO?
 
 Historically, developers used BCC (BPF Compiler Collection), which required dragging Python, LLVM, and a full C toolchain onto production servers.
 
-The modern paradigm is **BPF CO-RE (Compile Once – Run Everywhere)** backed by **BTF (BPF Type Format)**. The C code is compiled once into an ELF binary containing compact debug types. The pure-Go library `github.com/cilium/ebpf` parses this ELF file directly in Go user space, relocates kernel struct field offsets on the fly to match the host's running kernel, and executes the `sys_bpf` syscall (`syscall.Syscall(unix.SYS_BPF, ...)`) to load the verified bytecode.
+The modern paradigm is **BPF CO-RE (Compile Once – Run Everywhere)** backed by **BTF (BPF Type Format)**.
+
+<Define term="CO-RE and BTF">
+**BTF** is a compact description of C types embedded in the compiled BPF object; **CO-RE** uses those types to relocate field offsets when the program is loaded, so one compiled object works across kernel versions with different struct layouts. It is what lets `cilium/ebpf` load a portable object instead of requiring a C toolchain on every server.
+</Define>
+
+The C code is compiled once into an Executable and Linkable Format (ELF) binary containing compact debug types. The pure-Go library `github.com/cilium/ebpf` parses this ELF file directly in Go user space, relocates kernel struct field offsets on the fly to match the host's running kernel, and invokes the `bpf(2)` syscall (`SYS_BPF`) to load the verified bytecode.
 
 On the Go side, a BPF ring buffer is memory shared between the kernel and your process: the kernel writes events into it, and `ringbuf.Reader` reads them out with a blocking `Read` that wakes only when there's data (via epoll), so a busy stream of events doesn't cost a system call per event.
 
@@ -243,13 +282,13 @@ On the Go side, a BPF ring buffer is memory shared between the kernel and your p
 
 ---
 
-## Compiling & bpf2go Generation
+### Compiling & bpf2go Generation
 
 Instead of hand-writing raw bytecode or juggling complex Makefile scripts, the Go eBPF ecosystem uses `bpf2go`. `bpf2go` is a command-line tool shipped with `cilium/ebpf` that compiles C source code with `clang` and generates type-safe Go bindings.
 
 Let's look at how the C program and Go bindings fit together.
 
-### 1. The C eBPF Program (`probe.c`)
+#### 1. The C eBPF Program (`probe.c`)
 
 Here is an eBPF program that monitors settlement transactions by intercepting IPv4 TCP connections:
 
@@ -318,9 +357,9 @@ int xdp_meridian_filter(struct xdp_md *ctx) {
         return XDP_PASS;
     }
 
-    // 3. Lookup in Go-managed BPF hash map
-    __u32 src_ip = ip->saddr;
-    __u8 *allowed = bpf_map_lookup_elem(&ip_filter, &src_ip);
+    // 3. Lookup in Go-managed BPF hash map (host-order uint32 key)
+    __u32 src_key = bpf_ntohl(ip->saddr);
+    __u8 *allowed = bpf_map_lookup_elem(&ip_filter, &src_key);
     if (allowed && *allowed == 0) {
         // Drop blocked IP at wire speed
         return XDP_DROP;
@@ -332,7 +371,7 @@ int xdp_meridian_filter(struct xdp_md *ctx) {
         return XDP_PASS; // Ring buffer full, do not drop packet
     }
 
-    event->src_ip = src_ip;
+    event->src_ip = ip->saddr;
     event->dst_ip = ip->daddr;
     event->dst_port = 0;
     event->pkt_len = bpf_ntohs(ip->tot_len);
@@ -347,12 +386,12 @@ char _license[] SEC("license") = "GPL";
 
 </CodeWalk>
 
-### 2. Generating Go Bindings
+#### 2. Generating Go Bindings
 
 To compile this into Go, you place a `go:generate` directive inside your Go package:
 
 ```go
-//go:generate go run github.com/cilium/ebpf/cmd/bpf2go -target bpf probe probe.c -- -I/usr/include/bpf -O2
+//go:generate go run github.com/cilium/ebpf/cmd/bpf2go -target bpf -type wire_event_t probe probe.c -- -I/usr/include/bpf -O2
 ```
 
 Running `go generate ./...` creates two files:
@@ -367,7 +406,13 @@ A code generation tool from the `cilium/ebpf` project that invokes `clang` to co
 
 ## XDP: Dropping Packets at the NIC
 
-The **eXpress Data Path (XDP)** is the highest-performance packet processing hook in the Linux kernel. XDP attaches directly to the Network Interface Card (NIC) driver receive ring buffer.
+*Stop 3 of 6.*
+
+<Define term="XDP (eXpress Data Path)">
+The earliest packet-processing hook in Linux: a small eBPF program attached to a NIC's receive path that runs before the kernel allocates an `sk_buff`. It returns an action such as `XDP_PASS`, `XDP_DROP` or `XDP_TX`, so refusing a packet costs almost nothing.
+</Define>
+
+The **eXpress Data Path (XDP)** is the highest-performance packet processing hook in the Linux kernel. XDP attaches directly to the Network Interface Card (NIC) driver receive ring buffer, right where frames arrive via Direct Memory Access (DMA).
 
 <RuntimeStage
   title="Two packets, one NIC: XDP drops the flood before the kernel spends anything on it"
@@ -401,7 +446,7 @@ An XDP program inspects packet memory and terminates by returning one of five in
 
 | Action | Code | Meaning |
 | :--- | :--- | :--- |
-| `XDP_DROP` | `1` | Discards the packet immediately at the driver level. Consumes &lt; 15 nanoseconds. |
+| `XDP_DROP` | `1` | Discards the packet at the driver level, before `sk_buff` allocation. No benchmark here: it costs a few instructions, not a trip up the stack. |
 | `XDP_PASS` | `2` | Passes the packet up into the normal Linux network stack (`sk_buff` allocation). |
 | `XDP_TX` | `3` | Bounces the packet back out the same network interface it arrived on. |
 | `XDP_REDIRECT` | `4` | Bypasses kernel stack and forwards packet to another NIC, CPU core, or AF_XDP socket. |
@@ -536,6 +581,8 @@ func main() {
 
 ## Kprobes & Uprobes: Latency Telemetry
 
+*Stop 4 of 6.*
+
 When diagnosing latency anomalies, packet inspection is only half the battle. You need to know how long functions take to execute inside the kernel and inside your Go binaries.
 
 <Define term="kprobe and kretprobe">
@@ -543,31 +590,27 @@ When diagnosing latency anomalies, packet inspection is only half the battle. Yo
 </Define>
 
 <Define term="uprobe and uretprobe">
-User-space probes that attach directly to symbol offsets inside compiled executable binaries (including Go application binaries) without recompiling or restarting the target service.
+User-space probes that attach directly to symbol offsets inside compiled executable binaries (including Go application binaries) without recompiling or restarting the target service. One Go-specific caveat: `uretprobe` patches a return trampoline onto the stack, which can crash a Go process if the runtime copies and grows that goroutine's stack before the function returns — for Go binaries, prefer entry `uprobe`s or explicit probes on return instructions instead of `uretprobe`.
 </Define>
 
-```
-  Go Application (User Space)              Linux Kernel
-┌───────────────────────────────┐        ┌───────────────────────────────┐
-│ Meridian Wire Settlement      │        │ sys_enter_write / tcp_sendmsg │
-│                               │        │                               │
-│  [uprobe: ProcessSettlement]  │        │  [kprobe: tcp_sendmsg]        │
-│        │                      │        │        │                      │
-│        ▼ Record Start Time    │        │        ▼ Store Start TS       │
-│  (Business Logic Work)        │        │  (Kernel Socket Buffer Work)  │
-│        │                      │        │        │                      │
-│        ▼                      │        │        ▼                      │
-│  [uretprobe: Measure Latency] │        │  [kretprobe: Calculate Delta] │
-│        │                      │        │        │                      │
-└────────┼──────────────────────┘        └────────┼──────────────────────┘
-         │                                        │
-         └───────────────┬────────────────────────┘
-                         │ Submit event
-                         ▼
-             ┌───────────────────────┐
-             │ BPF Ring Buffer       │
-             └───────────────────────┘
-```
+<ExecTimeline
+  title="One settlement measured from both sides of the kernel boundary"
+  lanes={[
+    { id: "uprobe", label: "uprobe in Go" },
+    { id: "kprobe", label: "kprobe pair" },
+    { id: "ring", label: "BPF ring buffer" },
+    { id: "reader", label: "Go reader" }
+  ]}
+  steps={[
+    { lane: "uprobe", label: "Record start time", note: "A uprobe on the Go settlement function stores a start timestamp, so the business-logic leg is measured even though the user-space APM only sees its own spans.", kind: "recv" },
+    { lane: "kprobe", label: "tcp_sendmsg entry", note: "The kprobe stores its own start timestamp, keyed by PID+TID, in a BPF hash map before the socket write runs.", kind: "recv" },
+    { lane: "kprobe", label: "Kernel work runs", note: "The socket-buffer work happens entirely inside the kernel — the time a user-space timer cannot see.", kind: "run" },
+    { lane: "kprobe", label: "kretprobe computes delta", note: "The return probe looks up the stored timestamp and calculates the elapsed nanoseconds for the call.", kind: "run" },
+    { lane: "ring", label: "Event submitted", note: "The probe submits a variable-length record with bpf_ringbuf_submit — no locks, no per-CPU fragmentation.", kind: "send" },
+    { lane: "reader", label: "Streamed into Go", note: "The Go ringbuf.Reader consumes events in order and feeds the observability engine.", kind: "done" }
+  ]}
+  caption="A uprobe for the Go function, a kprobe/kretprobe pair for the socket call, and one ordered ring buffer delivering both into Go."
+/>
 
 ### Tracing Kernel TCP Latency with Kprobes
 
@@ -578,7 +621,7 @@ Consider tracing `tcp_sendmsg` in the kernel to measure how long socket writes b
 struct {
     __uint(type, BPF_MAP_TYPE_HASH);
     __uint(max_entries, 10240);
-    __type(key, __u64); // PID + TGID
+    __type(key, __u64); // (tgid << 32) | pid (user-space PID + TID)
     __type(value, __u64); // Timestamp (nanoseconds)
 } start_times SEC(".maps");
 
@@ -616,9 +659,23 @@ int BPF_KRETPROBE(trace_tcp_sendmsg_exit) {
   <Gotcha>⚠ Kprobe Symbol Inlining: The Linux kernel compiler frequently inlines small static functions. If a function is inlined, its symbol does not exist in /proc/kallsyms and kprobe attachment will fail. Always verify non-inlined kernel entrypoints!</Gotcha>
 </ConceptGrid>
 
+<QuickCheck
+  question={"A kprobe stores a start timestamp in a BPF hash map and the matching kretprobe reads it back. Why can't the return probe just use a local variable set by the entry probe?"}
+  options={[
+    "Each probe fires as a separate program invocation with its own tiny stack — the map is the only state that survives from entry to return",
+    "BPF programs are forbidden from declaring local variables",
+    "Local variables are erased by the JIT compiler on return",
+    "The verifier requires all time measurements to go through a map"
+  ]}
+  answer={0}
+  explain="Entry and return are two separate executions of a BPF program, each with its own 512-byte stack that disappears when the invocation ends. To compute an elapsed time across them, the entry probe must persist the timestamp somewhere outside the program — typically a hash map keyed by PID+TID so concurrent callers don't collide — and the return probe looks it up."
+/>
+
 ---
 
 ## BPF Ring Buffer: Streaming to Go
+
+*Stop 5 of 6.*
 
 In legacy eBPF programs, streaming data to user space required `BPF_MAP_TYPE_PERF_EVENT_ARRAY`. That approach allocated per-CPU buffers, leading to memory fragmentation, wasted RAM on high-core servers, and out-of-order event delivery.
 
@@ -663,11 +720,7 @@ import (
 	"context"
 	"encoding/binary"
 	"errors"
-	"fmt"
 	"log"
-	"os"
-	"os/signal"
-	"syscall"
 	"time"
 
 	"github.com/cilium/ebpf/ringbuf"
@@ -683,16 +736,18 @@ type WireTransferTelemetry struct {
 }
 
 func StreamTelemetry(ctx context.Context, rd *ringbuf.Reader) error {
-	for {
-		select {
-		case <-ctx.Done():
-			return ctx.Err()
-		default:
-		}
+	go func() {
+		<-ctx.Done()
+		_ = rd.Close()
+	}()
 
+	for {
 		record, err := rd.Read()
 		if err != nil {
 			if errors.Is(err, ringbuf.ErrClosed) {
+				if ctx.Err() != nil {
+					return ctx.Err()
+				}
 				return nil
 			}
 			log.Printf("ringbuf read error: %v", err)
@@ -714,9 +769,23 @@ func StreamTelemetry(ctx context.Context, rd *ringbuf.Reader) error {
 }
 ```
 
+<QuickCheck
+  question={"What does the BPF ring buffer give you that the older BPF_MAP_TYPE_PERF_EVENT_ARRAY approach did not?"}
+  options={[
+    "One lockless shared ring, mapped into user space, that preserves event order without per-CPU buffers",
+    "Automatic encryption of events inside the kernel",
+    "Exemption from the in-kernel verifier for the producer program",
+    "Automatic conversion of event records into JSON"
+  ]}
+  answer={0}
+  explain="The perf event array allocates a separate buffer per CPU, which fragments memory, wastes RAM on high-core servers, and can deliver events out of order. The ring buffer is a single multi-producer, single-consumer circular queue in kernel memory mapped directly into user space with mmap(): records are submitted in order, read in order, and can be variable length."
+/>
+
 ---
 
 ## A Production Observability Engine
+
+*Stop 6 of 6.*
 
 Let's assemble a complete, production-grade observability engine in Go. This architecture:
 1. Manages kernel lifecycle with `cilium/ebpf`.
@@ -728,11 +797,11 @@ Let's assemble a complete, production-grade observability engine in Go. This arc
 <CodeWalk
   title="An in-memory model of the map and ring-buffer pipeline"
   steps={[
-    {"lines": "16-31", "note": "A simulation, since eBPF needs Linux. A mutex-guarded map stands in for the BPF hash map, a buffered channel for the ring buffer, and atomic counters count drops, events and slow settlements.", "pose": "run"},
-    {"lines": "33-45", "note": "BlockIP is the user-space half of the map: parse the address, convert it to a big-endian uint32 key, and store it. In the real program this is a map Update through the cilium/ebpf library.", "pose": "guard", "role": "guard"},
-    {"lines": "47-58", "note": "The simulated XDP hook looks the source up first. A blocked address is counted and dropped, and no event is produced.", "beat": "problem", "pose": "blocked"},
-    {"lines": "60-76", "note": "A passed packet becomes a fixed 40-byte record: timestamp, transfer ID, amount, duration, source IP and status, at fixed offsets. If the ring is full the event is dropped instead of blocking, the same backpressure choice the real ring buffer makes.", "pose": "run"},
-    {"lines": "78-103", "note": "The consumer runs in user space. It decodes each record from the same offsets, and any transfer over 10 ms is counted and printed as a latency spike. The layout must match on both sides byte for byte.", "beat": "solution", "pose": "happy", "state": "ok"}
+    {"lines": "13-28", "note": "A simulation, since eBPF needs Linux. A mutex-guarded map stands in for the BPF hash map, a buffered channel for the ring buffer, and atomic counters count drops, events and slow settlements.", "pose": "run"},
+    {"lines": "30-42", "note": "BlockIP is the user-space half of the map: parse the address, decode its four network-order bytes into a host-order uint32 key matching bpf_ntohl(ip->saddr), and store it. In the real program this is a map Update through cilium/ebpf.", "pose": "guard", "role": "guard"},
+    {"lines": "44-55", "note": "The simulated XDP hook looks the source up first. A blocked address is counted and dropped, and no event is produced.", "beat": "problem", "pose": "blocked"},
+    {"lines": "57-73", "note": "A passed packet becomes a fixed 40-byte record: timestamp, transfer ID, amount, duration, source IP and status, at fixed offsets. If the ring is full the event is dropped instead of blocking, the same backpressure choice the real ring buffer makes.", "pose": "run"},
+    {"lines": "75-100", "note": "The consumer runs in user space. It decodes each record from the same offsets, and any transfer over 10 ms is counted and printed as a latency spike. The layout must match on both sides byte for byte.", "beat": "solution", "pose": "happy", "state": "ok"}
   ]}
   caption="The contract between kernel and Go is a byte layout. Get an offset wrong and every field after it is wrong."
 >
@@ -745,11 +814,8 @@ import (
 	"encoding/binary"
 	"fmt"
 	"net"
-	"os"
-	"os/signal"
 	"sync"
 	"sync/atomic"
-	"syscall"
 	"time"
 )
 
@@ -851,7 +917,7 @@ func (oe *ObservabilityEngine) ConsumeTelemetry(ctx context.Context) {
 
 <Exercise n={1} title="BPF Map Key & Endianness Serialization" level="easy">
 
-Write a Go helper function `EncodeIPFilterKey(ipStr string) (uint32, error)` that parses an IPv4 string and returns the 32-bit integer in big-endian network byte order, as required by the Linux kernel BPF hash map key.
+Write a Go helper function `EncodeIPFilterKey(ipStr string) (uint32, error)` that parses an IPv4 string and decodes its four network-order bytes into a host-order `uint32` key matching `bpf_ntohl(ip->saddr)` in `probe.c`.
 
 <Solution>
 
@@ -865,8 +931,8 @@ import (
 	"net"
 )
 
-// EncodeIPFilterKey converts an IPv4 address string into a big-endian uint32
-// suitable for BPF map lookups matching kernel struct iphdr.saddr.
+// EncodeIPFilterKey converts an IPv4 address string into a host-order uint32
+// key matching bpf_ntohl(ip->saddr) in probe.c.
 func EncodeIPFilterKey(ipStr string) (uint32, error) {
 	parsed := net.ParseIP(ipStr)
 	if parsed == nil {
@@ -888,7 +954,7 @@ func main() {
 }
 ```
 
-The Linux kernel networking stack represents all IP addresses in network byte order (Big Endian). Using `binary.BigEndian.Uint32` guarantees that a Go user-space map update matches what the in-kernel `iphdr->saddr` field evaluates during packet filtering.
+`binary.BigEndian.Uint32(ipv4)` interprets the four wire-order bytes (`192, 168, 1, 1`) as the numeric value `0xC0A80101`. Because `cilium/ebpf` marshals a Go `uint32` map key in host byte order (`binary.NativeEndian`), it matches `bpf_ntohl(ip->saddr)` on both little-endian (x86_64/ARM64) and big-endian hosts. If a BPF program instead uses raw network-order `ip->saddr` as the map key without calling `bpf_ntohl`, Go must pass a `[4]byte` (such as `netip.Addr.As4()`) or `binary.NativeEndian.Uint32(ipv4)` so the four bytes aren't reversed on little-endian CPUs.
 
 </Solution>
 
@@ -1088,11 +1154,15 @@ import (
 
 // Log2Histogram implements a lock-free power-of-two histogram accumulator
 type Log2Histogram struct {
-	// Buckets 0..63 representing [2^i, 2^(i+1)) microseconds
+	// Bucket 0 = 0 us; buckets 1..63 = [2^(i-1), 2^i - 1] microseconds
 	buckets [64]atomic.Uint64
 }
 
 func (h *Log2Histogram) RecordLatency(dur time.Duration) {
+	if dur <= 0 {
+		h.buckets[0].Add(1)
+		return
+	}
 	us := uint64(dur.Microseconds())
 	if us == 0 {
 		h.buckets[0].Add(1)
@@ -1115,7 +1185,7 @@ func (h *Log2Histogram) PrintHistogram() {
 		}
 		var low, high uint64
 		if i == 0 {
-			low, high = 0, 1
+			low, high = 0, 0
 		} else {
 			low = 1 << (i - 1)
 			high = (1 << i) - 1
@@ -1142,7 +1212,7 @@ func main() {
 }
 ```
 
-In-kernel BPF maps like `BPF_MAP_TYPE_ARRAY` use `bpf_log2l()` to index histogram buckets in constant time O(1). In Go, `bits.LeadingZeros64` compiles directly to the single-cycle x86 `BSR` / `LZCNT` instruction.
+In-kernel BPF histogram programs (such as BCC and `libbpf-tools` tracers) compute a log2 bucket index in constant time O(1) using a small helper like `bpf_log2l()` and increment the corresponding slot in a `BPF_MAP_TYPE_ARRAY` or per-CPU array map. In Go, `bits.LeadingZeros64` maps to the CPU's leading-zero-count instruction (`LZCNT`/`BSR`) instead of a loop.
 
 </Solution>
 
@@ -1150,28 +1220,28 @@ In-kernel BPF maps like `BPF_MAP_TYPE_ARRAY` use `bpf_log2l()` to index histogra
 
 ---
 
-## Recap
-
-- **eBPF** executes sandboxed, JIT-compiled bytecode directly inside the Linux kernel in response to system events, avoiding user-space context switches.
-- The **in-kernel verifier** guarantees safety by statically checking every branch, ensuring bounds checks on all packet pointers, and preventing unbounded loops.
-- **`bpf2go`** and `cilium/ebpf` compile C source to BPF bytecode and generate type-safe pure-Go loaders without requiring CGO or external runtime tools.
-- **XDP** hooks into the NIC driver receive ring to filter or drop hostile traffic at wire speed before the kernel allocates `sk_buff` structs.
-- **Kprobes and Uprobes** intercept kernel and user-space function entry/return points to measure latency and trace production behavior non-invasively.
-- The **BPF Ring Buffer** maps memory directly into user space for lockless, high-throughput, ordered event streaming into Go applications.
-
----
+<Recap>
+- **Kernel-Level Observability**: eBPF runs sandboxed, JIT-compiled bytecode directly inside the Linux kernel, giving microsecond-level telemetry, and XDP programs that decide a packet's fate in the NIC driver, with no switch to user space.
+- **The BPF Verifier**: Enforces strict invariants before loading: no unbounded loops, mandatory pointer boundary checks, bounded stack frames (512 bytes), and type safety.
+- **Probes**: `kprobes`/`kretprobes` attach dynamically to kernel functions; `uprobes` attach to Go user-space function symbols; `tracepoints` attach to stable static kernel hooks.
+- **Lockless Ring Buffer**: `BPF_MAP_TYPE_RINGBUF` maps memory via `mmap()`, delivering ordered, variable-length event records directly to Go user space without per-CPU memory fragmentation.
+- **Pure Go Tooling**: `cilium/ebpf` and `bpf2go` compile, bundle, and load BPF programs into the kernel without runtime CGO dependencies.
+</Recap>
 
 <Lab
-  title="The Wire Telemetry Desync Hunt"
+  title="The Wire Telemetry Byte-Order Hunt"
   archetype="fix-it"
   difficulty="hard"
+  points={95}
   verify="self-check"
   expect="ALL CHECKS PASS"
+  objective="Meridian's kernel telemetry decoder is unpacking corrupted settlement records: the probe writes a 48-byte kernel C struct whose IP fields are in network byte order (big-endian), but the decoder reads them as little-endian. Fix DecodeKernelTelemetry so both IP addresses decode correctly. The offsets and the other fields are already right — do not move them."
   hints={[
-    "Inspect the byte offsets in DecodeKernelRecord. The kernel struct has 8-byte alignment rules: uint64 fields must sit on 8-byte multiples.",
-    "Notice the IP address endianness: network packet headers store IP addresses in Big Endian (binary.BigEndian), not Little Endian.",
-    "Check the Duration calculation: the kernel measures time in nanoseconds. Ensure your Duration conversion multiplies or casts to time.Duration correctly."
+    "The timestamp, transfer ID, amount and duration at offsets 0..32 already decode correctly. Focus on the two 32-bit IP fields at bytes 32..40.",
+    "IP addresses on the wire are big-endian network order. The decoder currently reads both with binary.LittleEndian.Uint32; switch those reads to binary.BigEndian.Uint32.",
+    "Keep the binary.BigEndian.PutUint32 calls that build the net.IP values. After the two reads are fixed, the test vector should print 192.168.10.5 -> 10.0.0.1."
   ]}
+  verifier="Self-check: main packs one 48-byte kernel record with known values, decodes it, and compares every field. It prints ALL CHECKS PASS only when both IP addresses are read in network byte order and the other fields still decode correctly."
   flag="GO{ebpf_ringbuf_alignment_and_varint_offset}"
   starter={`package main
 
@@ -1206,22 +1276,21 @@ type DecodedTelemetry struct {
 	Status      uint32
 }
 
-// BUGGY IMPLEMENTATION: Has offset misalignment and endianness bugs.
+// BUGGY IMPLEMENTATION: Has an endianness bug when reading network-order IPs.
 // Fix this function so it correctly unpacks the 48-byte kernel event.
 func DecodeKernelTelemetry(raw []byte) (*DecodedTelemetry, error) {
 	if len(raw) < 48 {
 		return nil, errors.New("raw slice too small")
 	}
 
-	// BUG 1: Timestamp reading wrong offset
+	// The 64-bit fields all sit on their correct 8-byte offsets.
 	ts := binary.LittleEndian.Uint64(raw[0:8])
-	
-	// BUG 2: Offset errors on transfer ID and amount
+
 	transferID := binary.LittleEndian.Uint64(raw[8:16])
 	amount := binary.LittleEndian.Uint64(raw[16:24])
 	durNs := binary.LittleEndian.Uint64(raw[24:32])
 
-	// BUG 3: Endianness bug: IP addresses in network packets are BigEndian!
+	// BUG: endianness. IP addresses in network packets are big-endian!
 	srcRaw := binary.LittleEndian.Uint32(raw[32:36])
 	dstRaw := binary.LittleEndian.Uint32(raw[36:40])
 
@@ -1279,37 +1348,37 @@ func main() {
 
 	decoded, err := DecodeKernelTelemetry(sample)
 	if err != nil {
-		fmt.Printf("FAIL: unexpected decode error: %v\n", err)
+		fmt.Printf("FAIL: unexpected decode error: %v\\n", err)
 		return
 	}
 
 	ok := true
 	if decoded.TransferID != 99001122 {
-		fmt.Printf("FAIL: TransferID = %d, want 99001122\n", decoded.TransferID)
+		fmt.Printf("FAIL: TransferID = %d, want 99001122\\n", decoded.TransferID)
 		ok = false
 	}
 	if decoded.AmountCents != 1499500 {
-		fmt.Printf("FAIL: AmountCents = %d, want 1499500\n", decoded.AmountCents)
+		fmt.Printf("FAIL: AmountCents = %d, want 1499500\\n", decoded.AmountCents)
 		ok = false
 	}
 	if decoded.Duration != 4200*time.Microsecond {
-		fmt.Printf("FAIL: Duration = %v, want 4.2ms\n", decoded.Duration)
+		fmt.Printf("FAIL: Duration = %v, want 4.2ms\\n", decoded.Duration)
 		ok = false
 	}
 	if decoded.SourceIP.String() != "192.168.10.5" {
-		fmt.Printf("FAIL: SourceIP = %s, want 192.168.10.5\n", decoded.SourceIP.String())
+		fmt.Printf("FAIL: SourceIP = %s, want 192.168.10.5\\n", decoded.SourceIP.String())
 		ok = false
 	}
 	if decoded.DestIP.String() != "10.0.0.1" {
-		fmt.Printf("FAIL: DestIP = %s, want 10.0.0.1\n", decoded.DestIP.String())
+		fmt.Printf("FAIL: DestIP = %s, want 10.0.0.1\\n", decoded.DestIP.String())
 		ok = false
 	}
 	if decoded.PID != 12345 {
-		fmt.Printf("FAIL: PID = %d, want 12345\n", decoded.PID)
+		fmt.Printf("FAIL: PID = %d, want 12345\\n", decoded.PID)
 		ok = false
 	}
 	if decoded.Status != 1 {
-		fmt.Printf("FAIL: Status = %d, want 1\n", decoded.Status)
+		fmt.Printf("FAIL: Status = %d, want 1\\n", decoded.Status)
 		ok = false
 	}
 
@@ -1320,17 +1389,9 @@ func main() {
 }`}
 >
 
-Meridian's telemetry engine is receiving corrupted settlement metrics from the in-kernel probe. Fix the endianness unpacker for network IP addresses and ensure exact alignment matches the 48-byte kernel C struct layout. When the decoded struct matches the test vector, `ALL CHECKS PASS` will print and unlock the flag.
+Meridian's telemetry engine is receiving corrupted settlement metrics from the in-kernel probe. The 48-byte alignment and every offset are already correct; the two network IP fields are read in the wrong byte order. Fix those reads, and when the decoded struct matches the test vector, `ALL CHECKS PASS` will print and unlock the flag.
 
 </Lab>
-
-<Recap>
-- **Kernel-Level Observability**: eBPF runs sandboxed, JIT-compiled bytecode directly inside the Linux kernel, giving microsecond-level telemetry, and XDP programs that decide a packet's fate in the NIC driver, with no switch to user space.
-- **The BPF Verifier**: Enforces strict invariants before loading: no unbounded loops, mandatory pointer boundary checks, bounded stack frames (512 bytes), and type safety.
-- **Probes**: `kprobes`/`kretprobes` attach dynamically to kernel functions; `uprobes` attach to Go user-space function symbols; `tracepoints` attach to stable static kernel hooks.
-- **Lockless Ring Buffer**: `BPF_MAP_TYPE_RINGBUF` maps memory via `mmap()`, delivering ordered, variable-length event records directly to Go user space without per-CPU memory fragmentation.
-- **Pure Go Tooling**: `cilium/ebpf` and `bpf2go` compile, bundle, and load BPF programs into the kernel without runtime CGO dependencies.
-</Recap>
 
 <Scoreboard
   streak={9}

@@ -26,3 +26,12 @@ Summary: Frequency-map / set / grouping / two-sum-family complexities are all de
 ## Tally
 WRONG: 0 · OUTDATED: 0 · UNVERIFIABLE: 0 · IMPRECISE/scoping: 3 (#4 `[26]int` lowercase-only assumption in runnable code; #5/#6 pedantic nuances, both ultimately correct) · CORRECT: ~25 spot-checked + all 6 flagged rows resolve CORRECT-with-nuance.
 Worst finding: #4 — the `[26]int` frequency-array code panics on any non-lowercase-ASCII byte (`s[i]-'a'` out of range), and the prose's hedge ("26 or 128") isn't reflected in the runnable snippets. It's a robustness/scoping gap, not a complexity or internals error; all stated complexities and all map-internals claims are correct. Frontmatter unchanged: yes (report-only).
+
+## Proofread pass updates (Go 1.27.4)
+
+| Claim | Verdict | Source / Verification |
+|---|---|---|
+| Pairwise comparisons for 1M items claimed "a trillion" next to `n(n-1)/2 = 15` for 6 items | Inaccurate (fixed) | `10^6 * (10^6 - 1) / 2 ≈ 5 × 10^11` (half a trillion). Fixed in `<Scene>` and Stop 4. |
+| Previous audit #4: `[26]int` snippets assume lowercase ASCII `'a'`–`'z'` | Clarified | Added explicit scope note for lowercase ASCII `'a'`–`'z'` vs `map[rune]int` for Unicode. |
+| Exercise 4 prompt said "Use two frequency maps" while hint and solution use one (`abFreq`) | Inconsistent (fixed) | Updated prompt to "Use a frequency map to reach O(n²)." |
+| `<Lab>` ("O(n) or bust") starter fails all checks; fixed solution prints `ALL CHECKS PASS` | True | Verified on `go1.27.4`. |

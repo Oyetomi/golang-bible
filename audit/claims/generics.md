@@ -1,6 +1,26 @@
 # Accuracy audit — part-1/05-generics
 
-Tier-1 chapter (generics implementation). Report-only; no edits applied to the content file.
+## Proofread pass updates (2026-12-25)
+
+| Claim / check | Verdict | Source / verification | Status |
+|---|---|---|---|
+| GC-shape grouping rule (`same underlying type OR all *T pointer types`; `int` & `Cents` share `go.shape.int`, `*User` & `*Account` share `go.shape.*uint8`, `int64`/maps/chans/funcs/slices/interfaces each get own shape) | Accurate | Rebuilt `Keep[T]` with all 14 types on Go 1.27.4 (`go build && go tool nm`) — reproduced all 12 `go.shape.*` symbols verbatim | ALREADY FIXED |
+| `comparable` definition (basic types incl. floats/complex, pointers, channels, arrays/structs of comparable types; since Go 1.20 interfaces satisfy `comparable` though not strictly comparable) | Accurate | Go 1.27.4 `/usr/local/go/doc/go_spec.html` ("Comparison operators", "Predeclared interface `comparable`") | FIXED |
+| `min`/`max` builtins (Go 1.21) accept "one or more arguments" (not "any number") | Accurate | Go 1.27.4 `go_spec.html` ("Min and max": "There must be at least one argument [Go 1.21]") | FIXED |
+| `constraints.Integer` includes `~uintptr`; `constraints` package still absent from stdlib in Go 1.27 | Accurate | Verified `/usr/local/go/src/constraints` absent on Go 1.27.4; `cmp.Ordered` checked in `/usr/local/go/src/cmp/cmp.go` | FIXED |
+| `~` operator definition: replaced "without requiring unsafe casts" with "without requiring manual conversions or copying slices" | Accurate | Go uses conversions (not casts) and `~` avoids per-value conversions or copying `[]Cents` to `[]int` | FIXED |
+| Type unification walks parameter types and type-parameter constraints (not call-site return usage); `Convert[To, From ~int \| ~float64](v From) To` with `Convert[int](42.9)` | Accurate | Go 1.27.4 `go_spec.html` ("Type inference") + compiled/ran `Convert[int](42.9)` → `42`; fixed `Map(txns, f)` ELI5 parameter name `T` → `S` and `Zero()` Case 1 example | FIXED |
+| Go 1.27 assignment-context function type inference (composite literals, return statements, channel sends) | Accurate | Go 1.27.4 `go_spec.html` ("Go 1.27: Function type inference applies in all assignment contexts involving functions") + compiled/ran all three contexts on Go 1.27.4 | FIXED |
+| Go 1.27 generic methods on concrete types (`func (s *Stack[T]) Map[R any](f func(T) R) Stack[R]`); interface methods cannot declare type parameters and generic methods cannot satisfy interface methods | Accurate | Go 1.27.4 `go_spec.html` ("Method declarations", "Interface types") + tested on Go 1.27.4 (`rc=0` for `Stack[T].Map[R]`; `-lang=go1.26` rejected with `generic method requires go1.27 or later`; interface method/satisfaction rejected) | FIXED |
+| Go 1.26 self-referential interface constraint (`type Adder[A Adder[A]] interface { Add(A) A }`) vs Go 1.18 `func Sum[T Adder[T]]` | Accurate | Tested `Sum[T Adder[T]]` with `go 1.21` (`rc=0`), `Adder[Amount]` with `go 1.26` (`rc=0`), and `var _ Adder[int]` on Go 1.27.4 (`int does not satisfy Adder[int] (missing method Add)`) | Verified |
+| `interface{ ~int; String() string }` valid constraint vs `var x interface{ ~int \| ~string }` compile error | Accurate | Tested both on Go 1.27.4 (`rc=0` for constraint; exact compile error for var type) | Verified |
+| `cmp.Or` pinned to Go 1.22; `cmp.Compare` referenced with `slices.BinarySearchFunc` (not `slices.BinarySearch`); `maps.Keys`/`maps.Values` pinned to Go 1.23 returning `iter.Seq` | Accurate | `go doc cmp`, `go doc slices.BinarySearchFunc`, `go doc maps.Keys`, `go doc maps.Values` on Go 1.27.4 | FIXED |
+| `slices` table intro ("Key functions on `[]Transaction`") contradicted `slices.Sort`/`slices.BinarySearch` requiring `cmp.Ordered`; Playground #12 comment implied `maps.Keys` itself is ordered | Fixed | Changed intro to "Key functions in `slices`" and clarified `slices.Sorted(maps.Keys(...))` produces reproducible order | FIXED |
+| Generics vs Interfaces `<BeforeAfter>` (`Service[R Repository]` vs `Service{repo Repository}`); boxing wording ("no boxing for concrete types", "two-word interface header"); `Set` comment ("zero bytes per value") | Accurate | Verified against Go 1.27 semantics; removes misleading `Repository[T]` comparison | FIXED |
+| Exercise 1 (`273.15` K is freezing point, clamped up from `0` K absolute zero), Exercise 2/3/4/5 prompts & solutions, Lab Hint 3 (`nil` is not pointer-only; fails to compile for unconstrained `V`) | Fixed | Ran all 12 `<GoPlayground>` programs (all expected outputs match), all 5 `<Exercise>` solutions, `<Lab>` starter (fails to compile as intended) + reference solution (`ALL CHECKS PASS`), and verified `<CodeWalk>` line numbers (`11`, `12-16`, `26-27`, `29-30`) | FIXED |
+| 3 `<RuntimeStage>` diagrams resized to `width={500}` (`height={300}` / `{400}`) with non-overlapping zones and chip lengths checked for 390px mobile | Verified | Checked against `components/course/RuntimeStage.tsx` `slot()` math (`step=96`, `cols=4` / `2`) and `course.css` `.rst-value` sizing | FIXED |
+
+Tier-1 chapter (generics implementation). Original pre-fix audit log below:
 
 ## Critical finding (the assigned landmine)
 

@@ -16,13 +16,23 @@ Looks effortless. It is not effortless.
 
 Behind that four-second countdown sits one of the most brutal high-concurrency distributed systems ever assembled. At peak hours in London or New York:
 - Five million active drivers stream GPS coordinates every four seconds over persistent duplex connections. That's over **1,250,000 location pings per second** hitting the edge.
-- If you write those coordinates directly to a relational database with `UPDATE drivers SET lat = ?, lon = ?`, your database locks up, its WAL disks melt, and your latency explodes to thirty seconds.
+- If you write those coordinates directly to a relational database with `UPDATE drivers SET lat = ?, lon = ?`, your database locks up, its Write-Ahead Log (WAL) disks melt, and your latency explodes to thirty seconds.
 - If you query nearby drivers using traditional SQL `WHERE lat BETWEEN ... AND lon BETWEEN ...`, you trigger two orthogonal 1D index scans that intersect millions of candidate rows, stalling your API servers.
 - And if two riders in Times Square click "Request" at the exact same millisecond, your dispatch engine must never, ever double-assign the same driver.
 
-Uber did not solve this by throwing more hardware at a naive CRUD app. They solved it by **fundamentally re-thinking spatial representation and distributed event flows** — and they built the core of it in **Go**.
+Uber did not solve this by throwing more hardware at a naive Create/Read/Update/Delete (CRUD) app. They solved it by **fundamentally re-thinking spatial representation and distributed event flows** — and they built the core of it in **Go**.
 
 In this flagship system design masterclass, we dismantle the architecture from that iconic diagram and reconstruct it from the wire up in Go: the H3 hexagonal spatial index, the 1M+ ping/sec ingestion engine, the batch dispatch matcher, and the fault-tolerant trip state machine. Let's get to work.
+
+Seven stops. If you get lost, come back here:
+
+1. **Scale and the three constraints.** Why one million pings per second cannot touch a relational disk table.
+2. **H3 versus quadtrees.** How spatial indexes turn "find drivers near me" into a cell lookup.
+3. **Location ingestion.** Buffering the ping flood in memory and publishing it downstream.
+4. **The dispatch matcher.** Candidate rings, scoring, and the atomic lease that prevents double-booking.
+5. **Trip state and sagas.** The state machine and the transactional outbox that keeps Kafka in sync.
+6. **The matcher in code.** A runnable in-memory spatial matcher.
+7. **The architecture end-to-end.** How the services, Kafka topics, and databases fit together.
 
 </HeroCard>
 
@@ -30,7 +40,11 @@ In this flagship system design masterclass, we dismantle the architecture from t
 You tap "Request Ride" and a car finds you. Behind that: spatial indexes, a flood of location pings, and a dispatcher that must never give one driver to two riders. Let's design it.
 </Narrator>
 
-<ChapterTabs tabs={["High-Concurrency Geospatial Scale", "Geospatial Indexing: H3 vs Quadtrees", "Location Ingestion: 1M Pings/Sec", "The Dispatch Matcher", "The Trip State Machine & Sagas", "The Architecture End-to-End"]} />
+<ChapterTabs tabs={["High-Concurrency Geospatial Scale", "Geospatial Indexing: H3 vs Quadtrees", "Location Ingestion: 1M Pings/Sec", "The Dispatch Matcher", "The Trip State Machine & Sagas", "Runnable Code: In-Memory Spatial Matcher", "The Architecture End-to-End"]} />
+
+<Callout kind="note" title="What you need first">
+This is a system-design chapter, so it assumes the service boundaries from **Microservices**, the WebSocket push model from **Real-Time Go: WebSocket Hubs & Outbound Webhooks**, and the outbox/Kafka flow from **Event-Driven Architecture & Kafka**. You should also be able to read Go goroutines and `sync.RWMutex`. No prior geospatial or H3 knowledge is assumed.
+</Callout>
 
 <SpacedRecall
   role={"captain"}
@@ -83,6 +97,8 @@ WHERE lat BETWEEN 40.710 AND 40.720
 
 ## High-Concurrency Geospatial Scale
 
+*Stop 1 of 7.*
+
 Look at the high-level architecture diagram. Every request starts on a mobile device and fans out into a mesh of microservices connected by an asynchronous event bus:
 
 <Scene
@@ -132,7 +148,7 @@ When designing a system at this scale, three engineering constraints collide:
 3. **Consistency & Single Assignment**: Two riders requesting a ride in the same neighborhood must **never** be dispatched the same driver. Driver matching requires atomic leasing and state transitions.
 
 <Define term="Spatial Indexing" since="Appendix · Chapter 47">
-A data structure that arranges multidimensional geometric data (points, polygons, lines) so that spatial proximity queries (e.g. "find all points within 1.5 km of coordinate X, Y") execute in $O(\\log N)$ or $O(1)$ time, rather than scanning the entire dataset in $O(N)$.
+A data structure that arranges multidimensional geometric data (points, polygons, lines) so that spatial proximity queries (e.g. "find all points within 1.5 km of coordinate X, Y") execute in O(log N) or O(1) time, rather than scanning the entire dataset in O(N).
 </Define>
 
 ---
@@ -149,6 +165,12 @@ A data structure that arranges multidimensional geometric data (points, polygons
 />
 
 ## Geospatial Indexing: H3 vs Quadtrees
+
+*Stop 2 of 7.*
+
+<Define term="Quadtree">
+A **quadtree** recursively divides a two-dimensional area into four equal squares, so each square holds a bounded number of points. It is a spatial index, but its squares have neighbours at two different distances — edge and corner — which makes a circular radius search uneven.
+</Define>
 
 To understand how Uber solves geospatial search, you must understand why standard solutions failed.
 
@@ -192,10 +214,64 @@ Why hexagons? **Because every neighboring cell of a regular hexagon is equidista
        └─────────┘
 ```
 
-A hexagon has exactly **6 neighbors**, and the distance from its center to every neighbor's center is identical. There are no diagonal corners. This property makes finding all drivers within radius $R$ as simple as computing the **$k$-ring** (concentric rings of hexagons) around the rider's cell.
+<Define term="k-ring">
+The **k-ring** of a hexagon is the set of cells within `k` grid steps of it: the cell itself at `k=0`, then rings of 6, 12, 18, and so on. In H3, `GridDisk(cell, k)` returns the cell plus every hexagon within `k` steps, so `k=1` is 7 cells.
+</Define>
+
+A hexagon has exactly **6 neighbors**, and the distance from its center to every neighbor's center is identical. There are no diagonal corners. This property makes finding all drivers within radius R as simple as computing the **k-ring** (concentric rings of hexagons) around the rider's cell.
+
+Before the query code, watch what the index buys the dispatcher: one rider becomes one cell, the cell's ring supplies the candidates, and only those candidates are ever scored.
+
+<RuntimeStage
+  title="A rider, an H3 cell, a ring of drivers, one match"
+  kicker="dispatch · live"
+  zones={[
+    { id: "rider", label: "Rider app", sub: "pickup 40.7128, -74.0060", x: 16, y: 40, w: 150, h: 140, kind: "plain" },
+    { id: "cell", label: "H3 cell res 8", sub: "one uint64, about 0.74 km²", x: 190, y: 40, w: 150, h: 140, kind: "chan" },
+    { id: "ring", label: "k-ring candidates", sub: "GridDisk(1) = 7 lookups", x: 364, y: 40, w: 180, h: 140, kind: "queue" },
+    { id: "fleet", label: "rest of the fleet", sub: "never looked up", x: 364, y: 220, w: 180, h: 120, kind: "wait" },
+    { id: "score", label: "score by ETA", sub: "within 2 km", x: 568, y: 40, w: 176, h: 110, kind: "plain" },
+    { id: "lease", label: "atomic lease", sub: "available → offered", x: 568, y: 180, w: 176, h: 110, kind: "cpu" },
+    { id: "trip", label: "trip.accepted", sub: "outbox → Kafka", x: 568, y: 320, w: 176, h: 100, kind: "plain" }
+  ]}
+  actors={[
+    { id: "req", label: "ride request", kind: "value" },
+    { id: "d4", label: "d4 · 2 min", role: "pilot" },
+    { id: "d10", label: "d10 · 3 min", role: "pilot" },
+    { id: "d16", label: "d16 · 4 min", role: "pilot" },
+    { id: "far", label: "d9 · 9 min", role: "pilot" }
+  ]}
+  events={[
+    { at: 0, id: "d4", to: "fleet", state: "parked" },
+    { at: 0, id: "d10", to: "fleet", state: "parked" },
+    { at: 0, id: "d16", to: "fleet", state: "parked" },
+    { at: 0, id: "far", to: "fleet", state: "parked" },
+    { at: 0, id: "req", to: "rider", note: "A rider taps Request Ride while sixteen drivers are online, and scanning every driver per request is the slow path until the pickup has an address.", clock: "t = 0 ms", beat: "problem", hot: ["rider", "fleet"] },
+    { at: 1.2, id: "req", to: "cell", note: "LatLngToCell maps the pickup to one resolution-8 cell of about 0.74 km², so the search uses integer cell IDs, not coordinates.", clock: "t = 0.3 ms", hot: ["cell"] },
+    { at: 2.4, id: "d4", to: "ring", state: "runnable", note: "GridDisk(1) looks up the pickup cell plus its six neighbours, and three drivers are inside the ring while the far driver is never fetched.", clock: "t = 1.1 ms", hot: ["ring"] },
+    { at: 2.4, id: "d10", to: "ring", state: "runnable" },
+    { at: 2.4, id: "d16", to: "ring", state: "runnable" },
+    { at: 3.6, id: "d4", to: "score", state: "running", note: "Only the ring's drivers are scored by road ETA, and d4 is nearest at about two minutes.", clock: "t = 2.8 ms", hot: ["score"] },
+    { at: 4.8, id: "d4", to: "lease", state: "running", note: "An atomic compare-and-set flips d4 from available to offered, so a second rider cannot be handed the same driver.", clock: "t = 4.1 ms", hot: ["lease"] },
+    { at: 6.0, id: "d4", to: "trip", state: "done", carry: "trip.accepted", note: "The lease writes the trip and its outbox row together, and Kafka carries trip.accepted to the ride, payment and notification services.", clock: "t = 5.2 ms", beat: "solution", hot: ["trip"] }
+  ]}
+  caption="The cell turns proximity into a key lookup: a handful of cell reads produce the only candidates the matcher ever scores, and one atomic lease hands out exactly one driver."
+/>
+
+<QuickCheck
+  question={"Why does a regular hexagon beat a square grid for circular radius searches?"}
+  options={[
+    "Hexagons store longitude and latitude in fewer bits than squares",
+    "All 6 neighbours of a hexagon sit at the same centre-to-centre distance; a square's diagonal neighbours are √2 ≈ 1.414× further away, so 'adjacent' means two different distances",
+    "Hexagons eliminate the need for cell resolution tuning",
+    "Squares cannot be subdivided hierarchically"
+  ]}
+  answer={1}
+  explain={"Uniform neighbour distance means a k-ring covers a circle evenly and radius checks need no diagonal correction. Square grids carry two neighbour distances (edge and corner), which distorts any circular search built on the grid."}
+/>
 
 <Define term="H3 Index" since="Appendix · Chapter 47">
-A 64-bit unsigned integer (`uint64`) that uniquely identifies any hexagonal cell on Earth at one of 16 hierarchical resolutions (from Resolution 0, cells of about 4.1 million km², down to Resolution 15, cells of about 1 m²).
+A 64-bit unsigned integer (`uint64`) that uniquely identifies any hexagonal cell on Earth at one of 16 hierarchical resolutions (from Resolution 0, cells of about 4.36 million km², down to Resolution 15, cells of about 1 m²).
 </Define>
 
 ### The Structure of a 64-bit H3 Index
@@ -213,17 +289,31 @@ An H3 index is not a string; it is a packed **64-bit unsigned integer** (`uint64
 Real values from `h3-go` v4.5.0 for a point in San Francisco: the resolution-8 cell is `08828308281fffff`, whose top nibbles are mode 1 (a cell) and resolution 8; unused child digits are filled with all ones, which is why resolution 0 prints as `08029fffffffffff`.
 
 Because an H3 cell is a 64-bit integer:
-1. **$O(1)$ Hash Map Lookups**: In Go, `map[uint64]*Cell` uses standard fast integer hashing.
+1. **O(1) Hash Map Lookups**: In Go, `map[uint64]*Cell` uses standard fast integer hashing.
 2. **Zero Allocation**: No strings or heap allocations when passing coordinates between goroutines.
 3. **Hierarchical Zooming**: To find the parent cell at a coarser resolution, you simply bit-shift and mask.
+
+<QuickCheck
+  question={"At 1M driver pings per second, why does the ingestion path prefer map[uint64]*Cell over a map keyed by geohash strings like 'dr5reg'?"}
+  options={[
+    "Go maps cannot use strings as keys",
+    "Integer keys hash faster than variable-length strings, nothing is formatted or parsed on the hot path, and the same uint64 carries resolution and hierarchy for zooming",
+    "uint64 keys are required for Kafka serialization",
+    "String-keyed maps are not safe for concurrent readers"
+  ]}
+  answer={1}
+  explain={"Every ping becomes one 64-bit integer: cheaper hashing, no per-lookup allocation, and bit-shifting the index yields parent cells for coarser aggregation — all on the write path that never touches disk."}
+/>
 
 ---
 
 ## Location Ingestion: 1M Pings/Sec
 
+*Stop 3 of 7.*
+
 Now let's build the **Location Ingestion Service**.
 
-When 1,000,000 drivers send updates every 4 seconds, the location service receives **250,000 to 1,250,000 pings per second**.
+When 1,000,000 drivers send updates every 4 seconds, the location service receives **250,000 pings per second**. With five million drivers online, the same four-second cadence produces 1,250,000 pings per second.
 
 ### Decoupling Ingestion from Storage
 
@@ -241,18 +331,41 @@ The golden rule of high-throughput systems: **Never let the hot write path touch
         └─▶ 3. Emit to Kafka Partition (keyed by city_id or H3 parent cell)
                 │
                 ▼
-        [Downstream Consumers] (Trip tracking, fraud, analytics, ETA history)
+        [Downstream Consumers] (Trip tracking, fraud, analytics, estimated time of arrival / ETA history)
 ```
 
 ---
 
 ## The Dispatch Matcher
 
+*Stop 4 of 7.*
+
 The **Dispatch Matcher** is the heart of Uber. Its job is simple: **Given a rider's pickup location, find the best available driver and assign the trip in `< 5ms`.**
 
 Here is the search on a map. Each hexagon is an H3 cell; the dark one is the rider's pickup. Step through it and watch which drivers are ever looked at:
 
 <AlgoTrace title={"Dispatch: a pickup cell, a ring of neighbours, then pick the closest driver"} code={"func candidates(pickup h3.Cell, k int, online map[h3.Cell][]Driver) []Driver {\n\tvar out []Driver\n\tfor _, cell := range pickup.GridDisk(k) { // the cell and every cell within k steps\n\t\tout = append(out, online[cell]...)\n\t}\n\treturn out\n}\n\nfunc dispatch(pickup h3.Cell, online map[h3.Cell][]Driver) (Driver, bool) {\n\tfor k := 1; k <= 3; k++ { // widen the search only if the ring is empty\n\t\tc := candidates(pickup, k, online)\n\t\tif len(c) > 0 {\n\t\t\treturn best(c, pickup), true // score by ETA, then lease atomically\n\t\t}\n\t}\n\treturn Driver{}, false\n}"} frames={[{"beat": "neutral", "line": 9, "note": "The rider's location has already been converted to one cell (an H3 index). Sixteen drivers are online in this part of the city, each in some cell. Only the cell matters, never raw coordinates.", "views": [{"cells": {"0,0": "ring0"}, "dots": [{"label": "rider", "q": 0, "r": 0, "state": "rider"}, {"label": "d1", "q": -2, "r": 3, "state": "out"}, {"label": "d2", "q": 2, "r": -3, "state": "out"}, {"label": "d3", "q": 3, "r": -4, "state": "out"}, {"label": "d4", "q": 0, "r": -2, "state": "out"}, {"label": "d5", "q": -3, "r": 0, "state": "out"}, {"label": "d6", "q": 3, "r": -3, "state": "out"}, {"label": "d7", "q": -3, "r": 2, "state": "out"}, {"label": "d8", "q": -1, "r": -2, "state": "out"}, {"label": "d9", "q": 3, "r": -1, "state": "out"}, {"label": "d10", "q": -2, "r": 1, "state": "out"}, {"label": "d11", "q": 1, "r": 2, "state": "out"}, {"label": "d12", "q": 4, "r": 0, "state": "out"}, {"label": "d13", "q": -2, "r": 4, "state": "out"}, {"label": "d14", "q": 4, "r": -4, "state": "out"}, {"label": "d15", "q": 0, "r": 3, "state": "out"}, {"label": "d16", "q": 0, "r": 2, "state": "out"}], "k": "hex", "label": "city map (each hexagon is one cell; dark = pickup, shaded = within k=0 steps)", "radius": 4}]}, {"beat": "neutral", "line": 11, "note": "k=1: GridDisk(1) returns the pickup cell and its 6 neighbours, 7 cells. Looking up each cell in the online map finds 0 driver(s). Nothing scans the other drivers.", "vars": {"cells": 7, "found": 0, "k": 1}, "views": [{"cells": {"-1,0": "ring1", "-1,1": "ring1", "0,-1": "ring1", "0,0": "ring0", "0,1": "ring1", "1,-1": "ring1", "1,0": "ring1"}, "dots": [{"label": "rider", "q": 0, "r": 0, "state": "rider"}, {"label": "d1", "q": -2, "r": 3, "state": "out"}, {"label": "d2", "q": 2, "r": -3, "state": "out"}, {"label": "d3", "q": 3, "r": -4, "state": "out"}, {"label": "d4", "q": 0, "r": -2, "state": "out"}, {"label": "d5", "q": -3, "r": 0, "state": "out"}, {"label": "d6", "q": 3, "r": -3, "state": "out"}, {"label": "d7", "q": -3, "r": 2, "state": "out"}, {"label": "d8", "q": -1, "r": -2, "state": "out"}, {"label": "d9", "q": 3, "r": -1, "state": "out"}, {"label": "d10", "q": -2, "r": 1, "state": "out"}, {"label": "d11", "q": 1, "r": 2, "state": "out"}, {"label": "d12", "q": 4, "r": 0, "state": "out"}, {"label": "d13", "q": -2, "r": 4, "state": "out"}, {"label": "d14", "q": 4, "r": -4, "state": "out"}, {"label": "d15", "q": 0, "r": 3, "state": "out"}, {"label": "d16", "q": 0, "r": 2, "state": "out"}], "k": "hex", "label": "city map (each hexagon is one cell; dark = pickup, shaded = within k=1 steps)", "radius": 4}]}, {"beat": "solution", "line": 10, "note": "Widen only when needed. k=2 covers 19 cells (7 + a ring of 12) and finds 3 candidate(s). The cost of a search grows with the cells looked up, not with the number of drivers in the city.", "vars": {"cells": 19, "found": 3, "k": 2}, "views": [{"cells": {"-1,-1": "ring2", "-1,0": "ring1", "-1,1": "ring1", "-1,2": "ring2", "-2,0": "ring2", "-2,1": "ring2", "-2,2": "ring2", "0,-1": "ring1", "0,-2": "ring2", "0,0": "ring0", "0,1": "ring1", "0,2": "ring2", "1,-1": "ring1", "1,-2": "ring2", "1,0": "ring1", "1,1": "ring2", "2,-1": "ring2", "2,-2": "ring2", "2,0": "ring2"}, "dots": [{"label": "rider", "q": 0, "r": 0, "state": "rider"}, {"label": "d1", "q": -2, "r": 3, "state": "out"}, {"label": "d2", "q": 2, "r": -3, "state": "out"}, {"label": "d3", "q": 3, "r": -4, "state": "out"}, {"label": "d4", "q": 0, "r": -2, "state": "cand"}, {"label": "d5", "q": -3, "r": 0, "state": "out"}, {"label": "d6", "q": 3, "r": -3, "state": "out"}, {"label": "d7", "q": -3, "r": 2, "state": "out"}, {"label": "d8", "q": -1, "r": -2, "state": "out"}, {"label": "d9", "q": 3, "r": -1, "state": "out"}, {"label": "d10", "q": -2, "r": 1, "state": "cand"}, {"label": "d11", "q": 1, "r": 2, "state": "out"}, {"label": "d12", "q": 4, "r": 0, "state": "out"}, {"label": "d13", "q": -2, "r": 4, "state": "out"}, {"label": "d14", "q": 4, "r": -4, "state": "out"}, {"label": "d15", "q": 0, "r": 3, "state": "out"}, {"label": "d16", "q": 0, "r": 2, "state": "cand"}], "k": "hex", "label": "city map (each hexagon is one cell; dark = pickup, shaded = within k=2 steps)", "radius": 4}]}, {"beat": "solution", "line": 13, "note": "Score the candidates. The real scorer uses road ETA, rating and heading; here the stand-in is grid distance. Nearest is d4.", "vars": {"best": "d4"}, "views": [{"cells": {"-1,-1": "ring2", "-1,0": "ring1", "-1,1": "ring1", "-1,2": "ring2", "-2,0": "ring2", "-2,1": "ring2", "-2,2": "ring2", "0,-1": "ring1", "0,-2": "ring2", "0,0": "ring0", "0,1": "ring1", "0,2": "ring2", "1,-1": "ring1", "1,-2": "ring2", "1,0": "ring1", "1,1": "ring2", "2,-1": "ring2", "2,-2": "ring2", "2,0": "ring2"}, "dots": [{"label": "rider", "q": 0, "r": 0, "state": "rider"}, {"label": "d1", "q": -2, "r": 3, "state": "out"}, {"label": "d2", "q": 2, "r": -3, "state": "out"}, {"label": "d3", "q": 3, "r": -4, "state": "out"}, {"label": "d4", "q": 0, "r": -2, "state": "cand"}, {"label": "d5", "q": -3, "r": 0, "state": "out"}, {"label": "d6", "q": 3, "r": -3, "state": "out"}, {"label": "d7", "q": -3, "r": 2, "state": "out"}, {"label": "d8", "q": -1, "r": -2, "state": "out"}, {"label": "d9", "q": 3, "r": -1, "state": "out"}, {"label": "d10", "q": -2, "r": 1, "state": "cand"}, {"label": "d11", "q": 1, "r": 2, "state": "out"}, {"label": "d12", "q": 4, "r": 0, "state": "out"}, {"label": "d13", "q": -2, "r": 4, "state": "out"}, {"label": "d14", "q": 4, "r": -4, "state": "out"}, {"label": "d15", "q": 0, "r": 3, "state": "out"}, {"label": "d16", "q": 0, "r": 2, "state": "cand"}], "k": "hex", "label": "city map (each hexagon is one cell; dark = pickup, shaded = within k=2 steps)", "radius": 4}, {"cells": ["d4: 2 step(s)", "d10: 2 step(s)", "d16: 2 step(s)"], "k": "array", "label": "candidates, nearest first", "marks": {"0": "good"}}]}, {"beat": "solution", "line": 13, "note": "d4 is offered the trip with an atomic lease, so no other rider can be matched to the same driver at the same moment. Drivers outside the ring were never even considered.", "vars": {"offered": "d4"}, "views": [{"cells": {"-1,-1": "ring2", "-1,0": "ring1", "-1,1": "ring1", "-1,2": "ring2", "-2,0": "ring2", "-2,1": "ring2", "-2,2": "ring2", "0,-1": "ring1", "0,-2": "ring2", "0,0": "ring0", "0,1": "ring1", "0,2": "ring2", "1,-1": "ring1", "1,-2": "ring2", "1,0": "ring1", "1,1": "ring2", "2,-1": "ring2", "2,-2": "ring2", "2,0": "ring2"}, "dots": [{"label": "rider", "q": 0, "r": 0, "state": "rider"}, {"label": "d1", "q": -2, "r": 3, "state": "out"}, {"label": "d2", "q": 2, "r": -3, "state": "out"}, {"label": "d3", "q": 3, "r": -4, "state": "out"}, {"label": "d4", "q": 0, "r": -2, "state": "good"}, {"label": "d5", "q": -3, "r": 0, "state": "out"}, {"label": "d6", "q": 3, "r": -3, "state": "out"}, {"label": "d7", "q": -3, "r": 2, "state": "out"}, {"label": "d8", "q": -1, "r": -2, "state": "out"}, {"label": "d9", "q": 3, "r": -1, "state": "out"}, {"label": "d10", "q": -2, "r": 1, "state": "cand"}, {"label": "d11", "q": 1, "r": 2, "state": "out"}, {"label": "d12", "q": 4, "r": 0, "state": "out"}, {"label": "d13", "q": -2, "r": 4, "state": "out"}, {"label": "d14", "q": 4, "r": -4, "state": "out"}, {"label": "d15", "q": 0, "r": 3, "state": "out"}, {"label": "d16", "q": 0, "r": 2, "state": "cand"}], "k": "hex", "label": "city map (each hexagon is one cell; dark = pickup, shaded = within k=2 steps)", "radius": 4}]}]} />
+
+Zoom out from one search to the whole service loop — the ping that stocked the index, the ring lookup that finds candidates, the lease that stops double-booking, and the event that books the trip:
+
+<ExecTimeline
+  title="The ride-matching loop: one ping in, one ring lookup, one lease out"
+  lanes={[
+    { id: "driver", label: "driver apps" },
+    { id: "index", label: "in-memory H3 shards" },
+    { id: "dispatch", label: "dispatch matcher" },
+    { id: "events", label: "Kafka / trip flow" }
+  ]}
+  steps={[
+    { lane: "driver", label: "GPS ping every 4s", note: "Fleet-wide that is 250k–1.25M WebSocket pings per second carrying driver ID and coordinates.", kind: "recv" },
+    { lane: "index", label: "LatLngToCell -> res-8", note: "LatLngToCell hashes coordinates to a res-8 cell (~0.74 km², ~290 ns) and updates the driver's in-memory shard, removing stale cells.", kind: "run" },
+    { lane: "dispatch", label: "GridDisk(k=1): 7 cells", note: "A pickup maps to one cell, and GridDisk(k=1) inspects just its 7-hex ring (~120 ns) — widening to k=2/3 (19/37 cells) only if empty.", kind: "run" },
+    { lane: "dispatch", label: "score within 2 km", note: "Candidates in the ring are filtered to 2 km and scored by ETA/distance in under 50 ms.", kind: "run" },
+    { lane: "dispatch", label: "atomic lease", note: "The winner flips available -> offered in one atomic transition (<5 ms) so another rider cannot grab the same car.", kind: "send" },
+    { lane: "events", label: "trip.accepted", note: "The lease state change and outbox row commit atomically; Kafka delivers trip.accepted keyed by city/cell to downstream services.", kind: "done" }
+  ]}
+  caption="Geography compressed into integers: a ping stocks one cell's bucket, a request reads one ring of buckets, and the only shared state that matters is the atomic lease on the winner."
+/>
 
 ### Greedy Matching vs Batch Matching
 
@@ -269,9 +382,23 @@ If Rider A requests first, greedy matching gives Driver 1 to Rider A.
 Now Rider B has **no driver**, resulting in a 25-minute wait or cancellation!
 If the system instead **batched** requests over a 3-second window, it could assign Driver 2 to Rider A (wait: 10 mins) and Driver 1 to Rider B (wait: 3 mins), achieving a far better global balance.
 
+<QuickCheck
+  question={"In the Rider A / Rider B example, why does a 3-second batch window beat greedy nearest-driver assignment?"}
+  options={[
+    "Batching makes each individual matching query faster",
+    "Greedy hands the only nearby driver to whoever asks first; seeing both requests together lets the matcher give Driver 1 to the rider who has no alternative and Driver 2 to the other — a better global outcome",
+    "Batching removes the need for atomic driver leases",
+    "Greedy matching contacts the database more times per request"
+  ]}
+  answer={1}
+  explain={"Greedy optimises one request at a time and cannibalises supply — Rider B is stranded even though Driver 2 could have served Rider A. Batching over a short window makes the trade-off visible and can minimise total wait across the neighbourhood. Atomic leasing is still required either way."}
+/>
+
 ---
 
 ## The Trip State Machine & Sagas
+
+*Stop 5 of 7.*
 
 A trip is not a static database row; it is a **finite state machine** that progresses through distinct phases over 20 to 60 minutes:
 
@@ -287,7 +414,7 @@ A trip is not a static database row; it is a **finite state machine** that progr
 
 When the state changes (e.g. from `REQUESTED` to `MATCHED`), multiple systems need to know:
 1. The **Trip DB** must persist the new state and assigned `driver_id`.
-2. The **Notification Service** must push an APNS/FCM alert to the rider.
+2. The **Notification Service** must push an Apple Push Notification service (APNs) / Firebase Cloud Messaging (FCM) alert to the rider.
 3. The **Kafka message bus** must stream the event to ETA predictors, surge pricing calculators, and billing aggregators.
 
 If your code executes `db.Exec(...)` and then calls `kafkaProducer.Publish(...)`, a crash between the two lines causes a **dual-write failure**: the trip is marked matched in the database, but Kafka never gets the event, so the driver's phone never rings!
@@ -309,12 +436,12 @@ H3 defines resolutions from 0 (coarse continent-level) down to 15 (sub-meter lev
 
 | Resolution | Average Hexagon Area | Edge Length | Real-World Analog |
 | :---: | :---: | :---: | :--- |
-| **0** | 4,250,546 km² | 1,107 km | Continents / Large Oceans |
-| **4** | 11,004 km² | 57 km | Metropolitan Area (Greater NYC) |
-| **7** | 5.16 km² | 1.22 km | City Neighborhood (SoHo / Financial District) |
-| **8** | 0.74 km² (average) | about 0.46 km edge | A cell of roughly city-neighbourhood size, a common choice for a dispatch lookup |
-| **9** | 0.105 km² | 174 m | Street / Building Complex |
-| **12** | 307 m² | 9.4 m | Individual Intersection / House Lot |
+| **0** | 4,357,449 km² | 1,281.26 km | Continents / Large Oceans |
+| **4** | 1,770.35 km² | 26.07 km | Metropolitan Area |
+| **7** | 5.16 km² | 1.41 km | City Neighborhood (SoHo / Financial District) |
+| **8** | 0.74 km² (average) | about 531 m edge | A cell of roughly city-neighbourhood size, a common choice for a dispatch lookup |
+| **9** | 0.105 km² | 201 m | Street / Building Complex |
+| **12** | 307 m² | 10.8 m | Individual Intersection / House Lot |
 
 ### Finding Neighbors with Bitwise Masking
 In H3, neighboring cells share identical prefix bits. When an engineer asks for a cell's neighbours (`h3.GridDisk(cell, 1)` in h3-go v4; it was called `KRing` in v3), H3 works on the cell's integer index and its position on the icosahedron's faces; it doesn't recompute a distance from every candidate.
@@ -353,7 +480,20 @@ func BenchmarkLatLngToCell(b *testing.B) {
 
 ## Runnable Code: In-Memory Spatial Matcher
 
+*Stop 6 of 7.*
+
 Here is a self-contained, runnable Go simulation of the core Uber spatial indexing and driver dispatch matching loop:
+
+<CodeWalk
+  title="Spatial grid indexing and k-ring nearest-driver dispatch"
+  steps={[
+    { lines: "10-33", note: "CellKey quantizes latitude/longitude into a packed 64-bit spatial key; GetKRing returns the 9-cell 1-ring neighborhood surrounding the rider.", pose: "scribe", role: "runner" },
+    { lines: "55-70", note: "UpdateLocation evicts a moving driver from its prior spatial cell map before inserting into the updated cell under the mutex.", pose: "guard", role: "guard" },
+    { lines: "72-116", note: "MatchNearest scans drivers only inside the 9 neighborhood buckets, filters <= 2km, sorts candidates by distance, and reserves the winner atomically.", pose: "run", state: "ok" },
+    { lines: "118-135", note: "main seeds three Manhattan drivers (200m, 550m, 2.8km) and dispatches the closest available driver around Times Square.", beat: "solution", pose: "happy", state: "done" }
+  ]}
+  caption="Bucketing drivers by spatial cell reduces nearest-neighbor lookup from scanning the whole city to checking 9 neighboring buckets."
+>
 
 <GoPlayground>
 
@@ -497,9 +637,13 @@ func main() {
 
 </GoPlayground>
 
+</CodeWalk>
+
 ---
 
 ## The Architecture End-to-End
+
+*Stop 7 of 7.*
 
 Now let's pull all these modules together into the complete production topology:
 
@@ -550,7 +694,7 @@ Now let's pull all these modules together into the complete production topology:
 
 1. **Decouple Fast Streams from Slow Disks**: High-frequency driver location writes (`1M/s`) stay in in-memory spatial indexes and Kafka; persistent databases only record significant state transitions (`Matched`, `Completed`).
 2. **Hexagons Beat Squares**: Use H3 hexagonal indexing because regular hexagons have 6 identical-distance neighbors, avoiding diagonal search distortion.
-3. **Batch Matching Beats Greedy**: Waiting 3 seconds to match all rides in a neighborhood simultaneously produces a globally optimal ETA and prevents supply starvation.
+3. **Batch Matching Beats Greedy**: Waiting 3 seconds lets the matcher compare every request in a neighborhood together, which avoids stranding the rider with no alternative. That is a better assignment than first-come greedy; only a real optimization solver can guarantee a global optimum.
 4. **Outbox Pattern for Distributed State**: When a trip changes state, use an atomic transaction on the database to update the row and write the outbox event, guaranteeing at-least-once delivery to Kafka.
 
 ---
@@ -559,7 +703,7 @@ Now let's pull all these modules together into the complete production topology:
 
 <Exercise n={1} title="Zero-Allocation Haversine Distance" level="easy">
 
-Write a function `FastDistance(lat1, lon1, lat2, lon2 float64) float64` that computes distance in meters using flat math with zero heap allocations.
+Write a function `FastDistance(lat1, lon1, lat2, lon2 float64) float64` that computes distance in meters using the spherical Haversine formula with zero heap allocations.
 
 <Solution>
 
@@ -585,6 +729,9 @@ func FastDistance(lat1, lon1, lat2, lon2 float64) float64 {
 	sinDLon := math.Sin(dLon / 2)
 
 	a := sinDLat*sinDLat + sinDLon*sinDLon*math.Cos(rLat1)*math.Cos(rLat2)
+	if a > 1 {
+		a = 1
+	}
 	c := 2 * math.Atan2(math.Sqrt(a), math.Sqrt(1-a))
 
 	return earthRadius * c
@@ -679,9 +826,11 @@ Implement a Go dispatch batcher that collects ride requests for 200ms using a ti
 package main
 
 import (
+	"context"
 	"fmt"
 	"math"
 	"sync"
+	"time"
 )
 
 type RideRequest struct {
@@ -737,6 +886,21 @@ func (d *Dispatcher) FlushBatch() map[string]string {
 	return matches
 }
 
+func (d *Dispatcher) RunBatchTicker(ctx context.Context, interval time.Duration, onFlush func(map[string]string)) {
+	ticker := time.NewTicker(interval)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-ticker.C:
+			if matches := d.FlushBatch(); len(matches) > 0 {
+				onFlush(matches)
+			}
+		}
+	}
+}
+
 func main() {
 	disp := &Dispatcher{
 		drivers: map[string]struct{ Lat, Lon float64 }{
@@ -748,10 +912,14 @@ func main() {
 	disp.AddRequest(RideRequest{RiderID: "R-1", Lat: 40.711, Lon: -74.001})
 	disp.AddRequest(RideRequest{RiderID: "R-2", Lat: 40.719, Lon: -74.009})
 
-	results := disp.FlushBatch()
-	for rider, driver := range results {
-		fmt.Printf("Matched Rider %s to Driver %s\n", rider, driver)
-	}
+	ctx, cancel := context.WithTimeout(context.Background(), 250*time.Millisecond)
+	defer cancel()
+
+	disp.RunBatchTicker(ctx, 200*time.Millisecond, func(results map[string]string) {
+		for rider, driver := range results {
+			fmt.Printf("Matched Rider %s to Driver %s\n", rider, driver)
+		}
+	})
 }
 ```
 
@@ -847,8 +1015,8 @@ The transition lookup table enforces valid edge navigation, preventing invalid s
 <Recap>
 
 - **Geospatial Scale**: 1M+ driver location updates per second cannot be written directly to relational databases. They must be buffered in in-memory spatial indexes and published to Kafka.
-- **Uber's H3**: Hexagonal hierarchical spatial indexing divides the Earth into 6-neighbor cells packed into 64-bit integers (`uint64`), enabling $O(1)$ spatial lookups and eliminating diagonal corner distortion.
-- **Batch Dispatch Matching**: Accumulating ride requests over 3-second windows allows optimal bipartite matching, preventing greedy supply cannibalization.
+- **Uber's H3**: Hexagonal hierarchical spatial indexing divides the Earth into 6-neighbor cells packed into 64-bit integers (`uint64`), enabling O(1) spatial lookups and eliminating diagonal corner distortion.
+- **Batch Dispatch Matching**: Accumulating ride requests over short windows lets the matcher compare the whole neighborhood, preventing greedy supply cannibalization. It is a better assignment than first-come, but not a proof of global optimality.
 - **Transactional Outbox Pattern**: Committing trip state and an outbox event in a single PostgreSQL ACID transaction guarantees at-least-once event delivery to Kafka without distributed 2-Phase Commit failures.
 
 </Recap>
@@ -911,6 +1079,7 @@ func (d *Dispatcher) MatchDriver(riderLat, riderLon float64, maxMeters float64) 
 	d.mu.Lock()
 	defer d.mu.Unlock()
 
+	_, _ = math.Sqrt, sort.Slice // imports kept ready for your distance & sort implementation
 	// TODO: Replace this stub with real distance calculation and matching
 	return "", 0, errors.New("not implemented")
 }
@@ -927,14 +1096,14 @@ func main() {
 	// Test 1: Rider at Times Square (exact match with DRV-1)
 	id1, dist1, err := disp.MatchDriver(40.7580, -73.9855, 1000)
 	if err != nil || id1 != "DRV-1" {
-		fmt.Printf("FAIL test 1: expected DRV-1, got %s (err: %v)\n", id1, err)
+		fmt.Printf("FAIL test 1: expected DRV-1, got %s (err: %v)\\n", id1, err)
 		return
 	}
 
 	// Test 2: Second rider at Times Square. DRV-1 is now booked! Next closest is DRV-2.
 	id2, dist2, err := disp.MatchDriver(40.7580, -73.9855, 1500)
 	if err != nil || id2 != "DRV-2" {
-		fmt.Printf("FAIL test 2: expected DRV-2 (DRV-1 should be booked), got %s\n", id2)
+		fmt.Printf("FAIL test 2: expected DRV-2 (DRV-1 should be booked), got %s\\n", id2)
 		return
 	}
 
@@ -953,9 +1122,10 @@ func main() {
   hints={[
     "Distance approximation: dLat = (lat2 - lat1) * 111000, dLon = (lon2 - lon1) * 85000, dist = math.Sqrt(dLat*dLat + dLon*dLon).",
     "Loop over all drivers in d.drivers. If d.Available is true and dist <= maxMeters, collect them into a slice.",
-    "Sort candidates by distance ascending. Take candidates[0], set d.drivers[id].Available = false, and return."
+    "Sort candidates by distance ascending. Take candidates[0], copy drv := d.drivers[id], set drv.Available = false, write d.drivers[id] = drv back into the map, and return."
   ]}
   flag="GO{UB3R_D1SP4TCH_H3X4G0N_M4TCH3D}"
+  verifier="The self-check main runs three concrete checks in order: a rider at Times Square matches DRV-1 (the 0 m candidate), a second rider at the same coordinates must receive DRV-2 because DRV-1 is now booked, and a third rider within 2 km must get an error because DRV-1 and DRV-2 are taken and DRV-3 is unavailable. The flag unlocks only on a clean build that prints ALL CHECKS PASS — impossible while MatchDriver still returns the 'not implemented' stub."
 />
 
 <Scoreboard

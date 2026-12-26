@@ -1,0 +1,1287 @@
+---
+title: "From Function Calls to a Broker"
+part: "disputes"
+order: 15
+type: "course"
+description: "How the rest of Meridian hears that a dispute was opened: events and commands, a queue in memory and what a crash takes from it, and a broker that keeps each message until somebody has done the work."
+prerequisites: ["changing-old-systems"]
+---
+
+<HeroCard label="Disputes Track · Chapter 15" title="From Function Calls to a Broker">
+
+A dispute reaches Meridian. Acme Coffee must be told, because their seven days have begun. The risk team wants to count it. The archive wants to file it. If telling somebody means calling their function, everybody waits for everybody.
+
+In this chapter you stop waiting. Opening a dispute will only say what happened. You start with a queue in memory and count what a crash takes from it. Then you move the queue out of the program, into a broker.
+
+Six stops. If you get lost, come back here:
+
+1. **Everybody is waiting.** What goes wrong when one function has to call everybody.
+2. **Events and commands.** "This happened" and "please do this" look alike, and need different treatment.
+3. **In one program.** A goroutine, a queue, and what's gone when the program dies.
+4. **Through a broker.** A program that keeps messages, and what its receipt is worth.
+5. **Done means done.** How the broker learns that the work is finished, and what it does when it hears nothing.
+6. **Living with it.** Following one request through many messages, and what all this costs.
+
+</HeroCard>
+
+<Narrator>
+Telling three departments one piece of news took a phone call to each, in order, with the merchant on hold. I've replaced it with a noticeboard. The first version lost 2,795 of 4,611 notices, because I'd written them on the inside of my own head.
+</Narrator>
+
+<ChapterTabs tabs={["Everybody Is Waiting", "Events and Commands", "In One Program", "Through a Broker", "Done Means Done", "Living With It"]} />
+
+<Callout kind="note" title="Before you start">
+
+You need goroutines and channels from Part 1. [Messaging and Pub/Sub](/part-3/messaging-pubsub-foundations) taught the ideas behind this chapter. The broker is called NATS. You don't install it: it's a Go program, so your tests run it inside themselves.
+
+**Build along.** Chapter 15 is four steps in the practice download. Continue with `go run . start disputes`. The second one downloads the broker, so it needs a network once.
+
+{/* SECOND PASS: five steps, once 15-5 (wiring) exists. */}
+
+</Callout>
+
+## Everybody Is Waiting
+
+*Stop 1 of 6.*
+
+### Step 1: one call after the other
+
+Opening a dispute takes one new row in the database. Then the news has to go round. The obvious code calls everybody, one after the other:
+
+```go title="a first idea" noverify
+d, err := store.Create(ctx, dispute) // the dispute is saved
+if err != nil {
+	return Dispute{}, err
+}
+if err := notify.DisputeOpened(ctx, d); err != nil { // mails the merchant
+	return Dispute{}, err
+}
+if err := risk.DisputeOpened(ctx, d); err != nil { // counts it
+	return Dispute{}, err
+}
+if err := archive.DisputeOpened(ctx, d); err != nil { // files it
+	return Dispute{}, err
+}
+return d, nil
+```
+
+It's short, and for a small program it may be right. Step through what the card network sees when it opens D-17:
+
+<ExecTimeline
+  title="Opening D-17 when it has to tell everybody"
+  lanes={[
+    { id: "net", label: "card network" },
+    { id: "dis", label: "disputes" },
+    { id: "not", label: "notify" },
+    { id: "risk", label: "risk" },
+    { id: "arc", label: "archive" }
+  ]}
+  steps={[
+    { lane: "net", label: "open D-17", note: "The network sends the dispute and waits for an answer.", kind: "send" },
+    { lane: "dis", label: "save it", note: "The dispute is in the database. The thing that the network asked for is done.", kind: "run" },
+    { lane: "not", label: "mail Acme", note: "But nobody tells the network yet. First we wait for a mail server.", kind: "run" },
+    { lane: "risk", label: "count it", note: "Then for a query over all of Acme's payments.", kind: "run" },
+    { lane: "arc", label: "no answer", note: "Then for the archive, which is being restarted. It times out.", kind: "block" },
+    { lane: "dis", label: "return the error", note: "The code above gives the archive's error back to its caller.", kind: "send" },
+    { lane: "net", label: "500", note: "The network is told that opening D-17 failed. It didn't. The dispute is saved, and Acme has been mailed.", kind: "recv" }
+  ]}
+  caption="Everything after 'save it' is work that the network didn't ask for and can't do anything about."
+/>
+
+Three things went wrong.
+
+**Time.** The network waits for the slowest mail server in the chain. In [Part 3](/part-3/in-process-event-bus) we measured the same shape: a payment that took 0.27 ms was answered after 5.72 ms, and most of the rest was somebody else's file.
+
+{/* SECOND PASS: the time to open a dispute with 3 listeners, called directly and through the broker (measure/opening), as a MeasuredChart. Replace the Part 3 numbers above with ours, and keep the link. */}
+
+**Failures that aren't yours.** The archive was down, so opening a dispute "failed". In the same measurement, one second without a webhook receiver told 150 customers that their payment had failed. All 150 had been paid. That's worse than a slow answer, because the caller now tries again.
+
+**Knowing too much.** The function that opens disputes knows about mail, risk and the archive. Every new wish, such as a message in the team's chat, means changing the most careful code in the company.
+
+### Step 2: who needs to be there?
+
+Ignoring the archive's error doesn't help. Then nobody ever files D-17, and nobody knows. The way out begins with a question about each call:
+
+> If this part had failed, would the dispute still be open?
+
+For the archive, yes. For the mail, also yes, though it had better not take a week. For the row in the database, no. Without it there's no dispute.
+
+So the calls are of two kinds. Saving **is** opening a dispute. The other three are **what follows from it**. They have to happen, but not now, and not before we answer.
+
+What we want is a place where we can leave the news and go. It keeps the news until each of the three has dealt with it, and tries again when one of them fails. The function that opens disputes doesn't know who reads it.
+
+<QuickCheck
+  question="Meridian must take $42.50 out of Acme's balance when a dispute opens, or it pays for Acme's grinder itself. By the question above, does that belong after the answer, like the mail?"
+  options={[
+    "Yes. Everything except the row in the database can come later",
+    "Yes, but only when the ledger is slow",
+    "No. It belongs with the dispute: an open dispute without a hold is a mistake, and not a delay",
+    "No, because money may never travel in a message"
+  ]}
+  answer={2}
+  explain="A dispute without its hold costs money from the first moment, and the business sees the two as one thing. Chapter 12 books both together. Leave for later only what may be late."
+/>
+
+## Events and Commands
+
+*Stop 2 of 6.*
+
+### Step 1: four things that parts say to each other
+
+When one part of a system talks to another, it says one of four things. Here they are in words that Ana would use:
+
+| Kind | Example | Who acts | Can it be refused? |
+|---|---|---|---|
+| **query** | "What's the state of D-17?" | one part answers | yes |
+| **command** | "Pass D-17's evidence on." | one part does it | yes |
+| **event** | "D-17 was opened." | whoever cares | no |
+| **message** | the envelope around a command or an event | whoever carries it | no |
+
+<Define term="Event">
+Something that has happened, told to whoever wants to know. It's in the past, so nobody can refuse it. The one who tells it doesn't know who listens.
+</Define>
+
+<Define term="Command">
+A request to do something. It goes to one part, which may refuse. If nobody does it, that's a problem.
+</Define>
+
+<Define term="Query">
+A question. It changes nothing, and the one who asks needs the answer to go on. So a query is best asked with a plain call, and not with a message.
+</Define>
+
+Events and commands are easy to confuse, because an event often makes somebody act. "Evidence was sent" leads to "pass it on". Martin Fowler describes how that goes wrong: "A simple example of this trap is when an event is used as a passive-aggressive command. This happens when the source system expects the recipient to carry out an action, and ought to use a command message to show that intention, but styles the message as an event instead." ([What do you mean by "Event-Driven"?](https://martinfowler.com/articles/201701-event-driven.html))
+
+A quick test: suppose nobody listens. If that's fine, it's an event. If somebody would have to phone somebody, it's a command.
+
+### Step 2: names that say which one it is
+
+In the code, there are two types, and each asks for a name of its own:
+
+```go
+// internal/messaging/message.go
+// An Event says that something has happened. Nobody can refuse it any more, and
+// whoever publishes it doesn't know who listens. Its name is in the past tense,
+// after the part of Meridian that it happened in: "disputes.dispute_opened".
+type Event interface{ EventName() string }
+
+// A Command asks for something to be done. One part of Meridian does it, and it
+// may refuse. Its name is an order, after the part that has to do the work:
+// "network.pass_evidence_on".
+type Command interface{ CommandName() string }
+
+// EventSubject is where messages about e travel. Listeners name it.
+func EventSubject(e Event) string { return "event." + e.EventName() }
+
+// CommandSubject is where messages that ask for c travel.
+func CommandSubject(c Command) string { return "command." + c.CommandName() }
+```
+
+An event's name is in the **past tense** and starts with the part it happened in: `disputes.dispute_opened`. A command's name is an **order** and starts with the part that has to do it: `network.pass_evidence_on`.
+
+The types make a mistake visible: `NewEvent` takes an `Event`, and handing it a command doesn't compile.
+
+The two events of this chapter are plain structs:
+
+```go
+// internal/messaging/contracts/disputes.go
+// DisputeOpened: a dispute has reached Meridian, and the merchant can answer.
+type DisputeOpened struct {
+	DisputeID     string    `json:"dispute_id"`
+	MerchantID    string    `json:"merchant_id"`
+	PaymentID     string    `json:"payment_id"`
+	AmountCents   int64     `json:"amount_cents"`
+	Currency      string    `json:"currency"`
+	Reason        string    `json:"reason"`
+	EvidenceDueAt time.Time `json:"evidence_due_at"`
+}
+
+// EventName implements messaging.Event.
+func (DisputeOpened) EventName() string { return "disputes.dispute_opened" }
+
+// EvidenceSent: the merchant has sent evidence to Meridian. It doesn't say that
+// the card network has it. The evidence itself isn't here, because it can hold a
+// person's address, and events are kept and copied. Ask the disputes part for it.
+type EvidenceSent struct {
+	DisputeID  string `json:"dispute_id"`
+	MerchantID string `json:"merchant_id"`
+}
+
+// EventName implements messaging.Event.
+func (EvidenceSent) EventName() string { return "disputes.evidence_sent" }
+```
+
+Look at `EvidenceSent`. In [chapter 6](/track-disputes/event-storming), a bicycle shop lost dispute D-9 because Ben read "evidence sent" as "sent to the network". Since then, *sent* means that the merchant sent it to us, and *passed on* means that the network has it. An event is read by people who weren't in that meeting, so its comment says it again.
+
+And here's the command:
+
+```go
+// internal/messaging/contracts/network.go
+// PassEvidenceOn asks for a dispute's evidence to be given to the card network.
+type PassEvidenceOn struct {
+	DisputeID string `json:"dispute_id"`
+}
+
+// CommandName implements messaging.Command.
+func (PassEvidenceOn) CommandName() string { return "network.pass_evidence_on" }
+```
+
+### Step 3: who decides what's inside
+
+These types live in a package called `contracts`, and it imports nothing of ours. `disputes.Dispute` will change next month, for good reasons, and the archive shouldn't have to notice. So what we send is a type of its own. [Chapter 2](/track-disputes/contract-first) did the same with the web API: what others read is a promise, and it mustn't change by accident.
+
+Somebody has to own each promise:
+
+- An **event** belongs to the part that publishes it. It can't ask its listeners, because it doesn't know them.
+- A **command** belongs to the part that does the work. It says what it needs to be told, as a function does with its parameters.
+
+How much should an event carry? Both directions have a price:
+
+- **Little:** only the ids. Listeners then have to ask the disputes part for the rest. That's a call again, and the answer may be newer than the event.
+- **Much:** all that listeners need. The publisher has promised more, and copies of the data lie in many places.
+
+`DisputeOpened` carries much, because the mail to Acme needs the amount and the due moment, and neither changes afterwards. `EvidenceSent` carries little, on purpose. Evidence can hold somebody's name, address and signature, and events are kept for months and copied to whoever listens. Personal data in fewer places is easier to protect, and to delete.
+
+### Step 4: the envelope
+
+A postman doesn't read letters, and a broker shouldn't need to understand disputes. So the facts that it needs stand on the outside:
+
+```go
+// internal/messaging/message.go
+// A Message is an event or a command on its way. Data is the event or command
+// itself. The other fields are for those who carry, sort or search messages and
+// needn't know what is in them.
+type Message struct {
+	ID            string    // stays the same when the message is sent again
+	Subject       string    // "event.disputes.dispute_opened"
+	Time          time.Time // when it happened, not when it was sent
+	CorrelationID string    // the same in everything that one request set off
+	CausationID   string    // the message that led to this one, or empty
+	Data          json.RawMessage
+}
+```
+
+- **ID** says that this is the same message as before. Messages get sent twice, as you'll see, and without an ID nobody can tell a repeat from a second dispute.
+- **Subject** is what listeners ask for: `event.disputes.dispute_opened`, or `command.network.pass_evidence_on`. The first word is the kind.
+- **Time** is when it **happened**. A message can lie in a queue for an hour.
+- **CorrelationID** and **CausationID** say what it belongs to and what led to it. Stop 6 explains them.
+- **Data** is the event or the command, as JSON.
+
+There's a standard for such envelopes, [CloudEvents](https://github.com/cloudevents/spec/blob/main/cloudevents/spec.md). It requires an `id`, a `source`, a `specversion` and a `type`. If other companies read your events, use it. Between the parts of one company, a few fields that you understand are enough.
+
+<QuickCheck
+  question="A dispute's time has run out. The part that notices wants the merchant to get a mail about it. Which message is right?"
+  options={[
+    "The event disputes.merchant_must_be_mailed, so that everybody can help",
+    "The event disputes.dispute_expired. Whoever mails merchants listens to it",
+    "The query notify.is_the_mail_sent, until the answer is yes",
+    "The command disputes.dispute_expired, because expiring is important"
+  ]}
+  answer={1}
+  explain="'It must be mailed' is an order dressed up as news, the trap that Fowler describes. The disputes part should say what happened to the dispute. That a mail follows from it is a rule of the part that writes mails."
+/>
+
+## In One Program
+
+*Stop 3 of 6.*
+
+### Step 1: a goroutine isn't enough
+
+The shortest way to stop waiting in Go is one word:
+
+<GoPlayground>
+
+```go
+package main
+
+import (
+	"fmt"
+	"sync/atomic"
+	"time"
+)
+
+var mailed atomic.Int64
+
+func mail(dispute string) {
+	time.Sleep(50 * time.Millisecond) // the mail server's answer
+	mailed.Add(1)
+}
+
+func main() {
+	for _, dispute := range []string{"D-17", "D-22", "D-31"} {
+		go mail(dispute)
+		fmt.Println(dispute, "is open")
+	}
+	fmt.Println("mails sent when the program ended:", mailed.Load())
+}
+```
+
+</GoPlayground>
+
+```text
+D-17 is open
+D-22 is open
+D-31 is open
+mails sent when the program ended: 0
+```
+
+The network is answered at once, and that's all this solves. `main` returned, and three goroutines ended with it. Nobody noticed. There are more problems:
+
+- **No order.** Two goroutines run in any order, so "won" can be mailed before "opened".
+- **No limit.** When the mail server hangs, each dispute adds a goroutine that waits, until the memory is full.
+- **No second try.** An error has nowhere to go.
+
+### Step 2: a queue for each listener
+
+A channel gives us the first two back. Each listener gets a **queue** of its own, and one goroutine that takes messages out of it, one at a time. The **bus** puts a copy of each message in every queue. [Part 3](/part-3/in-process-event-bus) builds a larger one. Ours has only what we need, and it looks the same from outside as the broker later will:
+
+```go
+// internal/messaging/message.go
+// A Publisher passes a message on. A Bus promises less with a nil error than a
+// Broker does, so read theirs.
+type Publisher interface {
+	Publish(ctx context.Context, m Message) error
+}
+
+// A Subscriber gives messages to handlers.
+type Subscriber interface {
+	// Subscribe hands every message on one of the subjects to handle, one at a
+	// time, and returns at once. Name says who listens. Listeners with different
+	// names each get every message.
+	Subscribe(ctx context.Context, name string, subjects []string, handle Handler) error
+}
+
+// A Handler does the work for one message. An error means that it isn't done.
+type Handler func(ctx context.Context, m Message) error
+```
+
+And this is how the bus publishes:
+
+<CodeWalk title="internal/messaging/bus.go" steps={[
+  { lines: "2-4", note: "The comment is a promise about what nil means here. It's a weak one: in memory, and no more." },
+  { lines: "5-7", note: "Subscribe may add a listener at the same moment, so we take the list under a lock." },
+  { lines: "10-12", note: "A listener names the subjects it wants. It never sees the others." },
+  { lines: "13", note: "Close waits for this count to reach zero, so a clean stop finishes the work." },
+  { lines: "15", note: "There's room in the queue. The message is in, and we go on to the next listener." },
+  { lines: "16-18", note: "There's no room. We don't wait. This listener misses the message, and the publisher is told who missed what." }
+]}>
+
+```go
+// internal/messaging/bus.go
+// Publish puts m in the queue of everybody who listens, and doesn't wait for
+// them. A nil error means only that m is in memory.
+func (b *Bus) Publish(_ context.Context, m Message) error {
+	b.mu.RLock()
+	listeners := b.listeners
+	b.mu.RUnlock()
+	var missed []error
+	for _, l := range listeners {
+		if !slices.Contains(l.subjects, m.Subject) {
+			continue
+		}
+		b.unfinished.Add(1)
+		select {
+		case l.queue <- m:
+		default:
+			b.unfinished.Done()
+			missed = append(missed, fmt.Errorf("%s missed %s %s: %w", l.name, m.Subject, m.ID, ErrFull))
+		}
+	}
+	return errors.Join(missed...)
+}
+```
+
+</CodeWalk>
+
+You write this in step `15-1-a-queue-for-each`.
+
+### Step 3: when the queue is full
+
+A channel has a fixed size. If the mail server is down for an hour, the queue for `notify` fills up. What then? Step through it with a queue of three:
+
+<PubSubAnim
+  title="Three listeners, and one that can't keep up"
+  frames={[
+    { channel: "dispute_opened", msg: "D-17", cap: 3, note: "Each listener has a queue of its own, with room for three. D-17 goes into all of them.", subs: [ { name: "notify", queued: 1, state: "reading" }, { name: "risk", queued: 1, state: "reading" }, { name: "archive", queued: 1, state: "reading" } ] },
+    { channel: "dispute_opened", msg: "D-31", cap: 3, beat: "problem", note: "The mail server stops answering. notify is stuck, and two more disputes later its queue is full. The other two don't notice.", subs: [ { name: "notify", queued: 3, state: "stuck" }, { name: "risk", queued: 0, state: "reading" }, { name: "archive", queued: 0, state: "reading" } ] },
+    { channel: "dispute_opened", msg: "D-40", cap: 3, blocked: true, beat: "problem", note: "First way: wait for room. Now opening D-40 hangs until the mail server is back. We're at stop 1 again.", subs: [ { name: "notify", queued: 3, state: "stuck" }, { name: "risk", queued: 0, state: "reading" }, { name: "archive", queued: 0, state: "reading" } ] },
+    { channel: "dispute_opened", msg: "D-40", cap: 3, beat: "neutral", note: "Second way, and ours: don't wait. D-40 is open, risk and archive know it, and Publish returns an error that names notify. Acme's mail about D-40 will never leave.", subs: [ { name: "notify", queued: 3, state: "stuck" }, { name: "risk", queued: 1, state: "reading" }, { name: "archive", queued: 1, state: "reading" } ], meters: [ { label: "missed by notify", value: "D-40", tone: "bad" } ] }
+  ]}
+  caption="A longer queue only moves the moment when you have to choose."
+/>
+
+### Step 4: what a crash takes along
+
+A full queue at least returns an error. A crash doesn't, so we measured one. A program opens a dispute every millisecond and puts the news on the bus. A listener mails the merchant, and each mail needs 3 ms. After 200 to 400 ms, the program is killed with `kill -9`, which gives it no chance to clean up. We did that 20 times:
+
+```text
+a bus in the program, 20 kills
+  disputes opened          4611
+  merchants never mailed   2795
+  merchants mailed twice      0
+```
+
+For **2,795 of 4,611** disputes, `Publish` had returned nil and the merchant will never hear about it. After the restart there's no trace that something is missing.
+
+So much was waiting because our mails were slower than our news. With a fast listener the queue is nearly empty, and a crash takes little. But queues fill up exactly when something is wrong, and that's also when programs crash.
+
+A bus is still right for news that may be lost: a counter, a cache to refresh, a page that updates by itself. For a deadline that costs Acme $42.50, we need a queue that doesn't live in our memory.
+
+<QuickCheck
+  question="The listener's queue has room for 100 messages. News arrives every millisecond, and handling one takes 3 ms. When does the first message get lost, although nothing has crashed?"
+  options={[
+    "After about 100 ms",
+    "After about 150 ms",
+    "After about 300 ms",
+    "Never. The listener catches up"
+  ]}
+  answer={1}
+  explain="In 3 ms, three messages come and one goes. So the queue grows by two every 3 ms, and 100 places are full after about 150 ms. A listener that's slower than the news on average never catches up, whatever the size of the queue."
+/>
+
+## Through a Broker
+
+*Stop 4 of 6.*
+
+### Step 1: a program whose only job is to keep messages
+
+<Define term="Broker">
+A program that takes messages, keeps them, and gives them to those who asked for them. It runs beside your own programs, so your crash isn't its crash.
+</Define>
+
+Ours is **NATS**, with the part of it called **JetStream**. NATS does two very different things over one connection:
+
+- **Plain NATS** passes a message to whoever listens at this moment, and forgets it. Its [documentation](https://docs.nats.io/concepts/jetstream) calls that "at most once, never replayed".
+- **JetStream** writes the message down first. Listeners read what was written, now or tomorrow.
+
+For disputes we want JetStream, always. It has two ideas that you need:
+
+<Define term="Stream">
+A list of messages that the broker keeps on disk, in the order they arrived. Each one gets the next number. A stream takes every message whose subject fits its pattern.
+</Define>
+
+<Define term="Consumer">
+The broker's bookmark for one listener: which messages it was given, and which of those it has finished. A **durable** consumer has a name, and its bookmark survives when the listener goes away.
+</Define>
+
+So `notify` can crash, come back on another machine, say its name, and go on.
+
+```text
+stream EVENTS
+ 1 D-17 opened
+ 2 D-22 opened
+ 3 D-17 evidence sent
+ 4 D-31 opened
+
+consumer notify    done 1 2, has 4
+consumer risk      done 1 2 4
+consumer archive   done 1
+```
+
+`archive` is far behind, and that holds up nobody else. `notify` never sees number 3, because it only asked for opened disputes.
+
+### Step 2: connect and publish
+
+Two libraries come into `go.mod`: `github.com/nats-io/nats.go`, the client, and `github.com/nats-io/nats-server/v2`, the broker itself, for our tests. With `jetstream`, the client's newer package for streams, publishing takes one call:
+
+```go
+// internal/messaging/broker.go
+// Publish sends m and waits for the broker's receipt. A nil error means that the
+// message is in the stream. An error means that we don't know, so send the same
+// message again: the broker keeps a second one with the same ID out for two
+// minutes.
+func (b *Broker) Publish(ctx context.Context, m Message) error {
+	if _, err := b.js.PublishMsg(ctx, toNATS(m)); err != nil {
+		return fmt.Errorf("no receipt for %s %s: %w", m.Subject, m.ID, err)
+	}
+	return nil
+}
+```
+
+`js.PublishMsg` sends the message and waits for the broker's **receipt**, which says which stream has it, and under which number. A plain NATS publish waits for nothing, and returns nil even when no stream takes the message.
+
+An error doesn't mean that the message is missing. Perhaps it arrived, and the *receipt* got lost on the way back. The [NATS guide](https://docs.nats.io/learn/jetstream/publishing) puts it like this: "a network timeout means no confirmation, not no write". So after an error we know nothing, and the safe thing is to send the same message again.
+
+The ID travels in a header called `Nats-Msg-Id`. When a stream gets an ID that it has seen in the last two minutes, it keeps only the first message, and the receipt says that it was a duplicate. That works only if the second try has the *same* ID. The rest of the envelope goes into headers as well, and the body is the event's JSON.
+
+### Step 3: what the receipt is worth
+
+Would the message survive a crash of the broker? We killed the broker itself with `kill -9` while a program published as fast as it could, started it again, and compared its stream with the receipts it had given. 20 times:
+
+```text
+the broker itself, 20 kills
+  receipts it gave        15897
+  messages it lost            0
+```
+
+Not one was missing. But killing a program isn't the same as pulling the plug.
+
+<UnderTheHood title="When is a message really on the disk?">
+
+When a program writes to a file, the operating system says "done" as soon as it has the bytes in its own memory. The disk gets them a little later. If the *program* dies in between, the bytes are safe. If the *machine* loses power, they're gone. To be sure, a program calls `fsync` and waits for the disk.
+
+JetStream writes to the file before it sends the receipt, and [doesn't wait for the disk](https://docs.nats.io/learn/clustering/replication-and-r3): "JetStream doesn't `fsync` every write immediately. It batches disk syncs on a timer, `sync_interval`, which defaults to 2 minutes. Until the next sync, an applied write can sit in the OS's write cache without reaching physical disk."
+
+In 2025, [Jepsen](https://jepsen.io/analyses/nats-2.12.1) simulated power cuts with an earlier version. In one run, 131,418 of 930,005 messages were lost.
+
+There are two ways to deal with it:
+
+- **Sync always.** With `sync_interval: always`, the broker calls `fsync` before each receipt. That costs time.
+- **Three brokers.** A stream can have copies on three servers. The receipt comes when two of them have the message. That helps when one machine fails, and not when the power goes for all of them at once, so put them in different places. The NATS documentation asks for three in production.
+
+The price of a receipt, with the broker on the same machine:
+
+| One Publish | Median | 99 of 100 within |
+|---|---|---|
+| bus, in memory | 83 ns | 2.5 µs |
+| broker | 70 µs | 247 µs |
+| broker, `fsync` each time | 3.96 ms | 6.20 ms |
+
+</UnderTheHood>
+
+Next to a mail server's answer, 70 µs is nothing. With `fsync` each time it's about 56 times as much, and that's a real choice. Meridian keeps the default while it runs on your computer. Before it runs for merchants, its streams need three copies.
+
+### Step 4: listen
+
+A listener asks the broker for messages. This is the whole of it:
+
+<CodeWalk title="internal/messaging/broker.go" steps={[
+  { lines: "9-12", note: "The broker finds the stream that takes this subject. If there's none, we hear it when the program starts." },
+  { lines: "13-18", note: "Create the bookmark, or find it again. The name is the listener's, so a program that comes back continues where it was." },
+  { lines: "16", note: "Explicit: a message counts as done only when we say so. Stop 5 is about this line." },
+  { lines: "17", note: "How long the broker waits for our answer before it gives the message to somebody else." },
+  { lines: "22", note: "Ask for messages, at most ten at a time. If the connection breaks, the client waits and goes on by itself." },
+  { lines: "29-40", note: "One goroutine takes one message after the other. So a listener with one copy handles them in the stream's order." }
+]}>
+
+```go
+// internal/messaging/broker.go
+// Subscribe starts a listener. See Subscriber. The broker remembers under name
+// how far the listener has got. So a listener that comes back goes on where it
+// stopped, and two with the same name share the work.
+func (b *Broker) Subscribe(ctx context.Context, name string, subjects []string, handle Handler) error {
+	if len(subjects) == 0 {
+		return fmt.Errorf("%s listens to nothing", name)
+	}
+	stream, err := b.js.StreamNameBySubject(ctx, subjects[0])
+	if err != nil {
+		return fmt.Errorf("no stream has %s: %w", subjects[0], err)
+	}
+	consumer, err := b.js.CreateOrUpdateConsumer(ctx, stream, jetstream.ConsumerConfig{
+		Durable:        name,
+		FilterSubjects: subjects,
+		AckPolicy:      jetstream.AckExplicitPolicy,
+		AckWait:        b.opts.AckWait,
+	})
+	if err != nil {
+		return fmt.Errorf("%s can't listen to %v: %w", name, subjects, err)
+	}
+	messages, err := consumer.Messages(jetstream.PullMaxMessages(inHand), jetstream.WithMessagesErrOnMissingHeartbeat(false))
+	if err != nil {
+		return err
+	}
+	b.mu.Lock()
+	b.taking = append(b.taking, messages)
+	b.mu.Unlock()
+	b.listeners.Go(func() {
+		for {
+			msg, err := messages.Next()
+			if err != nil {
+				if !errors.Is(err, jetstream.ErrMsgIteratorClosed) {
+					log.Printf("messaging: %s stopped listening: %v", name, err)
+				}
+				return
+			}
+			b.deliver(name, msg, handle)
+		}
+	})
+	return nil
+}
+```
+
+</CodeWalk>
+
+The listener **pulls**: it says "give me up to ten". The other way is **push**, where the broker sends whatever it has, as fast as it can. With pull, a slow listener gets messages at its own speed. What it can't handle yet stays in the broker, where there's much more room than in our queue in stop 3.
+
+Two copies of a program become simple, too. Both ask under the name `notify`, and each message goes to one of them. That's faster, but the order between them is lost (chapter 18).
+
+<QuickCheck
+  question="Dele thinks that the listener's name should be 'mail' and not 'notify', and changes it in the code. What happens on the next start?"
+  options={[
+    "Nothing. The name is only for people",
+    "The broker renames the bookmark",
+    "The broker makes a new bookmark that begins at the oldest message, so merchants are mailed again about every dispute in the stream",
+    "Subscribe returns an error, because notify exists already"
+  ]}
+  answer={2}
+  explain="To the broker, a new name is a new listener, and ours start at the beginning of the stream. That's what a late archive needs. For a listener that writes mails it's a disaster. Exercise 4 looks for a way out."
+/>
+
+## Done Means Done
+
+*Stop 5 of 6.*
+
+### Step 1: who says that it's finished
+
+The broker has handed D-17 to `notify`. When may it cross D-17 off? Not on arrival, because the mail hasn't left yet. And the broker can't see the mail, so somebody has to tell it.
+
+<Define term="Acknowledgement">
+The listener's answer to the broker: this message is done, don't give it to me again. Usually shortened to **ack**. The opposite, "not done, try again", is a **nak**.
+</Define>
+
+If no answer comes, is the listener slow, or dead? From outside the two look the same. So the broker waits for a fixed time, the **ack wait**, 30 seconds for us, and then hands the message out again. Step through what happens to D-17:
+
+<RuntimeStage
+  title="Delivered, not answered, delivered again"
+  kicker="one message · two copies of notify"
+  zones={[
+    { id: "pub", label: "disputes", sub: "publishes", x: 16, y: 16, w: 144, h: 200, kind: "plain" },
+    { id: "stream", label: "stream EVENTS", sub: "kept by the broker", x: 192, y: 16, w: 176, h: 200, kind: "queue" },
+    { id: "open", label: "no answer yet", sub: "the broker waits", x: 192, y: 236, w: 176, h: 200, kind: "wait" },
+    { id: "one", label: "notify, copy 1", x: 400, y: 16, w: 160, h: 200, kind: "cpu" },
+    { id: "two", label: "notify, copy 2", x: 400, y: 236, w: 160, h: 200, kind: "cpu" },
+    { id: "acme", label: "mails sent", x: 592, y: 16, w: 152, h: 370, kind: "exit" }
+  ]}
+  actors={[
+    { id: "msg", label: "D-17", kind: "value" },
+    { id: "rec", label: "receipt", kind: "value" },
+    { id: "copy", label: "D-17", role: "message" },
+    { id: "clock", label: "30 s", kind: "value" },
+    { id: "mail1", label: "mail 1", kind: "value" },
+    { id: "mail2", label: "mail 2", kind: "value" },
+    { id: "ack", label: "ack", kind: "value" }
+  ]}
+  events={[
+    { at: 0, id: "msg", to: "pub", note: "D-17 was opened. The disputes part has a message about it.", clock: "0 s" },
+    { at: 1.2, id: "msg", to: "stream", hot: ["stream"], note: "It publishes. The broker writes the message into the stream..." },
+    { at: 2.4, id: "rec", to: "pub", beat: "solution", note: "...and sends a receipt. The disputes part is finished and goes on." },
+    { at: 3.6, id: "rec", to: "" },
+    { at: 3.8, id: "copy", to: "one", state: "running", hot: ["one"], note: "Copy 1 of notify asks for work. The broker gives it D-17. The original stays in the stream." },
+    { at: 4.6, id: "clock", to: "open", hot: ["open"], note: "The broker writes down that D-17 is out, and gives copy 1 thirty seconds to answer." },
+    { at: 6.2, id: "mail1", to: "acme", note: "The mail to Acme leaves." },
+    { at: 7.4, id: "copy", to: "", beat: "problem", hot: ["one"], note: "Before copy 1 can answer, its machine dies.", clock: "2 s" },
+    { at: 9.2, id: "clock", to: "open", beat: "problem", hot: ["open"], note: "The broker knows nothing of the mail or the crash. It sees only that no answer comes, so it waits.", clock: "2 to 30 s" },
+    { at: 11.0, id: "clock", to: "", clock: "30 s", note: "The thirty seconds are over. D-17 can be handed out again." },
+    { at: 11.6, id: "copy", to: "two", state: "running", hot: ["two"], beat: "solution", note: "Copy 2 asks for work and gets D-17, and a new wait begins. The work isn't lost." },
+    { at: 11.6, id: "clock", to: "open" },
+    { at: 13.2, id: "mail2", to: "acme", hot: ["acme"], beat: "problem", clock: "32 s", note: "Copy 2 can't know about the first mail. Acme gets a second one." },
+    { at: 14.6, id: "ack", to: "two", note: "This time the work is done, and copy 2 says so." },
+    { at: 15.4, id: "ack", to: "open", hot: ["open"], beat: "solution", note: "The ack arrives, and the broker stops waiting. For notify, D-17 is done." },
+    { at: 16.6, id: "ack", to: "" },
+    { at: 16.6, id: "clock", to: "" },
+    { at: 16.6, id: "copy", to: "", hot: ["stream"], note: "The message itself stays in the stream, for other listeners." }
+  ]}
+  caption="The broker did everything right, and Acme still has two mails."
+/>
+
+<Define term="At least once">
+A promise about delivery: each message reaches its listener once, or more often. It may be repeated, but not lost.
+</Define>
+
+Why not **exactly** once? The mail and the ack are two steps in two places, and the machine can die between them. Ack first, and a crash means no mail. Mail first, and a crash means two. We choose the second, because a missing mail can cost Acme the dispute, and a second one costs a moment. [Part 3](/part-3/idempotency-exactly-once) has the other half of the answer: make the work safe to repeat. Chapter 17 does that in Meridian.
+
+### Step 2: work first, then answer
+
+So in the code, the order matters more than anything else:
+
+```go
+// internal/messaging/broker.go
+// deliver gives one message to handle, and then answers the broker. The order
+// matters: a message that has been answered never comes again.
+func (b *Broker) deliver(name string, msg jetstream.Msg, handle Handler) {
+	m, err := fromNATS(msg)
+	if err == nil {
+		err = handle(Follow(context.Background(), m), m)
+	}
+	if err != nil {
+		log.Printf("messaging: %s failed on %s %s: %v", name, msg.Subject(), m.ID, err)
+		err = msg.NakWithDelay(b.opts.RetryAfter)
+	} else {
+		err = msg.Ack()
+	}
+	if err != nil {
+		// The message comes again after AckWait, also when its work is done.
+		log.Printf("messaging: %s couldn't answer for %s %s: %v", name, msg.Subject(), m.ID, err)
+	}
+}
+```
+
+An error leads to a nak, with a pause, or a broken mail server would be asked thousands of times a second. One second for everything is crude. A message that can never be read comes back each second, for ever. Chapter 16 teaches the listener the difference.
+
+You write `Publish` and `deliver` in step `15-2-a-receipt-each-way`.
+
+Here's a real run, in which `notify` fails once and `archive` comes late:
+
+```text
+0.0 s  the broker has the news about D-17
+0.0 s  the broker has the news about D-22
+0.0 s  notify: D-17, the mail server doesn't answer
+0.0 s  notify: D-22, mailed
+1.0 s  notify: D-17, mailed
+1.0 s  archive listens for the first time
+1.0 s  archive: D-17, filed
+1.0 s  archive: D-22, filed
+```
+
+`archive` missed nothing, although it came late. And `notify` mailed D-22 **before** D-17. A message that comes back doesn't return to its old place in the line. So even with a single listener, "in order" holds only as long as nothing fails.
+
+### Step 3: the same crash again
+
+Now the experiment from stop 3, with a broker. The program is killed 20 times, and each time a new copy finishes what's left:
+
+<MeasuredChart
+  title="Merchants who got no mail, and merchants who got two"
+  unit="merchants, over 20 kills"
+  better="lower"
+  xLabel="News travels through"
+  categories={["A bus in the program (4,611 disputes)", "A broker beside it (4,212 disputes)"]}
+  series={[
+    { name: "never mailed", values: [2795, 0] },
+    { name: "mailed twice", values: [0, 20] }
+  ]}
+  source="go run ./measure/killed, 20 kills for each, on an Apple M1, 8 cores, macOS 26.3.1, go1.27.4, nats-server v2.15.4, 2026-12-24. News every 1 ms, 3 ms for each mail, kill -9 after 200 to 400 ms. The broker kept running."
+  caption="The broker lost nothing. It repeated exactly one message for each kill: the one whose mail had left and whose ack hadn't."
+/>
+
+<Narrator>
+My mother tells me everything at least once, and usually twice. I used to think that it was a character flaw. It's a delivery guarantee.
+</Narrator>
+
+### Step 4: don't take more than you can finish
+
+The constant `inHand` in our code is 10. The client library's own default is 500, and that default has a trap.
+
+The library fetches messages in advance, so that your handler never waits for the network. But the broker's clock starts when a message **leaves the broker**, and not when your handler begins. A message that waits behind 400 others in your own program is using up its thirty seconds. Then it's handed out again, and you do the work twice, although nothing crashed.
+
+We gave a listener 200 messages that take 10 ms each, with an ack wait of one second:
+
+<MeasuredChart
+  title="How often the work was done for 200 messages"
+  unit="times, median of 5 runs"
+  better="lower"
+  xLabel="Messages in hand"
+  categories={["At most 500, the library's default", "At most 10, as in our code"]}
+  series={[{ name: "work done", values: [357, 200] }]}
+  threshold={{ value: 200, label: "once each" }}
+  source="go run ./measure/inhand, 5 runs for each, on an Apple M1, 8 cores, macOS 26.3.1, go1.27.4, nats-server v2.15.4, nats.go v1.56.0, 2026-12-24. From 334 to 378 with 500, and always 200 with 10."
+  caption="Nothing failed in either run. The first one did 157 jobs that were already done."
+/>
+
+With real numbers: 30 seconds for 500 messages is 60 ms for each. If mails take longer than that and many are waiting, the trap closes, and the repeats make the line longer still.
+
+### Step 5: a command is done once
+
+News is for everybody, and it may stay. An order is for one part, and when it's carried out it should be gone. JetStream's setting for that is `Retention`, which says when a message may leave the stream:
+
+```go
+// internal/messaging/broker.go
+// streams are what the broker keeps for us. Events stay for everybody who wants
+// them, also for a listener that doesn't exist yet. A command is gone as soon as
+// somebody has done it, and the broker allows only one listener for each.
+var streams = []jetstream.StreamConfig{
+	{
+		Name:      "EVENTS",
+		Subjects:  []string{"event.>"},
+		Storage:   jetstream.FileStorage,
+		Retention: jetstream.LimitsPolicy,
+		MaxAge:    90 * 24 * time.Hour,
+	},
+	{
+		Name:      "COMMANDS",
+		Subjects:  []string{"command.>"},
+		Storage:   jetstream.FileStorage,
+		Retention: jetstream.WorkQueuePolicy,
+	},
+}
+```
+
+`LimitsPolicy` keeps a message until it's too old, 90 days here, no matter who has read it. `WorkQueuePolicy` removes it as soon as its listener has acknowledged it, so what's in the stream is what's left to do. `COMMANDS` has no maximum age, because a command that nobody carried out shouldn't vanish quietly.
+
+The second policy also refuses a second listener. Two copies of `network` may share the commands, because they have the same name. When `archive` tries as well, the broker says no:
+
+```text
+network listens to command.network.pass_evidence_on: <nil>
+network listens to command.network.pass_evidence_on: <nil>
+archive listens to command.network.pass_evidence_on: archive can't listen to [command.network.pass_evidence_on]: nats: API error: code=400 err_code=10100 description=filtered consumer not unique on workqueue stream
+```
+
+With an event, a second listener is normal. With a command, it would mean that Acme's evidence goes to the network twice, and now we find that out when the program starts. Step `15-3-one-does-the-work` adds the second stream.
+
+### Step 6: the same ideas in Kafka
+
+In [Kafka](/part-3/event-driven-kafka), the ideas are the same and the names change:
+
+- A **stream** is called a *topic*. A topic is cut into *partitions*, and each has an order of its own.
+- A message's **number** is its *offset* in the partition.
+- A **durable consumer** is a *consumer group*.
+- An **ack** is a *committed offset*. A classic group remembers one number for each partition, the next message to read, so it says "everything before this is done". JetStream keeps an answer for each message, and so do Kafka's newer *share groups*.
+- The **receipt** is the answer to a producer that asks for `acks=all`.
+- A **work queue** has no twin. A topic keeps its records for a set time or up to a set size, whoever has read them.
+
+Kafka doesn't wait for the disk either, because `fsync` on every write ["can reduce performance by two to three orders of magnitude"](https://kafka.apache.org/43/design/design/). It relies on copies.
+
+We use NATS because it's written in Go and runs inside a test. Only `broker.go` and the test helper know about it.
+
+<QuickCheck
+  question="A handler mails the merchant and returns nil. Then the connection to the broker breaks, and the ack gets lost. What happens?"
+  options={[
+    "Nothing more. The handler returned nil, so the message is done",
+    "The broker deletes the message, because it was delivered",
+    "The publisher gets an error and has to publish again",
+    "The broker hands the message out again after the ack wait, and the merchant is mailed twice"
+  ]}
+  answer={3}
+  explain="Only the broker's bookmark counts, and it says 'no answer yet'. The publisher got its receipt long ago and hears nothing of this."
+/>
+
+## Living With It
+
+*Stop 6 of 6.*
+
+### Step 1: which lines belong together?
+
+On 5 March, Acme sends its evidence for D-17. On 9 March the network says that it has none. Ben wants to know why. One log says that the evidence came in. Another says that the network part failed on some message at 11:20. Is that the one?
+
+What a log can say about a message is only what the message carries. So we give each message two more facts:
+
+<Define term="Correlation id">
+One id for everything that a single request set off. The request gets it first, and each message that follows from it carries the same one.
+</Define>
+
+<Define term="Causation id">
+The ID of the one message that led directly to this one. It's empty when a request led to it.
+</Define>
+
+The first finds everything that belongs together. The second says who led to what. Here's a request that sends evidence, and a listener that follows the rule "when evidence is sent, pass it on". The ids are shortened:
+
+```text
+message                            id        request   cause   
+event.disputes.evidence_sent       4a5fef98  4c10d7dc  --------
+command.network.pass_evidence_on   be316a2b  4c10d7dc  4a5fef98
+
+the answer says X-Correlation-Id: 4c10d7dc...
+```
+
+Write the request's id into every log line, and Ben gets the whole story with one search for `4c10d7dc`.
+
+### Step 2: let the context carry it
+
+Every function on the way already takes a `context.Context`, so the ids travel there:
+
+```go
+// internal/messaging/thread.go
+// A thread says where work comes from. It travels in the context, because every
+// function on the way gets one already.
+type thread struct {
+	correlation string // what one request set off, however long the chain gets
+	cause       string // the message that is being handled now
+}
+
+type threadKey struct{}
+
+func threadIn(ctx context.Context) thread {
+	t, _ := ctx.Value(threadKey{}).(thread)
+	return t
+}
+```
+
+An HTTP request begins a thread, and a message continues it:
+
+```go
+// internal/messaging/thread.go
+// Follow returns a context for handling m. Messages made with it continue m's
+// thread and name m as their cause.
+func Follow(ctx context.Context, m Message) context.Context {
+	return context.WithValue(ctx, threadKey{}, thread{correlation: m.CorrelationID, cause: m.ID})
+}
+
+// Correlate begins a thread for each request. It makes the id itself: one that a
+// stranger sends could be anything, and would end up in all our logs.
+func Correlate(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		id := uuid.New().String()
+		w.Header().Set(CorrelationHeader, id)
+		ctx := context.WithValue(r.Context(), threadKey{}, thread{correlation: id})
+		next.ServeHTTP(w, r.WithContext(ctx))
+	})
+}
+```
+
+`NewEvent` and `NewCommand` read it from the context and write both ids into the message. When there's no thread, as in a nightly job, the message begins one with its own ID.
+
+Both the bus and the broker call `Follow` before they call a handler. So a handler that publishes with the context it was given does the right thing without knowing about any of this. One that writes `context.Background()` cuts the thread, and no compiler complains. Step `15-4-follow-the-thread` is about these few lines.
+
+{/* SECOND PASS: "### Step 3: switch it on" goes here, and the steps below move up by one. Step 15-5 wires the package into cmd/disputesd. Planned: NATS_URL chooses the broker, without it the Bus and a log line (like DATABASE_URL in chapter 3); messaging.Correlate wraps the HTTP handler; the handlers of "open a dispute" and "send evidence" publish DisputeOpened and EvidenceSent after the store has returned nil. Show the code, and a session with a dispute and its news. How to start a broker by hand: go run github.com/nats-io/nats-server/v2 -js. */}
+
+### Step 3: saved, and not published
+
+There's a hole in all this. Opening a dispute now does two things: it saves the dispute in the database, and then it publishes the news. Between the two lines is a gap:
+
+```text
+save D-17       in the database
+   |
+   |  <- the program dies here
+   v
+publish D-17    never happens
+```
+
+The dispute is open. The seven days are running. Acme isn't told, because a broker can't repeat what it never had. After the restart, nothing knows that something is missing.
+
+{/* SECOND PASS: measure/gap, 1,000 kills between "saved" and "published": how many disputes are open without news. Show the number here, and as a MeasuredChart if it helps. */}
+
+Turning the two lines around doesn't help. Then Acme can get a mail about a dispute that was never saved. A second try doesn't help either, because the program that would try again is dead.
+
+The database has a tool for "both or neither", the transaction, but the broker isn't in it. Chapter 17 closes the gap by writing the news into the database first, in the same transaction as the dispute. Until then our program has a hole, and we know about it.
+
+### Step 4: what it costs
+
+Here's the bill for all this:
+
+- **Answers that aren't there yet.** Someone will phone about a dispute that they can't find in the archive. Screens and support people have to know that "not yet" exists.
+- **Work that happens twice, in an order that isn't certain.** Each handler must live with both.
+- **Harder searching.** A mistake shows up in another program, minutes later.
+- **One more thing that can be down.** The broker needs machines, updates, and somebody who is called at night. While it's away, `Publish` returns errors.
+
+### Step 5: when a plain call is better
+
+So a plain call is often the better choice. Use one when:
+
+- **You need the answer to go on.** Every query, and every "may I?".
+- **Both or neither must happen.** The dispute and its hold belong in one transaction.
+- **The rest makes no sense if it fails.** Then the caller should hear about the failure now, not in a log.
+- **It's fast, it's in the same program, and it can't fail by itself.**
+
+Use a message when the work may come later and must survive a crash, when several parts care, or when the other side is slow or often away.
+
+The question from stop 1 sums it up. If this part had failed, would the dispute still be open? If yes, send a message. If no, call.
+
+### Step 6: what's still open
+
+The next chapters close the gaps in our package: a message that can never be handled (16), lost news and repeated work (17), events in the wrong order (18), an event whose fields change (19), and a listener that falls behind unnoticed (23).
+
+<QuickCheck
+  question="Which of these should stay a plain function call?"
+  options={[
+    "Asking the ledger whether Acme's balance covers a payout that a person is waiting for",
+    "Telling the risk team that a dispute was opened",
+    "Passing evidence on to the card network, whose server is often away for minutes",
+    "Filing each outcome in the archive"
+  ]}
+  answer={0}
+  explain="Somebody waits for the answer, and nothing can go on without it. That's a query. The other three may happen later, and the network's server even forces us to keep trying."
+/>
+
+## Exercises
+
+Solve them on paper first. Then open the solution.
+
+<Exercise n={1} title="News or order?" level="easy">
+
+Each of these names is on a message, and each has something wrong with it. Say what the message should be, and give it a better name.
+
+1. the event `disputes.send_mail_to_merchant`
+2. the event `network.evidence_was_sent`, published when the card network has taken the evidence
+3. the command `ledger.hold_released`
+4. the message `disputes.is_dispute_open`
+
+<Solution>
+
+1. It's an order in an event's clothes. Say what happened, `disputes.dispute_opened`, or make it a real command, `notify.mail_merchant`.
+2. It's an event, but the word is taken. In our language, *sent* means that the merchant sent it to Meridian. This is `network.evidence_passed_on`.
+3. A command is an order: `ledger.release_hold`. The past tense belongs to the event that the ledger publishes afterwards, `ledger.hold_released`.
+4. That's a query. Whoever asks can't go on without the answer, so call the disputes part and skip the message.
+
+</Solution>
+
+</Exercise>
+
+<Exercise n={2} title="Read the thread" level="easy">
+
+These five messages were found in the stream. Who led to what? One message is missing from the list. Which one?
+
+| Id | Message | Request | Cause |
+|---|---|---|---|
+| a1 | evidence sent | r7 | |
+| b2 | pass evidence on | r7 | a1 |
+| c3 | dispute opened | r8 | |
+| d4 | dispute won | r7 | e5 |
+| f6 | release hold | r7 | d4 |
+
+<Solution>
+
+`r7` is one story, and `c3` has nothing to do with it. The evidence (`a1`) led to the command `b2`. Later the dispute was won (`d4`), and that led to `f6`.
+
+The missing one is `e5`. `d4` names it as its cause, and nobody has it. It carries the request `r7`, or `d4` wouldn't. It was probably the network's news about the outcome.
+
+With the request's id alone you wouldn't notice that one is missing.
+
+</Solution>
+
+</Exercise>
+
+<Exercise n={3} title="The slow archive" level="medium">
+
+The archive makes a PDF of each dispute, and a long one takes 45 seconds. The ack wait is 30 seconds. What happens to such a dispute? Name three ways to fix it, and choose one.
+
+<Solution>
+
+After 30 seconds the broker thinks that the archive died, and hands the message out again. If the archive has two copies, the other one starts the same PDF.
+
+1. **A longer ack wait**, say two minutes. The price: after a real crash, the dispute waits two minutes and not 30 seconds.
+2. **Say that you're still alive.** `msg.InProgress()` starts the broker's clock again. Our `Handler` doesn't see the broker's message, so `deliver` would have to call it every 10 seconds or so.
+3. **Split the work.** The handler only writes "make a PDF for D-17" into its own table and acks. Something else works through that table.
+
+For one slow listener, the first is enough. When handlers take minutes, use the second.
+
+</Solution>
+
+</Exercise>
+
+<Exercise n={4} title="The new name" level="hard">
+
+Dele still wants to rename `notify` to `mail`. A new name gets a new bookmark at the start of the stream, so every merchant would be mailed about every dispute of the last 90 days. How can the new listener begin where the old one stopped? Think about what `notify` leaves behind in the broker.
+
+<Solution>
+
+The old bookmark is still there after the program stops, and it knows how far it got. So stop the old version, read the bookmark, and make the new one start right after it:
+
+```go
+old, err := js.Consumer(ctx, "EVENTS", "notify")
+if err != nil {
+	return err
+}
+info, err := old.Info(ctx)
+if err != nil {
+	return err
+}
+_, err = js.CreateConsumer(ctx, "EVENTS", jetstream.ConsumerConfig{
+	Durable:        "mail",
+	FilterSubjects: []string{"event.disputes.dispute_opened"},
+	AckPolicy:      jetstream.AckExplicitPolicy,
+	DeliverPolicy:  jetstream.DeliverByStartSequencePolicy,
+	OptStartSeq:    info.AckFloor.Stream + 1,
+})
+```
+
+`AckFloor` is the number up to which everything is done. We tried it with five old messages, all done, and two new ones. The new bookmark had 2 messages waiting. A bookmark without a start had 7.
+
+If something after the floor was done already, it comes again. That's at least once, as always.
+
+And there's a cheaper answer: keep the name. It's data, like a table's name, and nobody outside sees it.
+
+</Solution>
+
+</Exercise>
+
+---
+
+## The Lab
+
+<Lab
+  title="Done Means Done"
+  archetype="fix-it"
+  difficulty="guided"
+  points={100}
+  hintCost={10}
+  verify="self-check"
+  expect="ALL CHECKS PASS"
+  objective="A tiny broker comes with this program, and it works. The three functions around it don't: news is stored more than once when a receipt gets lost, work disappears when the program dies, and nobody can tell what led to what. Fix publish, follow and work so that every check passes."
+  starter={`package main
+
+import (
+	"errors"
+	"fmt"
+)
+
+type Message struct {
+	ID, Subject, Data          string
+	CorrelationID, CausationID string
+}
+
+var (
+	ErrNoReceipt = errors.New("no receipt")
+	made         int
+)
+
+func newID() string { made++; return fmt.Sprintf("m%d", made) }
+
+// publish sends news and tries again until it has a receipt, five times at most.
+func publish(b *Broker, subject, data string) error {
+	for range 5 {
+		id := newID()
+		m := Message{ID: id, Subject: subject, Data: data, CorrelationID: id}
+		if b.Publish(m) == nil {
+			return nil
+		}
+	}
+	return ErrNoReceipt
+}
+
+// follow makes the message that follows from cause.
+func follow(cause Message, subject, data string) Message {
+	id := newID()
+	return Message{ID: id, Subject: subject, Data: data, CorrelationID: id}
+}
+
+// work handles one message. Done answers the broker "done", and NotDone "give
+// it to me again". The program can die at any moment inside handle.
+func work(d *Delivery, handle func(Message) error) {
+	d.Done()
+	if err := handle(d.Message); err != nil {
+		fmt.Println("note: the handler failed:", err)
+	}
+}
+
+// ── a small broker and the checks: do not edit. Run to verify your fix. ──
+
+type Broker struct {
+	stream       []Message
+	loseReceipts int // so many receipts get lost on the way back
+	waited       int // how often nobody answered
+}
+
+func (b *Broker) Publish(m Message) error {
+	known := false
+	for _, old := range b.stream {
+		known = known || old.ID == m.ID
+	}
+	if !known {
+		b.stream = append(b.stream, m)
+	}
+	if b.loseReceipts > 0 {
+		b.loseReceipts--
+		return ErrNoReceipt
+	}
+	return nil
+}
+
+type Delivery struct {
+	Message
+	answer string
+}
+
+func (d *Delivery) Done()    { d.answer = "done" }
+func (d *Delivery) NotDone() { d.answer = "not done" }
+
+// Deliver hands out each message until it's done, 10 times at most.
+func (b *Broker) Deliver(handle func(*Delivery) error) (deliveries int) {
+	for _, m := range b.stream {
+		for range 10 {
+			d := &Delivery{Message: m}
+			deliveries++
+			func() {
+				defer func() { _ = recover() }() // the program died, the broker didn't
+				work(d, func(Message) error { return handle(d) })
+			}()
+			if d.answer == "done" {
+				break
+			}
+			if d.answer == "" {
+				b.waited++
+			}
+		}
+	}
+	return deliveries
+}
+
+func main() {
+	ok := true
+	check := func(rule string, good bool) {
+		if !good {
+			fmt.Println("FAIL", rule)
+			ok = false
+		}
+	}
+
+	b := &Broker{loseReceipts: 2}
+	err := publish(b, "event.disputes.dispute_opened", "D-17")
+	check("news whose receipt got lost twice is in the stream once", err == nil && len(b.stream) == 1)
+
+	b = &Broker{stream: []Message{{ID: "a"}}}
+	mails, early := 0, false
+	n := b.Deliver(func(d *Delivery) error { early = d.answer != ""; mails++; return nil })
+	check("the broker hears 'done' after the work, not before", !early)
+	check("a message whose work is done isn't delivered again", mails == 1 && n == 1)
+
+	b, mails = &Broker{stream: []Message{{ID: "a"}}}, 0
+	tries := 0
+	b.Deliver(func(*Delivery) error {
+		if tries++; tries == 1 {
+			return errors.New("the mail server doesn't answer")
+		}
+		mails++
+		return nil
+	})
+	check("a handler that failed gets the message again", mails == 1)
+	check("a failure is answered with 'not done', so the broker needn't wait", mails == 1 && b.waited == 0)
+
+	b, mails = &Broker{stream: []Message{{ID: "a"}}}, 0
+	died := false
+	b.Deliver(func(*Delivery) error {
+		if !died {
+			died = true
+			panic("killed")
+		}
+		mails++
+		return nil
+	})
+	check("when the program dies during the work, the next one does it", mails == 1)
+
+	cause := Message{ID: "event-1", CorrelationID: "request-1"}
+	next := follow(cause, "command.network.pass_evidence_on", "D-17")
+	check("what follows from a message has the same correlation id", next.CorrelationID == "request-1")
+	check("what follows from a message names it as the cause", next.CausationID == "event-1")
+	check("what follows from a message has an ID of its own", next.ID != "" && next.ID != "event-1")
+
+	if ok {
+		fmt.Println("ALL CHECKS PASS")
+	}
+}`}
+  verifier="Loses two receipts and counts the messages in the stream. Lets the handler fail, kills the program during the work, and counts the mails. Checks the order of work and answer, and the ids of a message made with follow. Prints ALL CHECKS PASS."
+  hints={[
+    "The broker recognises a repeat by its ID. In publish, each try makes a new message with a new ID. Make the message once, before the loop.",
+    "In work, the first line says 'done' before anything is done. Call handle first. Then answer Done when it returned nil, and NotDone when it returned an error. When the program dies, nobody answers, and that's right.",
+    "follow needs three ids: a new one for the message itself, the CorrelationID of cause, and the ID of cause as CausationID."
+  ]}
+  flag="GO{done_means_done}"
+>
+
+None of these three mistakes shows up on a good day. Each needs a lost answer, a crash, or somebody who asks why.
+
+</Lab>
+
+<Recap>
+
+- **Calling everybody who wants to know** makes the caller wait for the slowest, fail with the weakest, and know them all.
+- **An event** says what happened, and nobody can refuse it. **A command** asks one part to do something. **A query** needs its answer now, so it stays a call.
+- **The publisher owns an event's shape, and the worker owns a command's.**
+- **A goroutine or a queue in memory** ends with the program. Killed 20 times, ours lost 2,795 of 4,611 pieces of news after `Publish` had returned nil.
+- **A broker keeps messages in a program of its own.** Without a receipt you know nothing, so send the same message with the same ID again. By default, JetStream's receipt comes before the disk has the message.
+- **Acknowledge after the work.** Without an answer, the message comes again. That's at least once: nothing was lost in 20 kills, and 20 merchants got two mails.
+- **Take only as many messages as you can finish** within the ack wait.
+- **A correlation id** finds everything that one request set off, and **a causation id** says what led to what. The context carries them.
+- **Saving and then publishing has a gap** that no broker can close. Chapter 17 does.
+
+</Recap>
+
+<Scoreboard
+  streak={15}
+  items={[
+    { label: "Quick check: the hold", kind: "quiz", points: 10, done: false },
+    { label: "Quick check: time has run out", kind: "quiz", points: 10, done: false },
+    { label: "Quick check: when the queue is full", kind: "quiz", points: 10, done: false },
+    { label: "Quick check: a new name", kind: "quiz", points: 10, done: false },
+    { label: "Quick check: the lost ack", kind: "quiz", points: 10, done: false },
+    { label: "Quick check: call or message", kind: "quiz", points: 10, done: false },
+    { label: "Exercise 1: news or order", kind: "exercise", points: 10, done: false },
+    { label: "Exercise 2: read the thread", kind: "exercise", points: 10, done: false },
+    { label: "Exercise 3: the slow archive", kind: "exercise", points: 15, done: false },
+    { label: "Exercise 4: the new name", kind: "exercise", points: 20, done: false }
+  ]}
+  flag={{ label: "Lab: Done Means Done", captured: false, points: 100 }}
+/>
+
+<Narrator>
+The noticeboard now has a keeper who writes everything down, demands a signature, and pins up every unsigned notice again after thirty seconds. Insufferable. I've asked them to teach me.
+</Narrator>
+
+Chapter 16 looks at the listeners themselves: what a handler does with a message that fails now, one that will always fail, and one that nobody can read.

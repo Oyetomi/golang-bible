@@ -11,6 +11,8 @@ prerequisites: ["event-driven-kafka"]
 
 Chapters 4 and 5 built Meridian's event handling by hand: an outbox relay, an inbox, consumer groups, acknowledgements, retries, a dead-letter stream. Every one of those was a loop of Redis calls, and every service that handles events needs the same loops again. **Watermill** is the Go library that packages them: one interface for publishing and subscribing over any transport, a router that runs handlers and acknowledges messages, middleware for retries, poison queues and panics, a typed CQRS layer, and the outbox as a component.
 
+<Define term="Middleware">A wrapper function that takes a handler and returns a new handler to run cross-cutting logic before and/or after it — whether `func(http.Handler) http.Handler` for HTTP (Part 1) or `func(message.HandlerFunc) message.HandlerFunc` for Watermill messages here (retrying failures, catching panics, or routing exhausted messages to a poison queue). Middleware stacks in layers, so the order you attach it in decides which wrapper runs first and which sees an error first — a difference this chapter measures.</Define>
+
 This chapter rebuilds Meridian's receipts flow on Watermill 1.5.3 and measures what each piece does, including the places where it quietly does less than its name suggests: a retry hook that doesn't fire on every retry, middleware whose order changes the outcome, and a deduplicator that forgets on restart.
 
 Six stops. If you get lost, come back here:
@@ -78,11 +80,15 @@ A Go 1.27 module, `wm`, with Watermill v1.5.3, `watermill-redisstream` v1.4.5 (R
 
 ### Step 1: the message
 
-Everything in Watermill moves as a `*message.Message`: a **UUID** (unique per message), **metadata** (string key-value pairs that travel with it, like HTTP headers: a correlation id, a trace id, the reason a message was poisoned), and a **payload** of bytes. Watermill doesn't care what the payload is; marshalling is yours, or the CQRS component's (stop 5). A message also carries `Ack()` and `Nack()`: the subscriber's way of telling the broker it's done (chapter 5, stop 4), or that it should be redelivered.
+Everything in Watermill moves as a `*message.Message`: a **UUID** (a 128-bit identifier that is unique in practice for each message), **metadata** (string key-value pairs that travel with it, like HTTP headers: a correlation id, a trace id, the reason a message was poisoned), and a **payload** of bytes. Watermill doesn't care what the payload is; **marshalling** — turning a Go value into bytes, and back — is yours, or the CQRS component's (stop 5). A message also carries `Ack()` and `Nack()`: the subscriber's way of telling the broker it's done (chapter 5, stop 4), or that it should be redelivered.
 
 ### Step 2: two interfaces
 
+<Define term="Publisher and subscriber">A publisher writes messages to a topic; a subscriber reads them. Watermill makes each one a small Go interface, so the same handler can run on any transport that implements them.</Define>
+
 Every transport implements two interfaces: `message.Publisher` (`Publish(topic, messages...)`) and `message.Subscriber` (`Subscribe(ctx, topic)` returning a channel of messages). There are implementations for Kafka, NATS, RabbitMQ, Google Pub/Sub, AWS SNS/SQS, Redis streams, PostgreSQL and MySQL, and `GoChannel`, an in-memory one for tests and single-process wiring. So a handler written against them runs on any of those. Here the receipts handler runs on `GoChannel` and then on a Redis stream, unchanged:
+
+Watch the handler below: it takes a message and returns messages, and never names a transport.
 
 ```go noverify
 // main.go, lines 20–43
@@ -143,7 +149,11 @@ A **router** is the loop every consumer from chapter 5 wrote by hand: subscribe 
 
 ### Step 2: kill it
 
+<Define term="Consumer group">A named set of consumers sharing a subscription. Each message goes to one member of the group, not to all of them, so several copies of a service can share the work; a second group on the same topic sees every message independently. [Chapter 5](/part-3/messaging-pubsub-foundations) built one on Redis; here the group is the set of router processes reading the same stream.</Define>
+
 The receipts service is a router on a Redis consumer group. Each receipt takes 5 ms, and the subscriber is configured to take over messages another consumer has held for more than a second:
+
+Watch `ClaimInterval` and `MaxIdleTime`: together they decide when a second consumer may take over a message from one that died.
 
 ```go noverify
 // main.go, lines 23–44
@@ -181,6 +191,10 @@ run 3: r1 killed with 3 pending; after r2: 2000 of 2000 events got a receipt, 1 
 
 Each time: 3 messages pending when `r1` died, all claimed by `r2`, **2,000 of 2,000 receipts sent**, and exactly **one** sent twice. Compare chapter 5's worker, which acknowledged a batch of 50 at the end: 2 to 23 duplicates per crash. The router acknowledges **each message as soon as its handler returns**, so at most the handful in flight can be redelivered, and only one of those had actually finished. Watermill doesn't make handling exactly-once (nothing can, chapter 4, stop 4), but it keeps the window small, and the rest is still the inbox's job.
 
+<Define term="At-least-once">A delivery guarantee: every message is handled at least once, but a crash between handling and acknowledging can cause a second delivery. It never silently drops a message; the duplicates become the consumer's job.</Define>
+
+<Define term="Inbox">A table of event ids already applied, written in the same database transaction as the effect. A redelivery whose id is already in the table changes nothing, so at-least-once delivery produces one effect per event. [Chapter 4](/part-3/idempotency-exactly-once) builds one.</Define>
+
 <QuickCheck
   question="Why did the Watermill router leave at most one duplicate receipt per crash, against up to 23 for chapter 5's batch worker?"
   options={[
@@ -203,7 +217,9 @@ A Watermill **middleware** is a function that takes a handler and returns a new 
 
 - `Retry`: call the handler again on error, with exponential backoff, up to `MaxRetries` times.
 - `PoisonQueue`: when the handler fails, publish the message to a poison topic (with the error in its metadata) and report success, so the broker stops redelivering it. Chapter 5's dead-letter stream, packaged.
-- `Recoverer`: turn a panic in the handler into an error, so one bad message can't crash the service.
+- `Recoverer`: turn a panic in the handler into an ordinary error, so retry middleware outside it can retry the message. Watermill's router already recovers a panic on its own and nacks the message; the Recoverer is what lets the in-process retries see it.
+
+Two shapes are easy to mix up. `middleware.PoisonQueue(pub, topic)` is a **constructor** that returns the middleware and an error, so its result goes straight into `AddMiddleware`. `middleware.Retry{…}` is a config struct whose `.Middleware` method builds the wrapper. There is no `NewPoisonQueue`, and the value `PoisonQueue` returns is a function, not a struct, so it has no `.Middleware` field.
 
 ### Step 2: order changes the outcome
 
@@ -289,13 +305,23 @@ retry, then poison: receipts sent  898, handler calls 1000, panics recovered 1, 
   explain="Inside the retry, the poison queue turns every first failure into a success and dead-letters it. Measured: 102 poisoned instead of 1."
 />
 
+<UnderTheHood title="The path of one message through the router">
+
+The subscriber hands the router a message, and the router doesn't process it there: `go h.handleMessage(msg)` — one goroutine per message, so a slow handler delays only its own message. That is also the crash window: several messages are mid-handler at any instant, and a `SIGKILL` catches them there.
+
+The middleware chain inside is built by wrapping in reverse: the handler is wrapped by the last middleware added, that result by the one before it, and so on, which is why the first added is outermost. `AddMiddleware(retry, poison)` therefore runs PoisonQueue inside the retries, and it sees every failed attempt — 898 receipts, 102 poisoned. `AddMiddleware(poison, retry)` wraps PoisonQueue outside, so it sees only failures that exhausted every retry — 999 receipts, the always-failing event dead-lettered.
+
+Only when the chain returns `nil` and everything the handler produced has been published is the message `Ack`ed. An error, a failed publish, or a panic ends in `Nack`; a panic that no Recoverer turned into an error is caught by the router's own deferred `recover`, so the message is nacked without the retries seeing an error. The ack is the last thing that happens to a message, per message — so the window is the 3 in flight when the router was killed, not a batch of 50. That is the whole difference between one duplicate in 2,000 here and 2 to 23 per crash in chapter 5.
+
+</UnderTheHood>
+
 ## Deduplication
 
 *Stop 4 of 6.*
 
 ### Step 1: the Deduplicator
 
-Watermill has a `Deduplicator` middleware: it computes a key for each message and drops messages whose key it has seen within a time window. By default the key is an Adler-32 hash of the **payload** (not the UUID), and keys are kept in a map in the process's memory for a minute. Here it runs with SHA-256 and a ten-minute window, over the 3,126 entries stop 6's outbox run produced (3,000 payments, 126 of them published twice):
+Watermill has a `Deduplicator` middleware: it computes a key for each message and drops messages whose key it has seen within a time window. By default the key is an Adler-32 checksum of the **payload** (not the UUID) — a fast, weak 32-bit hash — and keys are kept in a map in the process's memory for a minute. Here it runs with SHA-256 (a strong 256-bit hash) and a ten-minute window, over the 3,126 entries stop 6's outbox run produced (3,000 payments, 126 of them published twice):
 
 ```go noverify
 // main.go, lines 39–49
@@ -349,6 +375,8 @@ So the Deduplicator is a cheap filter for duplicates that arrive close together,
 Watermill's `cqrs` component makes both typed: you publish a Go struct on an `EventBus` or `CommandBus`, and handlers are ordinary functions of that struct, `func(ctx, *PaymentSucceeded) error`. It handles marshalling (JSON here), names (the struct name picks the topic), and wiring handlers to subscribers.
 
 ### Step 2: measured
+
+Watch two things in the configuration below: each event handler builds its subscriber with its own consumer group, so every handler sees every event; the command processor uses one group, `mailer`, so each command reaches one handler.
 
 ```go noverify
 // main.go, lines 19–31
@@ -445,7 +473,21 @@ published 500 PaymentSucceeded events
 
 ### Step 1: the SQL publisher in a transaction
 
+<Define term="Outbox">A table in the payment's own database, written in the same transaction as the payment. A relay reads it and publishes each row to the broker, so a committed payment always has an event to publish even if the broker is down at commit time. Chapter 4 built one by hand; this stop uses Watermill's.</Define>
+
 Chapter 4 wrote an outbox table and a relay by hand. Watermill has both parts. `watermill-sql` publishes messages as rows in a PostgreSQL table, and its publisher can be bound to an open database transaction (`TxFromPgx`), so the message's `INSERT` commits or rolls back with everything else in it. The `forwarder` component then wraps each message in an envelope that records its real destination topic, and a `Forwarder` process reads the table and publishes each message to that topic on the real broker:
+
+Watch where `wsql.NewPublisher` is created: inside `pgx.BeginFunc` and bound to `tx` with `TxFromPgx`, so the message's row commits with the ledger postings. The `forward` case is the relay that later moves those rows to Redis.
+
+<CodeWalk
+  title="Watermill transaction-bound outbox publisher and Redis forwarder"
+  steps={[
+    { lines: "3-18", note: "Binds Watermill's SQL publisher directly to the active pgx.Tx so ledger postings and the outbox insert commit atomically.", pose: "guard", role: "guard", state: "ok" },
+    { lines: "19-28", note: "forwarder.NewPublisher wraps the real Redis topic into the outbox envelope for deferred delivery.", pose: "run" },
+    { lines: "29-49", note: "The forward subcommand polls Postgres with a SQL subscriber and streams committed events out to Redis Streams asynchronously.", beat: "solution", pose: "happy", state: "done" }
+  ]}
+  caption="Watermill composes the same transactional outbox pattern cleanly over pgx without hand-rolled relay SQL."
+>
 
 ```go noverify
 // main.go, lines 43–90
@@ -499,6 +541,8 @@ Chapter 4 wrote an outbox table and a relay by hand. Watermill has both parts. `
 	}
 ```
 
+</CodeWalk>
+
 ### Step 2: kill the forwarder
 
 3,000 payments posted to chapter 2's ledger, each with its `payment.succeeded` message in the same transaction; the forwarder started and killed with `SIGKILL` three times while they ran, then run to the end:
@@ -519,12 +563,12 @@ Chapter 4 wrote an outbox table and a relay by hand. Watermill has both parts. `
   customers={[{ id: "m", label: "payment #1742", role: "banker", look: "pink" }]}
   events={[
     { at: 0, who: "m", to: "w0", say: "post + publish", note: "A payment posts to the ledger; Watermill's SQL publisher, bound to the same transaction, inserts its payment.succeeded message into the outbox table." },
-    { at: 1.0, who: "m", to: "queue", account: "o", balance: "1", flash: "ok", note: "Both commit together. The message is safe in PostgreSQL, whatever happens to the broker." },
+    { at: 1.0, who: "m", to: "queue", say: null, account: "o", balance: "1", flash: "ok", note: "Both commit together. The message is safe in PostgreSQL, whatever happens to the broker." },
     { at: 2.0, who: "m", to: "w1", say: "XADD to wm:payments.succeeded", note: "The Forwarder reads it, unwraps the envelope, and publishes it to its real topic." },
     { at: 2.8, account: "s", balance: "1", flash: "ok" }, { at: 3.2, who: "m", say: "SIGKILL before acking", mood: "bad", beat: "problem", note: "The Forwarder is killed after publishing, before recording the row as consumed." },
     { at: 4.2, who: "m", to: "queue", say: "still unconsumed", mood: "wait", note: "The row is still there, unconsumed. Nothing is lost." },
     { at: 5.2, who: "m", to: "w1", say: "XADD again" }, { at: 6.0, account: "s", balance: "2", flash: "bad", note: "The restarted Forwarder publishes it again. Measured: 3,126 stream entries for 3,000 payments, none missing." },
-    { at: 7.0, who: "m", to: "street", say: "consumers must dedupe", mood: "ok", beat: "solution", note: "At least once, never zero times: the duplicates are for the consumer's inbox (chapter 4) or, within one process, the Deduplicator (stop 4)." }
+    { at: 7.0, who: "m", to: "street", say: "dedupe", mood: "ok", beat: "solution", note: "At least once, never zero times: the duplicates are for the consumer's inbox (chapter 4) or, within one process, the Deduplicator (stop 4)." }
   ]}
   caption="Watermill packages chapter 4's outbox. It can't change what an outbox is: at least once, filtered downstream."
 />
@@ -619,7 +663,7 @@ You gain control (transforming or filtering messages on the way, one table per t
   hintCost={10}
   verify="self-check"
   expect="ALL CHECKS PASS"
-  objective="Fix three middleware and the chain that combines them: retry makes one call too few, the recoverer doesn't recover, and chain puts the poison queue inside the retries, so every first failure is dead-lettered. The chain must retry transient failures, turn panics into retryable errors, and dead-letter only what retries couldn't fix."
+  objective="Fix the three faulty functions: retry makes one call too few, the recoverer doesn't recover, and chain puts the poison queue inside the retries, so every first failure is dead-lettered. The chain must retry transient failures, turn panics into retryable errors, and dead-letter only what retries couldn't fix."
   starter={`package main
 
 import (

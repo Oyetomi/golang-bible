@@ -3,6 +3,7 @@
 import { useEffect } from "react";
 import { usePathname } from "next/navigation";
 import { scanLine, type LensDiagram, type LensHit } from "@/lib/golens";
+import { scheduleIdle } from "@/lib/idle";
 
 /* GoLens: every Go code block can explain its own syntax.
 
@@ -26,8 +27,7 @@ export function GoLens() {
   const pathname = usePathname();
   useEffect(() => {
     // After CodeEnhancer and CodeFold have settled.
-    const t = window.setTimeout(scanAll, 140);
-    return () => window.clearTimeout(t);
+    return scheduleIdle(scanAll, 900);
   }, [pathname]);
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => e.key === "Escape" && hideCard(0);

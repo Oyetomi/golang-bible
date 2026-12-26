@@ -122,7 +122,7 @@ The service is chapter 8's cinema, now with Redis as its store, running in Docke
                                    └──4318 OTLP traces──▶ jaeger ◀──────────16686── you
 ```
 
-The debug listener (pprof, expvar and now `/metrics`) is only reachable inside the Docker network, the way a Prometheus in a Kubernetes cluster scrapes pods over the cluster network: no public port. All the instrumentation is in one file, `obs.go`. Each stop below shows the part of it that it explains, next to what it produces. It's part of the cinema's `main` package, and its imports already show the three signals: `log/slog` for logs, Prometheus's client for metrics, and OpenTelemetry for traces:
+The debug listener (pprof, expvar and now `/metrics`) is only reachable inside the Docker network, the way a Prometheus in a Kubernetes cluster scrapes pods over the cluster network: no public port. Traces leave on port 4318 using **OTLP** (OpenTelemetry Protocol, the standard wire format for exporting telemetry) to Jaeger. All the instrumentation is in one file, `obs.go`. Each stop below shows the part of it that it explains, next to what it produces. It's part of the cinema's `main` package, and its imports already show the three signals: `log/slog` for logs, Prometheus's client for metrics, and OpenTelemetry for traces:
 
 ```go noverify title="cinema/cmd/cinema/obs.go · lines 1–24"
 package main
@@ -170,7 +170,8 @@ And the wiring in `main`:
 // main.go, lines 163–172
 	a := &api{store: tracedStore{store}, hold: *hold}
 
-	// The debug endpoints live on their own listener, bound to localhost:
+	// The debug endpoints live on their own listener (localhost by default,
+	// or :6060 inside the private Docker network with no published host port):
 	// /debug/pprof/ (net/http/pprof), /debug/vars (expvar) and /metrics
 	// (Prometheus) on http.DefaultServeMux.
 	http.Handle("/metrics", promhttp.Handler())
@@ -180,7 +181,7 @@ And the wiring in `main`:
 	log.Fatal(http.ListenAndServe(*addr, traced(observe(newMux(a)))))
 ```
 
-`traced(observe(newMux(a)))`: the request enters the OpenTelemetry handler first (which starts the span), then our logging and metrics wrapper, then the mux. The store is wrapped too: `tracedStore{store}` adds a span around every store call.
+`traced(observe(newMux(a)))`: the request enters the OpenTelemetry handler first (which starts the span), then our logging and metrics wrapper, then the mux. The store is wrapped too: `tracedStore{store}` adds a span around every store call. (In production, pair `defer shutdown(...)` with graceful `http.Server.Shutdown` rather than `log.Fatal`, because `log.Fatal` calls `os.Exit` without running deferred functions and would drop buffered spans on exit.)
 
 <CinemaAnim
   title="Redis goes down on opening night"
@@ -283,7 +284,7 @@ A log pipeline (Loki, Elasticsearch, CloudWatch) can now filter on `status >= 50
 
 ### Step 2: levels, and a bug the switch to slog exposed
 
-Requests that end in a 5xx are logged at `ERROR`. And the first time Redis went down, this line appeared:
+Requests that end in a 5xx (500-series server error) are logged at `ERROR`. And the first time Redis went down, this line appeared:
 
 ```text
 {"time":"2026-09-27T03:02:09.996938875Z","level":"INFO","msg":"store error: dial tcp: lookup cinema-redis on 127.0.0.11:53: no such host"}
@@ -324,7 +325,7 @@ Two lines, one trace ID: the cause and its effect, joinable.
 
 <UnderTheHood title="How slog stays cheap">
 
-A `slog.Logger` checks the level before doing any work (`Enabled`), so a disabled `Debug` call costs a comparison. Key-value arguments are converted to `slog.Attr` values without allocating for common types (`slog.Value` stores small values inline), and the JSON handler appends directly into a pooled buffer. The `...Context` variants pass the context to the handler, which is how handlers that add the trace ID automatically work.
+A `slog.Logger` checks the level (`Enabled`) before building a record or formatting anything, so a disabled `Debug` call returns right away (though Go still evaluates any argument expressions you pass, so defer expensive work with `Enabled` or `slog.LogValuer`). Common types fit inline inside `slog.Value` without heap boxing when you use typed `slog.Attr` constructors (`slog.LogAttrs` with `slog.String`, `slog.Int`, …), whereas plain `args ...any` key-value pairs can still allocate when boxing dynamic values; the JSON handler then appends directly into a pooled byte buffer. The `...Context` variants pass the context to the handler, which is how custom handlers that extract the trace ID automatically work.
 
 </UnderTheHood>
 
@@ -352,9 +353,9 @@ Logs describe events one at a time; **metrics** are numbers aggregated as they h
 - `cinema_http_request_duration_seconds{route}`: a **histogram**: counts of requests per latency bucket (0.5 ms, 1 ms, 2.5 ms … 1 s), from which Prometheus estimates percentiles.
 - `cinema_holds_total{result}`: hold outcomes, `ok`, `taken` or `error`.
 
-Labels are the dimensions you can slice by. Every distinct combination of label values is a separate time series stored forever, so labels must have few values: `route` is the pattern (a handful), never the path (one per seat, per movie, per user: unbounded). The lab is about exactly this.
+Labels are the dimensions you can slice by. Every distinct combination of label values creates its own time series in Prometheus—a label with many distinct values has high **cardinality**—so labels must come from a small, bounded set: `route` is the pattern (a handful), never the path (one per seat, per movie, per user: unbounded), or memory and query cost grow without bound. The lab is about exactly this.
 
-Three metrics, registered once at package level (`promauto` registers them with the default registry, which is what `/metrics` serves). A **counter** only goes up; a **histogram** sorts each observation into buckets, which is what lets Prometheus compute percentiles later. The buckets are chosen around this service's real latencies, 0.5 ms to 1 s. Every label value creates a separate time series, so labels must come from a small, fixed set:
+The three metrics are registered once at package level (`promauto` registers them with the default registry, which is what `/metrics` serves), with histogram buckets chosen around this service's real latencies, 0.5 ms to 1 s:
 
 ```go noverify title="cinema/cmd/cinema/obs.go · lines 26–44"
 // ── metrics ─────────────────────────────────────────────────────────────
@@ -408,7 +409,7 @@ sum(rate(cinema_http_requests_total{route="POST …/hold"}[1m]))`}
   options={["0", "no data at all", "NaN", "1"]}
   answer={1}
   output={`(no data)`}
-  explain={"With no 5xx responses there is no 5xx series to sum, so the numerator is an empty result, not zero, and dividing empty by anything is empty. The SLI disappears precisely when everything is healthy. Stop 4 fixes it with `or vector(0)`."}
+  explain={"With no 5xx responses there is no 5xx series to sum, so the numerator is an empty result, not zero, and dividing empty by anything is empty. The SLI (Service Level Indicator, stop 4) disappears precisely when everything is healthy. Stop 4 fixes it with `or vector(0)`."}
 />
 
 With steady traffic running (holds and viewers), real answers from the Prometheus HTTP API:
@@ -433,7 +434,7 @@ Reading them:
 
 - **`rate(counter[1m])`** turns an ever-growing counter into a per-second rate over the last minute: about 2,775 seat maps a second, 23 hold attempts a second.
 - **`histogram_quantile(0.99, …)`**: 99% of seat maps took under 0.97 ms, and 99% of holds under 6.3 ms. The `le` label ("less than or equal") is the bucket boundary; percentiles are interpolated within buckets, so they're only as precise as the buckets you chose.
-- **Most holds are 409, and that's fine.** Every seat ends up held, so most attempts are "taken". A 409 is the service working correctly; only 5xx counts as failure. Deciding what "failure" means is the first step of an SLO.
+- **Most holds are 409, and that's fine.** Every seat ends up held, so most attempts are "taken". A 409 is the service working correctly; only 5xx counts as failure. Deciding what "failure" means is the first step of an SLO (Service Level Objective, stop 4).
 
 These four questions are the **RED** method for any request-driven service: **R**ate, **E**rrors, **D**uration. For resources (CPU, connection pools, queues) the equivalent is **USE**: Utilization, Saturation, Errors.
 
@@ -459,7 +460,7 @@ A **trace** is the tree of work done for one request, possibly across many servi
 
 `otelhttp.NewHandler` starts a server span per request, named after the route pattern. `tracedStore` starts a child span around each store call, with the movie and seat as attributes, and records errors. Spans are batched and sent over OTLP to Jaeger, which stores them and has a query API.
 
-Tracing needs one setup call: an exporter that sends spans to Jaeger over OTLP/HTTP, a provider that batches them, the service name, and the W3C `traceparent` header as the way trace IDs travel between services:
+Tracing needs one setup call: an exporter that sends spans to Jaeger over OTLP/HTTP, a provider that batches them, the service name, and the W3C (World Wide Web Consortium) `traceparent` header as the way trace IDs travel between services:
 
 ```go noverify title="cinema/cmd/cinema/obs.go · lines 92–108"
 // ── tracing ─────────────────────────────────────────────────────────────
@@ -618,8 +619,8 @@ Telemetry is only worth something if it leads to action. This stop turns the met
 
 ### Step 1: SLI, SLO, error budget
 
-- **SLI** (indicator): a measurement of what users experience. For holds: the fraction of hold requests that fail with a 5xx.
-- **SLO** (objective): the target for it. Here: **99.9% of holds succeed**, measured over 30 days.
+- **SLI** (Service Level Indicator): a measurement of what users experience. For holds: the fraction of hold requests that fail with a 5xx.
+- **SLO** (Service Level Objective): the target for it. Here: **99.9% of holds succeed**, measured over 30 days.
 - **Error budget**: what the SLO allows to fail: 0.1%. Over 30 days, that's 43.2 minutes' worth of total failure. Spend it on deploys and experiments; when it's gone, slow down.
 
 The SLI as a Prometheus recording rule, and the alert, in `rules.yml`:
@@ -656,7 +657,7 @@ $ cinema:hold_error_ratio:rate1m          # with or vector(0)
   {} => 0
 ```
 
-No 5xx responses means no 5xx series; `sum` of nothing is an empty result, not 0; and dividing empty by anything is empty. A dashboard would show a gap, and an alert comparing it to a threshold would never evaluate. `or vector(0)` substitutes a real zero.
+No 5xx responses means no 5xx series; `sum` of nothing is an empty result, not 0; and dividing empty by anything is empty. A dashboard would show a gap precisely when availability is 100%, a `1 - error_ratio` availability graph would disappear too, and any rule expecting a sample (such as an absence check or a `<` availability alert) would have nothing to compare. `or vector(0)` substitutes a real zero.
 
 ### Step 2: burn rate, and the incident
 
@@ -675,7 +676,7 @@ t=26s  ratio=0.9633874479725139   alerts: HoldErrorBudgetFastBurn firing value=0
 t=51s  ratio=0.9825474584308594   alerts: HoldErrorBudgetFastBurn firing value=0.983
 ```
 
-**Pending at 10 s** (the condition is true, waiting out `for: 10s`), **firing at 21 s**. The service never went down; its `/seats` endpoint went on answering from its own process. Only a signal defined as "can customers hold seats" noticed.
+**Pending at 10 s** (the condition is true, waiting out `for: 10s`), **firing at 21 s**. The service process never crashed—Prometheus still scraped `/metrics` cleanly, and a plain "is the process up?" liveness check stayed green while store-backed requests returned 500. Only a signal defined as "can customers hold seats" noticed.
 
 ### Step 3: from alert to cause
 
@@ -717,8 +718,8 @@ What did the incident cost? Roughly 70 seconds at about 95% of holds failing: ab
 <ConceptGrid cols={2}>
   <ConceptCard label="Alert on symptoms">Customers can't hold seats (the SLI), not "Redis CPU high". Symptoms catch causes you didn't predict: here, a stopped container.</ConceptCard>
   <ConceptCard label="Debug with causes">Once paged, dashboards, logs and traces explain why. The trace named the cause in one line.</ConceptCard>
-  <ConceptCard label="Every page needs an action">If nobody would do anything at 3 a.m. about it, it's a ticket or a dashboard, not a page.</ConceptCard>
-  <ConceptCard label="Postmortem without blame">Write down what happened, how it was detected (21 s), how it was fixed, and what would have caught it earlier. The system failed, not a person.</ConceptCard>
+  <ConceptCard label="Every page needs an action">If nobody would do anything at 3 a.m. about it, it's a ticket or a dashboard, not a page—unactionable pages cause alert fatigue and make on-call engineers miss real outages.</ConceptCard>
+  <ConceptCard label="Postmortem without blame">Write down what happened, how it was detected (21 s), how it was fixed, and what would have caught it earlier. The system failed, not a person—blaming people makes teams hide mistakes instead of fixing the underlying weakness.</ConceptCard>
 </ConceptGrid>
 
 <QuickCheck
@@ -806,7 +807,7 @@ The checkout service from chapter 3 calls the cinema service. What must each sid
 
 <Solution>
 
-The caller makes its request with an instrumented client (`&http.Client{Transport: otelhttp.NewTransport(http.DefaultTransport)}`) and passes its request context (`req.WithContext(ctx)` or `NewRequestWithContext`), so the transport injects `traceparent`. The cinema service already extracts it (`otelhttp.NewHandler`, with the TraceContext propagator set). Both export to the same backend. Check: fetch the trace by ID from Jaeger and confirm the cinema server span's parent is the checkout's client span, exactly as the curl experiment showed with a hand-written `traceparent`.
+The caller configures tracing and the `TraceContext` propagator (`otel.SetTextMapPropagator(propagation.TraceContext{})`—the default global propagator is a no-op), makes its request with an instrumented client (`&http.Client{Transport: otelhttp.NewTransport(http.DefaultTransport)}`), and passes its request context (`req.WithContext(ctx)` or `http.NewRequestWithContext`), so the transport injects `traceparent`. The cinema service already extracts it (`otelhttp.NewHandler`, with the TraceContext propagator set). Both export to the same backend. Check: fetch the trace by ID from Jaeger and confirm the cinema server span's parent is the checkout's client span, exactly as the curl experiment showed with a hand-written `traceparent`.
 
 </Solution>
 
@@ -836,7 +837,7 @@ The error ratio was around 0.91 to 0.98 for roughly 70 s (from stopping Redis un
   hintCost={15}
   verify="self-check"
   expect="ALL CHECKS PASS"
-  objective="A metrics middleware in front of a real httptest cinema server counts requests per (route, status code), like cinema_http_requests_total. It labels by URL path (one series per seat), records every request as 200 (it never sees the status the handler wrote), and its error-ratio SLI returns NaN when there's no traffic. Fix observe and errorRatio: label by the route pattern the mux matched, record the real status, and return 0 when there are no requests."
+  objective="A metrics middleware in front of a real httptest cinema server counts requests per (route, status code), like cinema_http_requests_total. It labels by URL path (one series per seat), records every request as 200 (it never sees the status the handler wrote), and its error-ratio SLI returns NaN (Not a Number) when there's no traffic. Fix observe and errorRatio: label by the route pattern the mux matched, record the real status, and return 0 when there are no requests."
   starter={`package main
 
 import (
@@ -980,7 +981,7 @@ func main() {
   flag="GO{pattern_labels_real_status_and_no_nan}"
 >
 
-These are the same three problems the chapter met with the real service: path labels explode cardinality, the status is only knowable by wrapping the ResponseWriter (exactly what `statusRecorder` in `obs.go` does), and an SLI that disappears when there's no traffic (the PromQL version needed `or vector(0)`).
+These are the same three problems the chapter met with the real service: path labels explode cardinality, the status is only knowable by wrapping the ResponseWriter (exactly what `statusRecorder` in `obs.go` does), and an SLI that breaks on zero counts (no traffic divides `0/0` to `NaN` in Go, just as zero 5xx series produced an empty result in PromQL until `or vector(0)` supplied a zero).
 
 </Lab>
 

@@ -1,8 +1,17 @@
 # Accuracy audit — part-3/05-messaging-pubsub-foundations
 
-Tier-2 chapter (correctness-critical: delivery guarantees / ordering / acks / DLQ). Report-only; no edits applied to the content file.
+Tier-2 chapter (correctness-critical: delivery guarantees / ordering / acks / DLQ). Proofread verified & updated (2026-12-25, Go 1.27.4).
 
-## Critical finding (the assigned landmine: "exactly-once delivery")
+## Proofread pass updates (2026-12-25)
+
+| Claim / item | Verdict | Source / verification | Status |
+|---|---|---|---|
+| Prior audit IMPRECISE item (Kafka in per-message ack-timer list) | ALREADY REMOVED before this pass | Chapter was rebuilt on Go 1.27 + Redis 8 streams; accurately covers Redis `XREADGROUP`, PEL, `XAUTOCLAIM`, `XPENDING`, and `client-output-buffer-limit pubsub 32mb 8mb 60`. | Verified in file |
+| `PubSubAnim` Frame 2–3 (lines 315–318): `cap: 100000`, `queued: 91967` ("buffered, unread: ~92,000") before disconnecting at Redis's 32 MB buffer limit | **WRONG (buffer-math contradiction + mobile right-edge clip)** | At 1 KB per event (line 325), 92,000 buffered events would be ~92 MB, which cannot sit in Redis's 32 MB `client-output-buffer-limit pubsub` before disconnect (`91,967` was total missed across the burst, not buffered simultaneously). Also caused `91967/100000` to clip against `.psb-sub`'s right border at 390px. | **FIXED** — set `cap: 32000` (~32 MB), `queued: 28000` → `32000` → `0`, separated `buffered` (`~28 MB`) from `lost` (`91,967`). Re-verified 0 clipping at 390×844. |
+| `BankAnim #1` & `#2` customer label overlaps at 390px | **VISUAL OVERLAP** | `#4 pay` / `#5 ref` resolved `12.88px` overlap to `0px` (`6.14px` gap); `#812` / `#813` / `#861` reduced `11.52px` (`"evt evt evt 861"`) to readable `3.92px` edge touch. | **FIXED** |
+| `<CodeWalk>` line ranges (`offline`), Redis track lesson 13 cross-link, Lab starter (`Handle It Once`) | VERIFIED | All 6 `<CodeWalk>` line ranges exact (`18-20`, `22-37`, `38-52`, `54-58`, `59-73`, `76-89`); `content/track-redis/13-redis-pubsub.mdx` confirmed; Lab starter failed all 3 checks cleanly on Go 1.27.4. | Verified |
+
+## Critical finding (prior audit)
 
 **Framed correctly.** The `<Define term="Exactly-once delivery">` says *"'Exactly-once' is usually a processing/effect guarantee, not a simple delivery guarantee … the pragmatic answer is effectively exactly-once: at-least-once delivery with idempotent consumers."* The prose section and the ConceptGrid repeat this. No claim of true exactly-once *delivery*. No defect on the landmine.
 

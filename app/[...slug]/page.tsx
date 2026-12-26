@@ -1,11 +1,15 @@
 import { notFound } from "next/navigation";
 import { MarkRead } from "@/components/nav/MarkRead";
 import { chapters, chapterByHref } from "@/lib/manifest";
-import { renderChapter, chapterExists } from "@/lib/content";
+import { chapterExists, prepareChapters, renderChapter } from "@/lib/content";
 import { ComingSoon } from "@/components/course/server";
 import { ChapterPagination } from "@/components/nav/ChapterPagination";
 import { ReaderBar } from "@/components/course/ReaderBar";
 import { ChapterMeta } from "@/components/nav/ChapterMeta";
+import { ChapterProgress } from "@/components/course/Progress";
+import { OnThisPage } from "@/components/nav/OnThisPage";
+import { ProseEnhancers } from "@/components/ProseEnhancers";
+import { lessonFacts } from "@/lib/outline";
 
 export const dynamicParams = true;
 
@@ -68,18 +72,25 @@ export default async function ChapterPage({
     );
   }
 
-  const { content, stats } = await renderChapter(chapter.path);
+  const { content, stats, sourceHash } = await renderChapter(chapter.path);
   const currentIndex = chapters.findIndex((c) => c.href === chapter.href);
   const prev = currentIndex > 0 ? chapters[currentIndex - 1] : null;
   const next = currentIndex < chapters.length - 1 ? chapters[currentIndex + 1] : null;
+  prepareChapters([next, prev].flatMap((c) => (c ? [c.path] : [])));
 
   return (
+    <div className="reader">
     <article className="prose">
       <ReaderBar wordCount={stats.words} animCount={stats.anims} />
-      <ChapterMeta chapter={chapter} />
-      {content}
+      <ChapterMeta chapter={chapter} sourceHash={sourceHash} />
+      <ChapterProgress key={chapter.slug} slug={chapter.slug} tasks={lessonFacts()[chapter.slug].tasks}>
+        {content}
+      </ChapterProgress>
       <MarkRead slug={chapter.slug} />
       <ChapterPagination prev={prev} next={next} />
+      <ProseEnhancers />
     </article>
+    <OnThisPage />
+    </div>
   );
 }

@@ -1,7 +1,29 @@
 # Accuracy audit — observability
 
 Chapter: `content/part-2/11-observability.mdx`
-Scope: OpenTelemetry traces/metrics/logs, Prometheus, the three pillars, exemplars, W3C trace context, SLO/error-budget/burn-rate math, Go-version attributions. REPORT ONLY — no content file edited.
+Scope: OpenTelemetry traces/metrics/logs, Prometheus, the three pillars, exemplars, W3C trace context, SLO/error-budget/burn-rate math, Go-version attributions.
+
+## Proofread pass updates (2026-12-25)
+
+| Claim / item | Verdict | Source / verification | Status |
+|---|---|---|---|
+| Prior audit: "As of Go 1.24, the Prometheus Go client uses `sync/atomic` throughout; no mutex on `Observe`", `Record` `[5]Attr` inline claim, and "`slog` faster than `zap`" | Obsolete (removed in chapter rewrite) | Inspected current `content/part-2/11-observability.mdx`; none of the three unsourced claims appear in the current chapter | ALREADY FIXED |
+| Incident prose: "its `/seats` endpoint went on answering from its own process" during the Redis outage | WRONG (internal contradiction) | Chapter's own logs (lines 313–314), `tracedStore.Seats` (line 550), Ex. 1, and Ex. 2 show `GET /movies/{movie}/seats` queries Redis and returned HTTP 500 (~92 ms) during the outage; only the server process and `/metrics` stayed up | FIXED |
+| `main.go` comment: `bound to localhost:` for debug listener vs Docker Prometheus target `cinema:6060` | IMPRECISE / CONTRADICTORY | A listener bound strictly to `127.0.0.1` inside the `cinema` container cannot be scraped by the separate `prometheus` container; clarified localhost default vs `:6060` on the private Docker network with no published host port | FIXED |
+| `defer shutdown(context.Background())` followed by `log.Fatal(http.ListenAndServe(...))` | IMPRECISE (missing production caveat) | `log.Fatal` calls `os.Exit(1)` and skips deferred calls; added a 1-sentence note to pair `defer shutdown` with graceful `http.Server.Shutdown` in production | FIXED |
+| `<UnderTheHood>` on `slog`: "checks the level before doing any work (`Enabled`)" and "Key-value arguments are converted to `slog.Attr` values without allocating for common types" | IMPRECISE | Verified against `$GOROOT/src/log/slog/{logger,value,record,handler}.go`, `go doc log/slog` Performance section, and Go 1.27.4 benchmark: Go evaluates call arguments before `Enabled`, and loose `args ...any` allocated `24 B/op (1 alloc/op)` for dynamic values while `slog.LogAttrs` with typed constructors achieved `0 B/op (0 allocs/op)` | FIXED |
+| "Every distinct combination of label values is a separate time series stored forever" + undefined "cardinality" + duplicated counter/histogram prose | IMPRECISE / JARGON | Prometheus retains series for its TSDB retention window (and in memory while active), not forever; defined **cardinality** where labels are introduced and trimmed duplicated sentences | FIXED |
+| PromQL empty-vector note: "an alert comparing it to a threshold would never evaluate" & Lab note conflating zero traffic (`0/0` → `NaN`) with zero 5xx series (`or vector(0)`) | IMPRECISE | Clarified that missing 5xx series causes gaps on dashboards, drops `1 - error_ratio` availability graphs, and leaves rules expecting a sample (e.g., absence / `<` availability checks) with nothing to compare; separated zero-traffic `NaN` in Go from empty 5xx numerator in PromQL | FIXED |
+| Exercise 4 caller setup omitted `otel.SetTextMapPropagator(propagation.TraceContext{})` | INCOMPLETE | Verified in `go.opentelemetry.io/otel@v1.46.0/internal/global/propagator.go:29`: default global `TextMapPropagator` is a no-op (`NewCompositeTextMapPropagator()`), so the caller must register `TraceContext{}` for `otelhttp.NewTransport` to inject `traceparent` | FIXED |
+| Unexpanded acronyms / jargon (`OTLP`, `SLI`, `SLO`, `W3C`, `5xx`, `NaN`) and two `<ConceptCard>` rules missing explicit "why" | STYLE / CLARITY | Expanded acronyms on first use and added explicit reasons to "Every page needs an action" (alert fatigue) and "Postmortem without blame" (hiding mistakes) | FIXED |
+| `http.Request.Pattern` added in Go 1.23; `log/slog` added in Go 1.21; `log.Printf` routes through `slog` at `LevelInfo` after `slog.SetDefault` | CORRECT | Verified in `$GOROOT/api/go1.23.txt:74`, `$GOROOT/api/go1.21.txt:189`, `$GOROOT/src/log/slog/{logger,level}.go` on Go 1.27.4 | Verified |
+| OTel imports & APIs (`semconv/v1.43.0.ServiceName`, `resource.NewSchemaless`, `otlptracehttp.WithEndpoint`/`WithInsecure`, `otelhttp.NewHandler` + `WithSpanNameFormatter` re-running after `ServeHTTP` when `r.Pattern != ""`, `otelhttp.NewTransport`, package-level `otel.Tracer` delegation, default `ParentBased(AlwaysSample())` sampler) | CORRECT | Verified directly against cached modules `go.opentelemetry.io/otel@v1.46.0`, `sdk@v1.46.0`, `otlptracehttp@v1.46.0`, `otelhttp@v0.71.0` (`handler.go:187-189`, `provider.go:520`, `internal/global/trace.go`) | Verified |
+| Prometheus `promauto.NewCounterVec`/`NewHistogramVec`, `promhttp.Handler()`, `humanizePercentage`, `histogram_quantile` + `le` bucket interpolation, SLO/burn-rate math (`0.1% × 30d = 43.2m = 2592s`, `14.4x = 2%/hr = 1.44%`, `~66s / 2592s ≈ 2.5%`, `950x ≈ 45m`), and `obs.go` excerpt line ranges | CORRECT | Verified against `client_golang@v1.24.1`, Prometheus alert template docs, Google SRE Workbook Ch. 5, and exact line counts of all 8 `obs.go` excerpts | Verified |
+| `<Lab>` starter & fixed solution execution on Go 1.27.4 | CORRECT | Executed in temp dir on Go 1.27.4: starter compiles + passes `go vet`, fails all 5 checks (10 series from 12 requests, `NaN`, does not print `ALL CHECKS PASS`); fixed solution compiles + passes `go vet` and prints `ALL CHECKS PASS` | Verified |
+
+---
+
+## Prior audit (against earlier chapter draft — report only)
 
 ## Flagged / touched rows
 

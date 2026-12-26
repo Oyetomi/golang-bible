@@ -44,9 +44,9 @@ const PRESETS: Record<MentalModelPreset, PresetData> = {
     realWorld:
       "A single café counter with 4 machines (CPU cores) serving 1,000 customers smoothly by pausing inactive tasks.",
     goCode:
-      "go makeEspresso() starts a 2KB lightweight task scheduled cooperatively by Go's runtime scheduler (GMP).",
+      "go makeEspresso() starts a goroutine. The Go runtime schedules goroutines onto operating-system threads; it can also preempt running Go code.",
     takeaway:
-      "Goroutines are ultra-cheap user-space threads (2KB initial stack) managed by Go's runtime, not heavy 2MB OS threads.",
+      "A goroutine has its own execution state and a growable stack. Starting it neither waits for its result nor guarantees that it runs on another CPU.",
   },
   channel: {
     concept: "Channels",
@@ -58,7 +58,7 @@ const PRESETS: Record<MentalModelPreset, PresetData> = {
     realWorld:
       "Handing a baton in a relay race (unbuffered) vs dropping letters into a mailbox slot with 10 slots (buffered).",
     goCode:
-      "ch <- val blocks until someone executes <-ch (unbuffered), preventing race conditions without raw locks.",
+      "An unbuffered send completes with a matching receive. Buffered sends can proceed while space remains. Channel synchronization does not automatically protect other shared memory.",
     takeaway:
       "“Do not communicate by sharing memory; instead, share memory by communicating.”",
   },
@@ -74,7 +74,7 @@ const PRESETS: Record<MentalModelPreset, PresetData> = {
     goCode:
       "mu.Lock() claims exclusive access; defer mu.Unlock() guarantees the key is returned even if the function panics.",
     takeaway:
-      "Always lock right before reading/writing shared memory, and immediately defer mu.Unlock() to avoid deadlocks.",
+      "Protect the whole invariant, such as a read-modify-write, with the same mutex. Every access that can conflict must follow that locking rule.",
   },
   pointer: {
     concept: "Pointers (*T and &x)",
@@ -82,13 +82,13 @@ const PRESETS: Record<MentalModelPreset, PresetData> = {
     icon: "[PTR]",
     role: "scholar",
     analogy:
-      "Passing a value is printing a photocopy and handing it over—changes made on the copy do not affect the original. Passing a pointer is sending a Google Doc link (&doc)—everyone with the link edits the exact same live document.",
+      "Assignment copies a value. Copying an integer makes an independent integer. Copying a pointer copies an address, so both pointers still reach the same object. A copied struct can also contain slices, maps or pointers that share storage.",
     realWorld:
       "Giving someone your street address (&house) so they can visit and paint your door, rather than building a replica house.",
     goCode:
       "&x gets the memory address (the URL); *ptr dereferences the address (views/modifies the live value at that address).",
     takeaway:
-      "Use pointers to mutate the original struct or avoid copying large memory buffers.",
+      "A pointer shares access to one value. It does not provide synchronization, and it is not automatically faster. Choose sharing deliberately.",
   },
   slice: {
     concept: "Slices vs Arrays",
@@ -102,7 +102,7 @@ const PRESETS: Record<MentalModelPreset, PresetData> = {
     goCode:
       "s[1:3] creates a new window header pointing to the same backing array. append() reallocates only when capacity is exceeded.",
     takeaway:
-      "Slices are 24-byte headers (ptr, len, cap) referencing backing arrays. Watch out for shared mutations!",
+      "A slice holds a pointer, length and capacity: three machine words, or 24 bytes on a 64-bit platform. Copying that header can leave the elements shared.",
   },
   interface: {
     concept: "Interfaces (Duck Typing)",
@@ -116,7 +116,7 @@ const PRESETS: Record<MentalModelPreset, PresetData> = {
     goCode:
       "type Reader interface { Read(p []byte) (n int, err error) } is implemented implicitly by any type having that method.",
     takeaway:
-      "Implicit interfaces decouple callers from concrete implementations, making Go code modular and trivially mockable.",
+      "The caller can depend on a small set of methods instead of one concrete implementation. Matching names and signatures establish satisfaction implicitly.",
   },
   context: {
     concept: "context.Context",
@@ -124,13 +124,13 @@ const PRESETS: Record<MentalModelPreset, PresetData> = {
     icon: "[CTX]",
     role: "medic",
     analogy:
-      "A context is an emergency stop wire threaded through every sub-team on a job site. When the foreman pulls the wire (or a timer goes off), the cancel signal propagates down every branch so all workers drop their tools at once.",
+      "A context is a shared stop signal passed down a call tree. Cancellation tells participating operations to stop. Each worker must observe the signal and cooperate; cancellation cannot forcibly kill a goroutine.",
     realWorld:
       "Canceling an Uber ride: the dispatch system alerts the driver, the payment gateway, and the map tracker simultaneously.",
     goCode:
       "ctx, cancel := context.WithTimeout(parent, 2*time.Second); select { case <-ctx.Done(): return ctx.Err() }",
     takeaway:
-      "Always pass ctx as the 1st parameter to propagate cancellation, deadlines, and trace metadata across call trees.",
+      "Pass context explicitly to operations that can block. Cancellation asks work to stop; a result, channel or WaitGroup is how the caller learns it has stopped.",
   },
   waitgroup: {
     concept: "sync.WaitGroup",
@@ -142,9 +142,9 @@ const PRESETS: Record<MentalModelPreset, PresetData> = {
     realWorld:
       "A teacher counting heads after recess before locking the school doors.",
     goCode:
-      "wg.Add(n) before spawning; defer wg.Done() inside each goroutine; wg.Wait() blocks until the counter hits zero.",
+      "Since Go 1.25, wg.Go(f) registers and starts a task. wg.Wait() waits for registered tasks. With manual Add/Done, register work before starting it.",
     takeaway:
-      "Always call wg.Add() in the parent goroutine BEFORE launching worker goroutines to avoid race conditions.",
+      "A WaitGroup joins tasks. It does not cancel them, limit concurrency or protect their shared data.",
   },
   gc: {
     concept: "Concurrent Tri-Color GC",
@@ -152,27 +152,27 @@ const PRESETS: Record<MentalModelPreset, PresetData> = {
     icon: "[GC]",
     role: "sweeper",
     analogy:
-      "Instead of kicking all readers out and locking the library doors (Stop-The-World), librarians wear white/grey/black badges to sort books quietly in the background while visitors continue reading undisturbed.",
+      "Much of the collector's work runs while the application runs, like library staff working while readers remain inside. There are still stop-the-world phases; concurrent does not mean pause-free.",
     realWorld:
-      "Street cleaners sweeping sidewalks during normal city traffic with tiny sub-millisecond pauses.",
+      "Maintenance work carried out alongside normal traffic, with short coordinated stops when necessary.",
     goCode:
-      "Go GC achieves sub-millisecond pauses using concurrent mark-and-sweep with write barriers.",
+      "Go's collector uses concurrent marking and write barriers to track reachable objects while application code changes pointers. Pause duration is a measurement, not a universal guarantee.",
     takeaway:
-      "Non-generational concurrent GC + escape analysis eliminates complex memory tuning in production.",
+      "Garbage collection still costs CPU and memory. Measure allocations, live heap and pauses before changing data structures or tuning collection.",
   },
   map: {
-    concept: "Hash Maps (runtime.hmap)",
-    metaphor: "Numbered Mail Sorting Boxes with Overflow Bins",
+    concept: "Maps: Swiss tables since Go 1.24",
+    metaphor: "Sorting Trays with Short Lookup Labels",
     icon: "[MAP]",
     role: "librarian",
     analogy:
-      "A hash map is an array of 8-slot mail cubbies (buckets). A hash function turns your key into a bucket number. If more than 8 keys land in the same bucket, an overflow bin is chained underneath.",
+      "A hash helps choose a group of slots, like a label routing mail toward a sorting tray. Small metadata labels rule out most slots before full keys are compared. If no matching slot is found, lookup may probe another group.",
     realWorld:
       "A post office sorting mail into numbered neighborhood bins: instant lookup by postal code.",
     goCode:
-      "m[key] hashes the key, checks the top-hash byte array (tophash), and returns pointer to value (not thread-safe).",
+      "Since Go 1.24, the runtime uses a Swiss-table design: eight key/value slots per group plus control bytes. A lookup filters candidates using metadata, then checks keys. The Go expression m[key] returns a value, not an addressable pointer.",
     takeaway:
-      "Go maps are NOT concurrent-safe. Concurrent read/write will crash the runtime with fatal error.",
+      "Several goroutines may read a map when nobody writes it. Writes that overlap other accesses require synchronization. Runtime checks do not replace the race detector.",
   },
 };
 
@@ -181,7 +181,7 @@ export function ELI5({
   concept,
   analogy,
   tag = "ELI5",
-  icon = "💡",
+  icon = "Note",
   role,
   defaultOpen = true,
   children,
@@ -286,7 +286,7 @@ export function MentalModel({
   const displayRealWorld = realWorld ?? data?.realWorld;
   const displayGoCode = goCode ?? data?.goCode;
   const displayTakeaway = takeaway ?? data?.takeaway;
-  const displayIcon = icon ?? data?.icon ?? "🧠";
+  const displayIcon = icon ?? data?.icon ?? "[MM]";
   const displayRole = role ?? data?.role;
 
   return (
@@ -313,7 +313,7 @@ export function MentalModel({
       {displayAnalogy && (
         <div className="mm-analogy">
           <div className="mm-analogy-label">
-            <span className="mm-analogy-bulb">💡</span>
+            <span className="mm-analogy-bulb">[*]</span>
             <span>Real-World Metaphor:</span>
             {displayMetaphor && <strong>{displayMetaphor}</strong>}
           </div>

@@ -8,17 +8,11 @@ import (
 	"sync/atomic"
 	"testing"
 	"time"
-
-	"github.com/jackc/pgx/v5/pgxpool"
 )
 
 func setupProfiles(t *testing.T) *Store {
 	t.Helper()
-	pool, err := pgxpool.New(context.Background(), "postgres://abbey@127.0.0.1:55432/acl")
-	if err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(pool.Close)
+	pool := testPool(t, ownerDSN())
 	s := &Store{Pool: pool}
 	ctx := context.Background()
 	pool.Exec(ctx, `UPDATE field_rules SET editable = false, version = 1 WHERE field IN ('email','address')`)

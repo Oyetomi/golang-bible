@@ -1,6 +1,31 @@
 # Accuracy audit — preflight
 
 Chapter: `content/part-1/00-preflight.mdx`
+
+## Proofread pass updates (2026-12-25)
+
+| Claim / item | Verdict | Source / verification | Status |
+|---|---|---|---|
+| Prior audit #12 (`module cache` path `~/.cache/go/mod` vs `~/go/pkg/mod`) | Already corrected in rewritten chapter | `go env GOCACHE GOMODCACHE` on Go 1.27.4 (`/Users/.../Library/Caches/go-build` vs `~/go/pkg/mod`) | ALREADY FIXED |
+| Prior audit #29 (`go vet` enforcing doc-comment-starts-with-name) | Already corrected in rewritten chapter | Line 501 explicitly states `linters (not go vet)` | ALREADY FIXED |
+| Prior audit #32 (Exercise 5 broken `Printf` output) | Already corrected and exact | Executed on Go 1.27.4: `payment from Alice: $4299.%!d(MISSING)` and `go vet`: `main.go:8:35: fmt.Printf format %d reads arg #3, but call has 2 args` | ALREADY FIXED |
+| Prior audit #9 (`h1:` SHA-256 phrasing), #21/#23 (binary size), #22 (2 KB stack) | Already corrected in rewritten chapter | `$GOROOT/src/runtime/stack.go:78` (`stackMin = 2048`); Go 1.27.4 build of hello = `2430194` B (~2.4 MB) | ALREADY FIXED |
+| `http.Header` described as `textproto.MIMEHeader` in `RuntimeStage #4` | WRONG — `http.Header` is `type Header map[string][]string`; its docs link to `textproto.CanonicalMIMEHeaderKey` | `go doc net/http.Header`, `go doc net/http.Header.Get`, `$GOROOT/src/net/http/header.go` | FIXED |
+| Memory allocator described as `per-thread caches` + unexpanded `TCMalloc` | IMPRECISE — Go's `mcache` is per-P (per logical processor) | `$GOROOT/src/runtime/mcache.go:13` (`Per-thread (in Go, per-P) cache for small objects`) | FIXED |
+| `ExampleXxx()` claim that every example ends with `// Output:` and is executed by `go test` | IMPRECISE — examples without `// Output:` (including `net/http.ExampleGet`) are compiled, not executed; examples with `// Output:` are compiled and executed | `go doc testing` (`# Examples`) & `$GOROOT/src/net/http/example_test.go:44-58` | FIXED |
+| Stop 2 Step 4 prose "Change one character" vs output replacing 12 characters (`AAAAAAAAAAAA`) | Inconsistent prose vs verified output | Updated prose to "Edit that hash in `go.sum` (even one character breaks it)" | FIXED |
+| `GOPROXY` default listed as `proxy.golang.org` without `,direct` fallback; missing "why" on `GOBIN`/`PATH`, `GOPRIVATE`, and "Before every commit" callout | Minor omission / rules without reasons | `go env GOPROXY` = `https://proxy.golang.org,direct`; added concise "why" reasons and expanded `CI` & `goroutines` on first use | FIXED |
+| `go mod init` writing current toolchain version (`go 1.27.0` / `go 1.27.4`) | Verified — Go 1.26.0's `1.(N-1).0` change was reverted in Go 1.26.1; Go 1.27.4 writes `gover.Local()` (`go 1.27.4`) | Executed `go mod init` on Go 1.27.4 & inspected `$GOROOT/src/cmd/go/internal/modload/init.go:1214` | Verified |
+| `go tool dist list` target count = 47 in Go 1.27 | Verified | `go tool dist list \| wc -l` = `47` on Go 1.27.4 | Verified |
+| `golang.org/x/text@v0.42.0` (`go.sum` hashes, output, `SECURITY ERROR`, `go mod verify`) & `go-redis/v9@v9.22.0` (22 `go.sum` lines, indirect deps, `ginkgo` in `go mod graph`) | Verified byte-for-byte | Executed in temp dirs on Go 1.27.4 | Verified |
+| Go version attributions: Go 1.24 (`go run` cache + VCS build version), Go 1.25 (`go doc -http`), Go 1.26 (`go fix` modernizers + Green Tea GC default) | Verified | `go help doc`, `go help fix`, `$GOROOT/src/runtime/mgcmark_greenteagc.go`, `go.dev/doc/go1.24`, `go.dev/doc/go1.25`, `go.dev/doc/go1.26` | Verified |
+| Standalone snippets (`PredictLab`, 2 `<GoPlayground>`, Ex 5 broken/fixed) & `<Lab>` starter/solution | Verified | All executed on Go 1.27.4: outputs match verbatim; `<Lab>` starter fails negatives (no `ALL CHECKS PASS`), fixed solution prints `ALL CHECKS PASS` | Verified |
+| Mobile 390px `<RuntimeStage>` sizing (all 4 stages defaulted to 760px), `RuntimeStage #1` title typo (`go run . ,`), `ch26` → `Chapter 26`, missing 2 Stop-5 QuickChecks in `<Scoreboard>` | Layout / consistency defects | Resized all 4 `<RuntimeStage>` to `width={500} height={400}` with `w: 235`/`w: 480` zones and `<= 11`-char value chips; fixed typo, references, and `Scoreboard` | FIXED |
+
+---
+
+## Original audit (prior draft)
+
 Mode: REPORT ONLY (no edits applied). Tier-3 / toolchain chapter — audited every falsifiable toolchain, module, and version-attribution claim against go.dev release notes and reference docs.
 
 This is a clean chapter. It is almost entirely toolchain mechanics (go run/build/test/vet/fmt, modules, go.mod/go.sum, GOOS/GOARCH/CGO, static linking, godoc reading discipline) and the few version-attributed claims it makes (`go fix` modernizers in 1.26, `go doc -http` in 1.25, the toolchain writing `go N-1` in go.mod) all check out against the primary release notes. No WRONG findings. A couple of UNVERIFIABLE numeric ranges (runtime size 200–300 KB, binary 5–15 MB, stack 2–4 KB) and one IMPRECISE phrasing on `go fix`.

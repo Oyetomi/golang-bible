@@ -1,9 +1,18 @@
 # Accuracy audit — microservices
 
 Chapter: `content/part-1/24-microservices.mdx`
-Mode: REPORT ONLY (no content file edited). Fixes are proposed, not applied.
+Mode: Proofread verified & updated (2026-12-25, Go 1.27.4).
 
-## Flagged rows
+## Proofread pass updates (2026-12-25)
+
+| Claim / item | Verdict | Source / verification | Status |
+|---|---|---|---|
+| `errors.AsType[*url.Error](err)` call shape in Stop 3 `UnderTheHood` | ALREADY FIXED before this pass | `go doc errors.AsType` (Go 1.27.4): `func AsType[E error](err error) (E, bool)` — chapter already uses `if urlErr, ok := errors.AsType[*url.Error](err); ok && urlErr.Timeout()`. | Verified in file |
+| `<Define term="Partial Failure">` (line 806): narrowed to only "the network dropped the reply after the server committed" | **IMPRECISE (conflicted with Part 2 Ch 23)** | Cross-checked against `content/part-2/23-distributed-systems-trouble.mdx` (line 82) and distributed-systems canon: partial failure means some components fail while others keep running, leaving callers unable to tell whether a timed-out request ran, failed halfway, or succeeded with a lost reply. | **FIXED** — broadened definition to match Part 2 Ch 23 and explain why timeouts create ambiguous outcomes. |
+| All 6 `<GoPlayground>` programs & Lab starter (9 standalone Go snippets total) | VERIFIED | Executed with `go 1.27.4` (`test-snippets.mjs --strict --vet --file`): 9/9 passed; cascade measurement reproduced `900` vs `6` goroutines; Lab starter fails 4 of 5 checks as intended. | Verified |
+| All 5 `<RuntimeStage>` mobile layouts (390×844) | IMPROVED | Resized from default `width={760}` (scale 0.445, 8.3px/7.2px labels) to `width={500}` (`height={300}`/`{400}`, scale 0.676, 12.6px/10.9px labels) with 480-wide rows in `Accounts is sick. Is Payments?` for 5 gophers. Verified at 390×844 before and after. | **FIXED** |
+
+## Flagged rows (prior audit)
 
 | Claim (as written) | Verdict | Source (quoted) | Proposed fix (NOT applied) |
 |---|---|---|---|

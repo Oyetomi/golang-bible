@@ -1,89 +1,88 @@
-// verify-labs: every self-check <Lab> must be honest.
-//
-// For each <Lab verify="self-check" expect="..."> in content/, extract the
-// starter (a JS template literal, evaluated exactly as the site does), build
-// and run it, and fail if the starter ALREADY prints the expect sentinel:
-// a lab whose broken starter passes can be "solved" without doing anything.
-// A starter that doesn't build is fine (and often intended: main calls an API
-// the reader has to write).
-//
-// This can't prove the intended fix passes (that needs a reference solution),
-// but it catches the cheapest failure: a harness that checks nothing. Each
-// starter runs RUNS times (--runs N, default 3), because a check that depends
-// on timing (a deadlock that only USUALLY happens) can let a broken starter
-// pass now and then.
-import fs from "fs";
-import path from "path";
-import os from "os";
-import { execSync } from "child_process";
+// Negative verification only: prove shipped Go starters do not earn their flags.
+// The local practice exercises are checked by `go run -C tools/bible . verify`.
+import fs from "node:fs";
+import path from "node:path";
+import os from "node:os";
+import { spawn, spawnSync } from "node:child_process";
+import { courseElements, literalProp } from "../lib/course-facts.mjs";
+import { takeShard } from "../lib/shard.mjs";
 
-const CONTENT = "content";
-const runsArg = process.argv.indexOf("--runs");
-const RUNS = runsArg > 0 ? Number(process.argv[runsArg + 1]) : 3;
-const files = [];
-(function walk(dir) {
-  for (const e of fs.readdirSync(dir, { withFileTypes: true })) {
-    const p = path.join(dir, e.name);
-    if (e.isDirectory()) walk(p);
-    else if (e.name.endsWith(".mdx")) files.push(p);
-  }
-})(CONTENT);
+const INTENTIONAL_INCOMPLETE = new Set([
+  "part-1/01-go-fundamentals.mdx",
+  "part-1/05-generics.mdx",
+  "part-1/10-test-driven-development.mdx",
+  "part-1/14-software-design-architecture.mdx",
+  "part-2/04-time-clocks-timers.mdx",
+  "appendix/01-dsa-complexity-go-toolbox.mdx",
+]);
 
+const LIMIT_MS = 8000;
+
+// A non-zero exit is normal for a broken starter; only a hang or a failure to
+// start is a problem.
+function launch(binary, cwd, maxProcs) {
+  return new Promise((resolve) => {
+    const child = spawn(binary, [], { cwd, env: { ...process.env, ...(maxProcs ? { GOMAXPROCS: maxProcs } : {}) }, stdio: ["ignore", "pipe", "ignore"] });
+    let stdout = "", timedOut = false;
+    const timer = setTimeout(() => { timedOut = true; child.kill("SIGKILL"); }, LIMIT_MS);
+    child.stdout.on("data", (chunk) => { stdout += chunk; });
+    child.on("error", (error) => { clearTimeout(timer); resolve({ stdout, timedOut, error: error.message }); });
+    child.on("close", () => { clearTimeout(timer); resolve({ stdout, timedOut, error: null }); });
+  });
+}
+
+const runsAt = process.argv.indexOf("--runs");
+const runs = runsAt < 0 ? 3 : Number(process.argv[runsAt + 1]);
+if (!Number.isInteger(runs) || runs < 1 || runs > 10) throw new Error("--runs must be an integer from 1 to 10");
+const manifest = takeShard(JSON.parse(fs.readFileSync("content/_manifest.json", "utf8")), process.argv)
+  .filter((chapter) => fs.existsSync(path.join("content", chapter.path))); // validate-content lists the unwritten ones
 const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "gb-labs-"));
-fs.writeFileSync(path.join(tmp, "go.mod"), "module lab\n\ngo 1.27\n");
-
-let checked = 0;
 const problems = [];
-for (const file of files) {
-  const src = fs.readFileSync(file, "utf8");
-  let from = 0;
-  for (;;) {
-    const at = src.indexOf("<Lab", from);
-    if (at < 0) break;
-    from = at + 4;
-    const end = src.indexOf("</Lab>", at);
-    const block = src.slice(at, end < 0 ? undefined : end);
-    if (!/verify="self-check"/.test(block)) continue;
-    const expect = block.match(/expect="([^"]+)"/)?.[1];
-    const si = block.indexOf("starter={`");
-    if (!expect || si < 0) continue;
-    const lit = block.slice(si + "starter={".length, block.indexOf("`}", si) + 1);
-    let code;
-    try {
-      code = eval(lit); // the same template literal the page renders
-    } catch (e) {
-      problems.push(`${file}: starter template does not evaluate: ${e.message}`);
-      continue;
-    }
-    if (!/^package main\b/m.test(code)) continue; // not a Go program (e.g. a Dockerfile lab)
-    checked++;
-    fs.writeFileSync(path.join(tmp, "main.go"), code);
-    const bin = path.join(tmp, "lab.bin");
-    try {
-      execSync(`go build -o ${bin} .`, { cwd: tmp, stdio: ["ignore", "pipe", "pipe"], timeout: 120000 });
-    } catch {
-      continue; // doesn't build: the reader has to write the missing API first
-    }
-    let passes = 0;
-    for (let r = 0; r < RUNS; r++) {
-      let out = "";
-      try {
-        out = execSync(bin, { cwd: tmp, stdio: ["ignore", "pipe", "pipe"], timeout: 60000 }).toString();
-      } catch (e) {
-        out = (e.stdout?.toString() ?? "") + (e.stderr?.toString() ?? "");
+let compiled = 0, incomplete = 0, nonGo = 0;
+try {
+  fs.writeFileSync(path.join(tmp, "go.mod"), "module lab\n\ngo 1.27\n");
+  fs.writeFileSync(path.join(tmp, "main.go"), "package main\nfunc main() {}\n");
+  const warmup = spawnSync("go", ["build", "-o", "lab.bin", "."], { cwd: tmp, encoding: "utf8", timeout: 300000 });
+  if (warmup.error || warmup.status !== 0) throw new Error(`Go toolchain unavailable; labs were not checked.\n${warmup.error ?? ""}\n${warmup.stderr}`);
+  for (const chapter of manifest) {
+    const source = fs.readFileSync(path.join("content", chapter.path), "utf8");
+    for (const node of courseElements(source, ["Lab"])) {
+      if (literalProp(node, "verify") !== "self-check") continue;
+      const expect = literalProp(node, "expect");
+      const code = literalProp(node, "starter");
+      if (typeof expect !== "string" || typeof code !== "string") { problems.push(`${chapter.path}: self-check requires literal starter and expect attributes`); continue; }
+      if (!/^package main\b/m.test(code)) { nonGo++; continue; }
+      fs.writeFileSync(path.join(tmp, "main.go"), code);
+      const build = spawnSync("go", ["build", "-o", "lab.bin", "."], { cwd: tmp, encoding: "utf8", timeout: 120000 });
+      if (build.error) { problems.push(`${chapter.path}: compiler did not finish: ${build.error.message}`); continue; }
+      if (build.status !== 0) {
+        const stderr = build.stderr ?? "";
+        if (!INTENTIONAL_INCOMPLETE.has(chapter.path) || /newline in string|imported and not used|syntax error/i.test(stderr)) {
+          problems.push(`${chapter.path}: starter failed to compile unexpectedly:\n${stderr.trim()}`);
+        } else {
+          incomplete++;
+        }
+        continue;
       }
-      if (out.includes(expect)) passes++;
-    }
-    if (passes > 0) {
-      problems.push(`${file}: the STARTER printed "${expect}" in ${passes}/${RUNS} runs, so the lab can pass with no work`);
+      compiled++;
+      // Most starters spend their time sleeping or blocked, so the runs of one
+      // lab go side by side. Each run is still a separate process.
+      const modes = [undefined, "1"].flatMap((maxProcs) => Array.from({ length: runs }, () => maxProcs));
+      const outcomes = await Promise.all(modes.map(async (maxProcs) => {
+        const scheduler = maxProcs ? "one CPU" : "default scheduler";
+        let result = await launch(path.join(tmp, "lab.bin"), tmp, maxProcs);
+        // The OS checks a new binary on its first launch, which can take seconds
+        // on a busy machine. A starter that really hangs times out twice.
+        if (result.timedOut) result = await launch(path.join(tmp, "lab.bin"), tmp, maxProcs);
+        if (result.stdout.split(/\r?\n/).some((line) => line.trim() === expect)) return `${chapter.path}: starter already prints ${expect} (${scheduler})`;
+        if (result.timedOut) return `${chapter.path}: starter did not finish within ${LIMIT_MS / 1000}s (${scheduler})`;
+        if (result.error) return `${chapter.path}: starter could not run (${scheduler}): ${result.error}`;
+        return null;
+      }));
+      problems.push(...new Set(outcomes.filter(Boolean)));
     }
   }
-}
-fs.rmSync(tmp, { recursive: true, force: true });
-
-console.log(`[verify-labs] checked ${checked} self-check lab starters`);
-if (problems.length) {
-  for (const p of problems) console.log("  ✗ " + p);
-  process.exit(1);
-}
-console.log("[verify-labs] ✓ no starter passes its own check");
+} finally { fs.rmSync(tmp, { recursive: true, force: true }); }
+console.log(`[verify-labs] ${compiled} runnable Go starters checked; ${incomplete} incomplete starters do not compile; ${nonGo} non-Go starters not run.`);
+if (problems.length) { for (const problem of problems) console.error("✗ " + problem); process.exit(1); }
+console.log(`[verify-labs] No checked starter earned its flag (${runs} run(s) per scheduler mode). This does not verify reference fixes or all possible schedules.`);

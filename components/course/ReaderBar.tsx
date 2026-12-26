@@ -1,6 +1,9 @@
 "use client";
 
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
+import { createPortal } from "react-dom";
+import { isTyping } from "@/lib/use-profile";
+import { Icon } from "@/components/ui/Icon";
 
 /* The reading column scales as a whole: prose, lists, callouts, animation
    notes and code together. Setting only a font-size moved top-level
@@ -21,10 +24,30 @@ export function ReaderBar({
   const [mode, setMode] = useState<"deep" | "speed">("deep");
   const [fontSize, setFontSize] = useState<number>(15);
   const [isZen, setIsZen] = useState(false);
+  const [open, setOpen] = useState(false);
+  const [slot, setSlot] = useState<HTMLElement | null>(null);
+  const menu = useRef<HTMLDivElement | null>(null);
 
   // Speed mode estimate: ~3 min per visual + code. Deep dive: ~200 wpm
   const deepMinutes = Math.max(3, Math.round(wordCount / 180));
   const speedMinutes = Math.max(2, animCount * 1.5);
+
+  // The top bar has a place for the chapter's own tools.
+  useEffect(() => setSlot(document.getElementById("topbar-tools")), []);
+
+  useEffect(() => {
+    if (!open) return;
+    const away = (e: PointerEvent) => {
+      if (!menu.current?.contains(e.target as Node)) setOpen(false);
+    };
+    const esc = (e: KeyboardEvent) => e.key === "Escape" && setOpen(false);
+    window.addEventListener("pointerdown", away);
+    window.addEventListener("keydown", esc);
+    return () => {
+      window.removeEventListener("pointerdown", away);
+      window.removeEventListener("keydown", esc);
+    };
+  }, [open]);
 
   useEffect(() => {
     // Load saved preferences
@@ -41,17 +64,9 @@ export function ReaderBar({
       applyReaderSize(sz);
     }
 
-    // Keyboard shortcuts: Z for Zen, S for Scratchpad
+    // Z turns focus mode on and off. S, for the scratchpad, is in QuickScratchpad.
     const handleKeyDown = (e: KeyboardEvent) => {
-      const target = e.target as HTMLElement;
-      if (
-        target &&
-        (target.tagName === "INPUT" ||
-          target.tagName === "TEXTAREA" ||
-          target.isContentEditable)
-      ) {
-        return;
-      }
+      if (isTyping(e)) return;
 
       if (e.key === "z" || e.key === "Z") {
         if (!e.metaKey && !e.ctrlKey && !e.altKey) {
@@ -62,7 +77,11 @@ export function ReaderBar({
     };
 
     window.addEventListener("keydown", handleKeyDown);
-    return () => window.removeEventListener("keydown", handleKeyDown);
+    return () => {
+      window.removeEventListener("keydown", handleKeyDown);
+      // The next page has its own reader bar, or none that could end focus mode.
+      document.documentElement.setAttribute("data-zen", "false");
+    };
   }, []);
 
   const setReadingMode = (next: "deep" | "speed") => {
@@ -92,82 +111,53 @@ export function ReaderBar({
     window.dispatchEvent(new CustomEvent("gb:open-scratchpad"));
   };
 
-  return (
-    <div className="reader-toolbar">
-      <div className="reader-toolbar-left">
-        {/* Estimated Reading Times */}
-        <div className="reader-time-pill" title="Estimated reading time">
-          <span className="reader-time-icon">⚡</span>
-          <span className="reader-time-speed">{Math.round(speedMinutes)}m speed</span>
-          <span className="reader-time-divider">·</span>
-          <span className="reader-time-deep">{deepMinutes}m deep dive</span>
-        </div>
+  if (!slot) return null;
 
-        {/* Mode Selector */}
-        <div className="reader-mode-switch" role="radiogroup" aria-label="Reading mode">
-          <button
-            type="button"
-            className={`reader-mode-btn ${mode === "deep" ? "active" : ""}`}
-            onClick={() => setReadingMode("deep")}
-            title="Read full in-depth chapter prose"
-          >
-            Deep Dive
-          </button>
-          <button
-            type="button"
-            className={`reader-mode-btn ${mode === "speed" ? "active" : ""}`}
-            onClick={() => setReadingMode("speed")}
-            title="Focus on visuals, code execution, and key checks (quickest path)"
-          >
-            ⚡ Speed Mode
-          </button>
-        </div>
-      </div>
-
-      <div className="reader-toolbar-right">
-        {/* Font Size Adjusters */}
-        <div className="reader-font-controls">
-          <button
-            type="button"
-            className="reader-btn"
-            onClick={() => changeFontSize(-1)}
-            title="Decrease font size"
-            aria-label="Decrease font size"
-          >
-            A-
-          </button>
-          <span className="reader-font-indicator">{fontSize}px</span>
-          <button
-            type="button"
-            className="reader-btn"
-            onClick={() => changeFontSize(1)}
-            title="Increase font size"
-            aria-label="Increase font size"
-          >
-            A+
-          </button>
-        </div>
-
-        {/* Zen Focus Mode Button */}
-        <button
-          type="button"
-          className={`reader-btn reader-zen-btn ${isZen ? "active" : ""}`}
-          onClick={toggleZen}
-          title="Toggle Zen Focus Mode [Z] (Distraction-free reading)"
-        >
-          <span>{isZen ? "Exit Zen" : "Zen [Z]"}</span>
+  return createPortal(
+    <>
+      <span className="reader-time" title={`${Math.round(speedMinutes)} minutes if you only read the pictures and code`}>
+        <span className="num">{deepMinutes}</span> min
+      </span>
+      <div className="menu-wrap" ref={menu}>
+        <button type="button" className="btn btn-ghost" aria-expanded={open} aria-haspopup="true" onClick={() => setOpen((o) => !o)} title="Text size and reading mode">
+          <Icon name="text" size={15} />
+          Display
         </button>
-
-        {/* Quick Scratchpad Button */}
-        <button
-          type="button"
-          className="reader-btn reader-scratch-btn"
-          onClick={openScratchpad}
-          title="Open interactive Go scratchpad [S]"
-        >
-          <span>Sandbox [S]</span>
-        </button>
+        {open && (
+          <div className="menu" aria-label="Display">
+            <div className="menu-row">
+              <span>Text size</span>
+              <span className="stepper">
+                <button type="button" onClick={() => changeFontSize(-1)} aria-label="Smaller text">−</button>
+                <span className="num">{fontSize}</span>
+                <button type="button" onClick={() => changeFontSize(1)} aria-label="Larger text">+</button>
+              </span>
+            </div>
+            <div className="menu-row">
+              <span>Show</span>
+              <span className="segmented" role="radiogroup" aria-label="Reading mode">
+                <button type="button" role="radio" aria-checked={mode === "deep"} onClick={() => setReadingMode("deep")}>Everything</button>
+                <button type="button" role="radio" aria-checked={mode === "speed"} onClick={() => setReadingMode("speed")} title="Dims the text, so pictures, code and checks stand out">Pictures first</button>
+              </span>
+            </div>
+            <button
+              type="button"
+              className="menu-row menu-action"
+              onClick={() => {
+                toggleZen();
+                setOpen(false);
+              }}
+            >
+              {isZen ? "Leave focus mode" : "Focus mode"} <kbd className="kbd">Z</kbd>
+            </button>
+          </div>
+        )}
       </div>
-    </div>
+      <button type="button" className="btn btn-ghost" onClick={openScratchpad} title="Write and run Go here (S)">
+        <Icon name="code" size={15} />
+        Scratchpad
+      </button>
+    </>,
+    slot,
   );
 }

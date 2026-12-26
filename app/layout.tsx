@@ -1,30 +1,27 @@
 import type { Metadata, Viewport } from "next";
 import Script from "next/script";
-import { Hanken_Grotesk, JetBrains_Mono, Newsreader } from "next/font/google";
+import { IBM_Plex_Mono, IBM_Plex_Sans } from "next/font/google";
 import "./globals.css";
 import "../components/course/course.css";
+import "../components/course/practice.css";
+import "../components/course/fundamentals.css";
 import "../components/gamification/gamification.css";
+import "./workspace.css";
 import { AppShell } from "@/components/AppShell";
 
-/* Editorial serif for display-scale headings only (chapter titles, section
-   heads, the hero). Small UI headings use the body sans: see --font-display
-   in globals.css. */
-const serif = Newsreader({
-  subsets: ["latin"],
-  variable: "--font-serif",
-  display: "swap",
+/* One family for the whole book: Plex Sans for words, Plex Mono for code,
+   keys and numbers. */
+const body = IBM_Plex_Sans({
+  subsets: ["latin", "latin-ext"],
+  weight: ["400", "500", "600", "700"],
   style: ["normal", "italic"],
-  axes: ["opsz"],
-  fallback: ["ui-serif", "Georgia", "serif"],
-});
-const body = Hanken_Grotesk({
-  subsets: ["latin"],
   variable: "--font-body",
   display: "swap",
   fallback: ["ui-sans-serif", "system-ui", "sans-serif"],
 });
-const mono = JetBrains_Mono({
-  subsets: ["latin"],
+const mono = IBM_Plex_Mono({
+  subsets: ["latin", "latin-ext"],
+  weight: ["400", "500", "600", "700"],
   variable: "--font-mono",
   display: "swap",
   fallback: ["ui-monospace", "SFMono-Regular", "Menlo", "monospace"],
@@ -38,14 +35,6 @@ export const metadata: Metadata = {
   },
   description:
     "A visualization-heavy, Boot.dev-style Go course: from syntax to senior production engineer to fintech specialist.",
-  icons: {
-    icon: [
-      { url: "/favicon.svg", type: "image/svg+xml" },
-      { url: "/icon.svg", type: "image/svg+xml" }
-    ],
-    shortcut: "/favicon.svg",
-    apple: "/icon.svg"
-  },
   openGraph: {
     title: "The Go Bible",
     description:
@@ -56,10 +45,10 @@ export const metadata: Metadata = {
     type: "website",
     images: [
       {
-        url: "/icon.svg",
-        width: 128,
-        height: 128,
-        alt: "The Go Bible Logo",
+        url: "/icon-512.png",
+        width: 512,
+        height: 512,
+        alt: "The Go Bible: a gopher reading an open book",
       },
     ],
   },
@@ -73,14 +62,14 @@ export const metadata: Metadata = {
 
 export const viewport: Viewport = {
   themeColor: [
-    { media: "(prefers-color-scheme: light)", color: "#fbf7ef" },
-    { media: "(prefers-color-scheme: dark)", color: "#09090b" },
+    { media: "(prefers-color-scheme: light)", color: "#ffffff" },
+    { media: "(prefers-color-scheme: dark)", color: "#0a0a0b" },
   ],
 };
 
-/* Runs before first paint so a reader who chose dark never sees a flash of
-   paper. Light is the default; the choice lives in localStorage "gb-theme". */
-const themeScript = `try{if(localStorage.getItem("gb-theme")==="dark")document.documentElement.dataset.theme="dark"}catch(e){}`;
+/* Runs before first paint, so a reader who chose light never sees a dark
+   flash. Dark is the default; the choice lives in localStorage "gb-theme". */
+const themeScript = `try{if(localStorage.getItem("gb-theme")==="light")document.documentElement.dataset.theme="light"}catch(e){}`;
 
 export default function RootLayout({
   children,
@@ -90,7 +79,9 @@ export default function RootLayout({
   return (
     <html
       lang="en"
-      className={`${serif.variable} ${body.variable} ${mono.variable}`}
+      data-theme="dark"
+      data-scroll-behavior="smooth"
+      className={`${body.variable} ${mono.variable}`}
       suppressHydrationWarning
     >
       <head>

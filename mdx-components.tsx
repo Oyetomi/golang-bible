@@ -1,6 +1,11 @@
+import { SliceWorkbench } from "@/components/course/SliceWorkbench";
+import { FundamentalsWorkbench } from "@/components/course/FundamentalsWorkbench";
+import { ConcurrencyWorkbench } from "@/components/course/ConcurrencyWorkbench";
+import { WorkshopCard } from "@/components/course/WorkshopCard";
 import * as S from "@/components/course/server";
 import * as C from "@/components/course/client";
 import * as A from "@/components/course/anim";
+import * as AF from "@/components/course/anim-flow";
 import { HackLab } from "@/components/course/hacklab";
 import { PredictLab } from "@/components/course/predictlab";
 import { SpacedRecall } from "@/components/course/spacedrecall";
@@ -8,6 +13,7 @@ import { Golings } from "@/components/course/golings";
 import { CodeWalk } from "@/components/course/CodeWalk";
 import { AlgoTrace } from "@/components/course/AlgoTrace";
 import { RangeLab } from "@/components/course/RangeLab";
+import { BountyLab } from "@/components/course/BountyLab";
 import { RuntimeStage } from "@/components/course/RuntimeStage";
 import { CinemaAnim } from "@/components/course/CinemaAnim";
 import { BankAnim } from "@/components/course/BankAnim";
@@ -19,11 +25,17 @@ import { Narrator } from "@/components/course/Narrator";
 import { ProcAnim } from "@/components/course/ProcAnim";
 import { PacketAnim } from "@/components/course/PacketAnim";
 import { EnvelopeAnim, SignAnim } from "@/components/course/CryptoAnim";
+import * as AD from "@/components/course/anim-domain";
+import { MeasuredChart } from "@/components/course/MeasuredChart";
 
 /* Single source of truth for the components available inside every chapter's
    MDX. Passed to compileMDX in lib/content.ts, so chapter files reference
    <HeroCard>, <ExecTimeline>, etc. directly — no import lines, no drift. */
 export const mdxComponents = {
+  FundamentalsWorkbench,
+  SliceWorkbench,
+  ConcurrencyWorkbench,
+  WorkshopCard,
   // Layout / framing
   HeroCard: S.HeroCard,
   ChapterTabs: C.ChapterTabs,
@@ -91,6 +103,14 @@ export const mdxComponents = {
   IfaceWordsAnim: A.IfaceWordsAnim,
   TwoClocksAnim: A.TwoClocksAnim,
   ContextTreeAnim: A.ContextTreeAnim,
+  // Campaign mechanism animations (security + core)
+  CorsAnim: AF.CorsAnim,
+  SsrfAnim: AF.SsrfAnim,
+  CachePoisonAnim: AF.CachePoisonAnim,
+  SmuggleAnim: AF.SmuggleAnim,
+  OAuthRedirectAnim: AF.OAuthRedirectAnim,
+  IdorScopeAnim: AF.IdorScopeAnim,
+  ClosureAnim: AF.ClosureAnim,
   PlanAnim: A.PlanAnim,
   ReconcileAnim: A.ReconcileAnim,
   BurnAnim: A.BurnAnim,
@@ -98,6 +118,7 @@ export const mdxComponents = {
   CodeWalk,
   AlgoTrace,
   RangeLab,
+  BountyLab,
   RuntimeStage,
   CinemaAnim,
   BankAnim,
@@ -105,6 +126,17 @@ export const mdxComponents = {
   ProcAnim,
   PacketAnim,
   EnvelopeAnim, SignAnim,
+  // Domain-driven and event-driven design (the Meridian disputes track)
+  EventStormAnim: AD.EventStormAnim,
+  ContextMapAnim: AD.ContextMapAnim,
+  AggregateAnim: AD.AggregateAnim,
+  PartitionAnim: AD.PartitionAnim,
+  UpcastAnim: AD.UpcastAnim,
+  ReadModelAnim: AD.ReadModelAnim,
+  ProcessManagerAnim: AD.ProcessManagerAnim,
+  TraceAnim: AD.TraceAnim,
+  // Measured results: bar and line charts with their numbers and source
+  MeasuredChart,
   ConceptGrid: S.ConceptGrid,
   ConceptCard: S.ConceptCard,
   Gotcha: S.Gotcha,

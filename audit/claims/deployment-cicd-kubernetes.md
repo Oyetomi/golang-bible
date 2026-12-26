@@ -30,3 +30,24 @@ Sources fetched:
 
 Flags proposed for human review: 1 — `Director`/`Rewrite` deprecation version pinned to Go 1.26 (OUTDATED; it is since Go 1.20), in L367/L371/L393/L1247.
 Content file edited: no.
+
+## Proofread pass updates (2026-12-25)
+
+Note: The chapter was rebuilt after the earlier audit above. On re-checking against Go 1.27.4 source (`$GOROOT/src/net/http/httputil/reverseproxy.go`) and Go 1.26 release notes, the earlier audit's claim that `Director` was deprecated in Go 1.20 was **incorrect** — `Rewrite` and `ProxyRequest` were added in **Go 1.20**, while `Director` was formally marked `Deprecated: Use Rewrite instead.` in **Go 1.26**. The chapter's text ("`Director`, is **deprecated** (since Go 1.26) ... `Rewrite` (Go 1.20) fixes both") was already accurate.
+
+| Claim / item | Verdict | Source / verification | Status |
+|---|---|---|---|
+| `httputil.ReverseProxy.Director` deprecated since Go 1.26; `Rewrite` added in Go 1.20; setting both or neither returns 502 Bad Gateway | Verified | `go doc net/http/httputil.ReverseProxy`, `$GOROOT/src/net/http/httputil/reverseproxy.go:451-505` (Go 1.27.4), Go 1.26 release notes, live `go run` check | Verified; added "why" for "Set exactly one of the two hooks" (both/neither → 502) |
+| `ReverseProxy` `Director` vs `Rewrite` `<GoPlayground>` printed output (`X-Forwarded-For="10.0.0.1, 127.0.0.1"` vs `"127.0.0.1"`) | Verified | Executed on Go 1.27.4; output matches byte-for-byte | Verified |
+| `PredictLab` (`os.Getenv` returns `""` for unset var) | Verified | Executed on Go 1.27.4; output matches | Verified |
+| Exercise 1 (`/healthz 200`, `/readyz 503`) & Exercise 5 (`host=... level=DEBUG err=DATABASE_PASSWORD is required`) outputs | Verified | Executed on Go 1.27.4; both outputs match prose; verified `slog.Level.UnmarshalText([]byte(""))` returns error | Verified |
+| Lab starter fails (`FAIL` on 3/5 checks, 235/295 failed) and intended fix passes all 5 checks + prints `ALL CHECKS PASS` | Verified | Executed both starter and fixed solution on Go 1.27.4 | Verified |
+| GitHub Actions versions & defaults (`actions/checkout@v7`, `actions/setup-go@v7` caching by default + `go-version-file: go.mod` reading `go`/`toolchain`, `golangci/golangci-lint-action@v9`, `docker/setup-buildx-action@v4`, `docker/login-action@v4`, `docker/build-push-action@v7`) | Verified | Primary GitHub Actions release docs (2026); CodeWalk 1 step 7 line range adjusted `52-62` → `53-62` to match `name: Configure cluster access` | FIXED (CodeWalk 1 step 7 range) |
+| Caddy `reverse_proxy` `health_uri` / `health_interval` syntax | Verified | caddyserver.com `reverse_proxy` documentation | Verified |
+| Kubernetes 1.37, community `ingress-nginx` retired (March 2026), Gateway API successor, `preStop.sleep` GA in Kubernetes 1.34 | Verified | kubernetes.io release notes & blog | Verified; added "(stable since 1.34)" note in CodeWalk 2 |
+| `GOMAXPROCS` cgroup CPU limit behavior (Go 1.25+, rounds up, floor of 2 unless logical CPU / affinity mask < 2); `GOMEMLIMIT` not read from cgroup | Verified | `go doc runtime.GOMAXPROCS`, `go doc runtime` (`GOMEMLIMIT`) on Go 1.27.4 | FIXED (clarified floor-of-2 caveat in prose) |
+| `Secret` base64 example (`czNjcmV0` → `s3cret`), CFS 100 ms quota period, `progressDeadlineSeconds` default 600 / `ProgressDeadlineExceeded`, `EndpointSlice` `ready=false, terminating=true` + concurrent `SIGTERM`, `kubectl rollout undo` `last-applied-configuration` warning | Verified | `printf 'czNjcmV0' \| base64 -d`, kubernetes.io docs | Verified |
+| Let's Encrypt 90-day certs shortening (64d Feb 2027, 45d Feb 2028) | Verified | letsencrypt.org announcements | Verified |
+| Rules without reasons & first-use jargon | Improved | Added "why" for always setting a memory limit, selector matching template labels, `startupProbe` vs `initialDelaySeconds`, readiness failing during shutdown, setting exactly one of `Director`/`Rewrite`; expanded `kind`, `SHA`, `L4`/`L7`, `mTLS`, `OOM`, `ACME` on first use | FIXED |
+| Unverified note: `kubectl rollout undo deploy/ledger` final stdout line shows `deployment "ledger" successfully rolled out` (which is `kubectl rollout status` wording; `kubectl rollout undo` normally prints `deployment.apps/ledger rolled back`) | Left untouched (captured cluster transcript) | Flagged in report for author check against original cluster capture | Noted |
+

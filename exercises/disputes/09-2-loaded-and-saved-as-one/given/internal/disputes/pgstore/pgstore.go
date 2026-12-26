@@ -1,0 +1,233 @@
+// Package pgstore keeps disputes in PostgreSQL. They're still there when the
+// program has stopped, and when it was killed.
+//
+// The tables are made by migrations/. The SQL is in queries.sql, and db/ is Go
+// code that sqlc generates from both. After a change to either of them, run
+//
+//	go tool -modfile=tools.mod sqlc generate
+package pgstore
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"slices"
+	"time"
+
+	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgconn"
+	"github.com/jackc/pgx/v5/pgtype"
+	"github.com/jackc/pgx/v5/pgxpool"
+
+	"meridian/internal/disputes"
+	"meridian/internal/disputes/pgstore/db"
+)
+
+// A Store is safe for many goroutines. The pool gives each of them a connection
+// of its own.
+type Store struct {
+	pool    *pgxpool.Pool
+	queries *db.Queries
+}
+
+// New returns a store that uses pool. The tables must be there; see Migrate.
+func New(pool *pgxpool.Pool) *Store {
+	return &Store{pool: pool, queries: db.New(pool)}
+}
+
+// Add keeps a new dispute. It returns the rows that Postgres kept and not d,
+// because the two can differ: Postgres keeps times to the microsecond.
+func (s *Store) Add(ctx context.Context, d disputes.Dispute) (disputes.Dispute, error) {
+	var kept disputes.Dispute
+	err := pgx.BeginFunc(ctx, s.pool, func(tx pgx.Tx) error {
+		queries := s.queries.WithTx(tx)
+		first := d.Stored()
+		row, err := queries.InsertDispute(ctx, db.InsertDisputeParams{
+			MerchantID:    string(first.MerchantID),
+			PaymentID:     string(first.PaymentID),
+			AmountCents:   first.AmountMinor,
+			Currency:      first.Currency,
+			Reason:        first.Reason,
+			Status:        first.Status,
+			OpenedAt:      first.OpenedAt,
+			EvidenceDueAt: first.EvidenceDueAt,
+			Evidence:      textOrNull(first.Evidence),
+		})
+		if err != nil {
+			return trouble("add a dispute", err)
+		}
+		credits, err := insertCredits(ctx, queries, row.ID, first.EarlyCredits)
+		if err != nil {
+			return err
+		}
+		kept, err = fromRows(row, credits)
+		return err
+	})
+	if err != nil {
+		return disputes.Dispute{}, err
+	}
+	return kept, nil
+}
+
+// Get returns the dispute with this id, or disputes.ErrNotFound when this caller
+// has none.
+func (s *Store) Get(ctx context.Context, caller disputes.Caller, id disputes.ID) (disputes.Dispute, error) {
+	rows, err := s.queries.GetDispute(ctx, db.GetDisputeParams{
+		ID: string(id), MerchantID: string(caller.MerchantID), Staff: caller.Staff,
+	})
+	if err != nil {
+		return disputes.Dispute{}, trouble("get dispute "+string(id), err)
+	}
+	if len(rows) == 0 {
+		return disputes.Dispute{}, disputes.ErrNotFound
+	}
+	var credits []db.EarlyCredit
+	for _, r := range rows {
+		if r.CreditID.Valid { // a dispute without credits comes with one row, and NULLs in it
+			credits = append(credits, db.EarlyCredit{
+				ID: r.CreditID.String, AmountCents: r.CreditAmountCents.Int64, Currency: r.CreditCurrency.String, GivenAt: r.CreditGivenAt.Time,
+			})
+		}
+	}
+	return fromRows(rows[0].Dispute, credits)
+}
+
+// Update runs change while the row of the dispute is locked. The lock belongs to the
+// transaction: commit and rollback both open it, and so does a crash.
+//
+// TODO: this is Dele's draft for the early credits. It works as long as one person at
+// a time gives them, and as long as nothing goes wrong in the middle.
+func (s *Store) Update(ctx context.Context, caller disputes.Caller, id disputes.ID, change func(*disputes.Dispute) error) (disputes.Dispute, error) {
+	credits, err := s.queries.ListEarlyCredits(ctx, string(id))
+	if err != nil {
+		return disputes.Dispute{}, trouble("read the early credits of dispute "+string(id), err)
+	}
+	var row db.Dispute
+	var added []disputes.StoredCredit
+	err = pgx.BeginFunc(ctx, s.pool, func(tx pgx.Tx) (err error) {
+		queries := s.queries.WithTx(tx)
+		row, err = queries.LockDispute(ctx, db.LockDisputeParams{ // whoever comes second waits here
+			ID: string(id), MerchantID: string(caller.MerchantID), Staff: caller.Staff,
+		})
+		if errors.Is(err, pgx.ErrNoRows) {
+			return disputes.ErrNotFound
+		}
+		if err != nil {
+			return trouble("lock dispute "+string(id), err)
+		}
+		d, err := fromRows(row, credits)
+		if err != nil {
+			return err
+		}
+		before := d.Stored()
+		if err := change(&d); err != nil {
+			return err // BeginFunc rolls back, and nothing has changed
+		}
+		if d.ID() != id || d.Version() != row.Version {
+			return fmt.Errorf("a change of dispute %s put %q, version %d, in its place", id, d.ID(), d.Version())
+		}
+		changed := d.Stored()
+		added, _ = behind(before.EarlyCredits, changed.EarlyCredits)
+		row, err = queries.UpdateDispute(ctx, db.UpdateDisputeParams{
+			ID:            string(changed.ID),
+			MerchantID:    string(changed.MerchantID),
+			PaymentID:     string(changed.PaymentID),
+			AmountCents:   changed.AmountMinor,
+			Currency:      changed.Currency,
+			Reason:        changed.Reason,
+			Status:        changed.Status,
+			OpenedAt:      changed.OpenedAt,
+			EvidenceDueAt: changed.EvidenceDueAt,
+			Evidence:      textOrNull(changed.Evidence),
+			ClosedAt:      timeOrNull(changed.ClosedAt),
+		})
+		if err != nil {
+			return trouble("change dispute "+string(id), err)
+		}
+		return nil // BeginFunc commits
+	})
+	if err != nil {
+		return disputes.Dispute{}, err
+	}
+	// The dispute is safe. Its new credits follow.
+	inserted, err := insertCredits(ctx, s.queries, string(id), added)
+	if err != nil {
+		return disputes.Dispute{}, err
+	}
+	return fromRows(row, append(credits, inserted...))
+}
+
+// behind returns the credits in after that weren't there before. A credit is only ever
+// added, and at the end. When that isn't so, behind reports false, because this store
+// has no way to keep any other change.
+func behind(before, after []disputes.StoredCredit) (added []disputes.StoredCredit, ok bool) {
+	if len(after) < len(before) || !slices.Equal(after[:len(before)], before) {
+		return nil, false
+	}
+	return after[len(before):], true
+}
+
+// insertCredits writes new credits in the transaction of queries. It returns the rows
+// that Postgres kept.
+func insertCredits(ctx context.Context, queries *db.Queries, id string, added []disputes.StoredCredit) (rows []db.EarlyCredit, err error) {
+	for _, c := range added {
+		row, err := queries.InsertEarlyCredit(ctx, db.InsertEarlyCreditParams{
+			DisputeID: id, ID: string(c.ID), AmountCents: c.AmountMinor, Currency: c.Currency, GivenAt: c.GivenAt,
+		})
+		if err != nil {
+			return nil, trouble("add early credit "+string(c.ID)+" to dispute "+id, err)
+		}
+		rows = append(rows, row)
+	}
+	return rows, nil
+}
+
+// trouble adds what we were doing to an error of the database. A few of them mean
+// that somebody else was in the way, and that it will work in a moment. Callers may
+// know that. All others are our own trouble.
+func trouble(doing string, err error) error {
+	err = fmt.Errorf("%s: %w", doing, err)
+	if pg, ok := errors.AsType[*pgconn.PgError](err); ok {
+		switch pg.Code {
+		case "55P03", // waited longer than lock_timeout for the row
+			"40P01", // two transactions waited for each other, and this one had to go
+			"40001": // another transaction changed what this one had read
+			return disputes.ErrBusy.Because(err)
+		}
+	}
+	return err
+}
+
+// fromRows turns rows into what the rules work with. Everything that comes out of
+// the tables goes through Restore, which says no when that isn't a dispute.
+func fromRows(r db.Dispute, credits []db.EarlyCredit) (disputes.Dispute, error) {
+	s := disputes.Stored{
+		ID:            disputes.ID(r.ID),
+		MerchantID:    disputes.MerchantID(r.MerchantID),
+		PaymentID:     disputes.PaymentID(r.PaymentID),
+		AmountMinor:   r.AmountCents,
+		Currency:      r.Currency,
+		Reason:        r.Reason,
+		Status:        r.Status,
+		OpenedAt:      r.OpenedAt,
+		EvidenceDueAt: r.EvidenceDueAt,
+		Evidence:      r.Evidence.String, // "" when the column is NULL
+		ClosedAt:      r.ClosedAt.Time,   // and here the zero time
+		Version:       r.Version,
+	}
+	for _, c := range credits {
+		s.EarlyCredits = append(s.EarlyCredits, disputes.StoredCredit{ID: disputes.CreditID(c.ID), AmountMinor: c.AmountCents, Currency: c.Currency, GivenAt: c.GivenAt})
+	}
+	return disputes.Restore(s)
+}
+
+// textOrNull says "nothing was sent" the way the table does. In Go that's an empty
+// text, and in the table it's NULL.
+func textOrNull(s string) pgtype.Text {
+	return pgtype.Text{String: s, Valid: s != ""}
+}
+
+// timeOrNull does the same for a time: the zero time becomes NULL.
+func timeOrNull(t time.Time) pgtype.Timestamptz {
+	return pgtype.Timestamptz{Time: t, Valid: !t.IsZero()}
+}

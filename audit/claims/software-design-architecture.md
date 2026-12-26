@@ -38,3 +38,19 @@ No WRONG or OUTDATED claims. The most material item is **IMPRECISE**: the UnderT
 - CORRECT (verified): ~18
 - WRONG: 0 · OUTDATED: 0 · IMPRECISE: 1 (itable "generated at compile time") · UNVERIFIABLE: 0
 - Content file edited: NO (report-only)
+
+---
+
+## Proofread pass (2026-12-25)
+
+| Claim | Verdict | Source |
+|---|---|---|
+| `Money.String()` divided `subunits` by `100.0` as `float64` for every currency | WRONG (fixed) | ISO 4217 minor-unit exponents (`JPY` has 0 decimals, `KWD` has 3) & book Part 3 Ch 1 (`content/part-3/01-representing-money.mdx`); replaced with currency decimal table and pure integer `/` and `%`. |
+| `Money.Add` added `int64` subunits without overflow check | IMPRECISE / BUG (fixed) | Go Language Specification, Integer overflow (`https://go.dev/ref/spec#Integer_overflow`: signed integer overflow wraps around); added `math.MaxInt64`/`math.MinInt64` guard. |
+| `FXSettlementDomainService.CalculateExchange` used `float64` and `math.Round` for 1% fee and FX rate | WRONG (fixed) | `go doc math/big.Rat` (`https://pkg.go.dev/math/big#Rat`) & IEEE 754 binary float rounding; replaced with overflow-safe whole-integer fee and `*big.Rat` exact FX conversion rounded half-up once. |
+| `UnderTheHood` still ended with "The itable is built by the compiler" (contradicting its own first paragraph) | IMPRECISE (fixed) | `$GOROOT/src/runtime/iface.go` (`getitab`) & Russ Cox, Go Data Structures: Interfaces (`https://research.swtch.com/interfaces`); aligned to compiler-emitted static itables + runtime-cached dynamic itables. |
+| `internal/` visibility described as "packages in the same module" | IMPRECISE (fixed) | `$GOROOT/src/cmd/go/internal/help/helpdoc.go` (`go help importpath`: "by code that shares the same import path above the internal directory") & Go 1.4 internal packages (`https://go.dev/doc/modules/layout`). |
+| `golang-standards/project-layout` `pkg/` is not endorsed by the Go core team | CORRECT | Official Go module layout guide (`https://go.dev/doc/modules/layout`). |
+| `github.com/google/wire` status and `wire.go` imports | OUTDATED / BUG (fixed) | `https://github.com/google/wire` (archived read-only by Google on 2025-08-25); noted archive status and fixed missing `"database/sql"` and `"meridian/internal/transfers"` imports (removed unused `"meridian/internal/accounts"`). |
+| Lab text said "five checks" / "all three steps" | WRONG (fixed) | Executed Lab `main()` in Go 1.27.4; prints 6 `PASS` checks + `ALL CHECKS PASS` when fixed, fails to compile in starter. |
+| "In 95% of Go production systems" / "1,000+ unit tests execute in under 200ms" | UNVERIFIED STAT (softened) | Unsourced numeric claims softened to qualitative phrasing ("most Go production services", "hundreds of in-memory unit tests finish in a fraction of a second"). |

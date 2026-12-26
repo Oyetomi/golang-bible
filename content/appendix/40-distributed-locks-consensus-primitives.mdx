@@ -16,9 +16,18 @@ Someone discovers Redis, types `SET resource_id worker_uuid NX PX 5000`, and dec
 
 Then real life happens.
 
-A hypervisor stalls a container for 6 seconds during a live VM migration. A Go runtime garbage collection cycle pauses an allocation-heavy thread. A switch drops packets. The 5-second lease expires silently in Redis. Another worker happily acquires the lock. And then the first worker wakes up, blissfully unaware that time has passed, and executes a $10,000,000 double-payout against Meridian's escrow database.
+A hypervisor stalls a container for 7 seconds during a live virtual machine (VM) migration. A Linux control group (cgroup) CPU quota throttles the process until its lease renewal is late. A switch drops packets. The 5-second lease expires silently in Redis. Another worker happily acquires the lock. And then the first worker wakes up, blissfully unaware that time has passed, and executes a $10,000,000 double-payout against Meridian's escrow database.
 
 In this chapter, we destroy the amateur illusions of distributed locking and rebuild mutual exclusion from first principles. You will master the canonical **Martin Kleppmann GC pause hazard**, understand why leases *always* fail without storage validation, implement **monotonic fencing tokens**, wield **PostgreSQL advisory locks** without connection-pool leaks, harness **etcd lease-based consensus mutexes**, and dissect the fiery **Redlock debate**. By the end, you'll write distributed locking code that stands up to network partitions, clock jumps, and process freezes without losing a single cent.
+
+Six stops. If you get lost, come back here:
+
+1. **The distributed locking lie and the GC pause hazard.** Why a lease is not a mutex, and the exact sequence that double-pays a wire.
+2. **Monotonic fencing tokens.** The number the storage checks, and why the lock server alone cannot save you.
+3. **PostgreSQL advisory locks.** Transaction-scoped locks, and the `sql.DB` pool trap that leaks session locks.
+4. **etcd leases and revision mutexes.** Raft-ordered revisions as a fencing token you do not have to invent.
+5. **The Redlock debate.** What a majority of Redis masters does and does not guarantee.
+6. **A production fenced lock engine in Go.** Leases, owners, tokens and storage validation in one program.
 
 </HeroCard>
 
@@ -26,13 +35,17 @@ In this chapter, we destroy the amateur illusions of distributed locking and reb
 Distributed locking is where confident engineers go to lose money. A lock that expires while its holder is paused is not a lock. It's a suggestion.
 </Narrator>
 
-<ChapterTabs tabs={["The Distributed Locking Lie", "The Kleppmann GC Pause Hazard", "Monotonic Fencing Tokens", "PostgreSQL Advisory Locks", "etcd Leases & Revision Mutexes", "The Redlock Debate & Redis Realities", "Production Fenced Lock Engine in Go"]} />
+<Callout kind="note" title="What you need first">
+You need **Consistency & Consensus** for Raft, linearizability and why wall clocks cannot order writes. Comfort with SQL transactions and Go's `context`/`sync` primitives helps, but this chapter re-explains the load-bearing ideas. No live Redis, etcd or PostgreSQL is required: the Go programs model each store in-process, and the PostgreSQL/etcd snippets are illustrative fragments that need those servers to run.
+</Callout>
+
+<ChapterTabs tabs={["The Distributed Locking Lie and the GC Pause Hazard", "Monotonic Fencing Tokens", "PostgreSQL Advisory Locks", "etcd Leases & Revision Mutexes", "The Redlock Debate & Redis Realities", "Production Fenced Lock Engine in Go"]} />
 
 <SpacedRecall
   role={"architect"}
   items={[
     {
-      from: "Consistency & Consensus (part 2, ch16)",
+      from: "Consistency & Consensus (part 2, ch24)",
       q: "Why can't independent nodes in an asynchronous distributed network rely on physical wall clocks for ordering?",
       options: [
         "Wall clocks cannot measure fractions of a millisecond",
@@ -59,31 +72,96 @@ Distributed locking is where confident engineers go to lose money. A lock that e
 />
 
 <PredictLab
-  prompt={"Lease Expiration Hazard: If a lock has a 3-second TTL and a worker sleeps 4 seconds, what does redis.Del return if another worker acquired the lock?"}
+  prompt={"Lease Expiration Hazard: Worker 1 holds a lock with a 3-second TTL and stalls for 4 seconds. Worker 2 acquires the now-expired lock. What happens when Worker 1 wakes up and calls an unconditional delete?"}
   role={"architect"}
-  code={`// Worker 1 holds lock with UUID "worker-1"
-// 4 seconds pass... Lock expires in Redis.
-// Worker 2 acquires lock with UUID "worker-2".
-// Worker 1 wakes up and calls: redis.Del("lock:settlement")
-// What happened?`}
+  code={`package main
+
+import (
+	"fmt"
+	"time"
+)
+
+// inMemoryStore is a miniature stand-in for the lock server: no Redis here,
+// just a map plus a simulated clock we advance by hand.
+type inMemoryStore struct {
+	values   map[string]string
+	expireAt map[string]time.Time
+}
+
+func newStore() *inMemoryStore {
+	return &inMemoryStore{values: map[string]string{}, expireAt: map[string]time.Time{}}
+}
+
+var now = time.Unix(1_000, 0) // the simulated clock
+
+func (s *inMemoryStore) set(key, owner string, ttl time.Duration) {
+	s.values[key] = owner
+	s.expireAt[key] = now.Add(ttl)
+}
+
+func (s *inMemoryStore) get(key string) (string, bool) {
+	owner, ok := s.values[key]
+	if !ok || !now.Before(s.expireAt[key]) {
+		return "", false
+	}
+	return owner, true
+}
+
+// del is a bare, unconditional delete — exactly what DEL does in Redis.
+func (s *inMemoryStore) del(key string) {
+	delete(s.values, key)
+	delete(s.expireAt, key)
+}
+
+func main() {
+	store := newStore()
+
+	// Worker 1 acquires the lock with a 3-second lease.
+	store.set("lock:settlement", "worker-1", 3*time.Second)
+	owner, _ := store.get("lock:settlement")
+	fmt.Printf("Worker 1 holds the lock as %q (3-second TTL)\\n", owner)
+
+	// 4 seconds pass while the worker is stalled. The lease expires.
+	now = now.Add(4 * time.Second)
+	if _, held := store.get("lock:settlement"); !held {
+		fmt.Println("Lease expired while Worker 1 was stalled")
+	}
+
+	// Worker 2 acquires the now-free lock with its own token.
+	store.set("lock:settlement", "worker-2", 3*time.Second)
+	owner, _ = store.get("lock:settlement")
+	fmt.Printf("Worker 2 now holds the lock as %q\\n", owner)
+
+	// Worker 1 wakes up and calls an unconditional DEL.
+	store.del("lock:settlement")
+
+	if _, held := store.get("lock:settlement"); !held {
+		fmt.Println("Worker 1 deletes Worker 2's active lock")
+	}
+}`}
   options={[
-    "Redis returns an error refusing to delete another worker's lock",
+    "The store returns an error refusing to delete another worker's lock",
     "Worker 1 deletes Worker 2's valid lock, leaving the critical section completely unprotected",
     "Worker 2's lock is automatically renewed for another 3 seconds",
-    "Redis queues Worker 1's delete until Worker 2 finishes"
+    "The store queues Worker 1's delete until Worker 2 finishes"
   ]}
   answer={1}
-  output={`Worker 1 deletes Worker 2's active lock`}
+  output={`Worker 1 holds the lock as "worker-1" (3-second TTL)
+Lease expired while Worker 1 was stalled
+Worker 2 now holds the lock as "worker-2"
+Worker 1 deletes Worker 2's active lock`}
   explain={"A bare DEL command deletes the key regardless of who currently owns it. Because Worker 1's lease expired, Worker 2 acquired it. Worker 1's unconditional DEL obliterates Worker 2's protection, allowing a third worker (Worker 3) to enter concurrently!"}
 />
 
-## The Distributed Locking Lie
+## The Distributed Locking Lie and the GC Pause Hazard
+
+*Stop 1 of 6.*
 
 Let us begin by exposing the fundamental difference between an in-memory lock (`sync.Mutex`) and a distributed lock.
 
 When you lock a `sync.Mutex` in Go:
 1. The memory address lives in the same process address space.
-2. The operating system thread or goroutine scheduler coordinates directly with CPU cache coherency protocols (`MESI` / atomic compare-and-swap).
+2. The operating system thread or goroutine scheduler coordinates directly with CPU cache coherency protocols (`MESI` / atomic compare-and-swap, CAS).
 3. If the process crashes, everything dies together. There is no partial failure.
 
 In a distributed system, every single one of those assumptions is false:
@@ -105,6 +183,14 @@ In a distributed system, every single one of those assumptions is false:
 │    └────────────────────────────────────────┘                │
 └──────────────────────────────────────────────────────────────┘
 ```
+
+<Define term="Lease (TTL)">
+A lock grant with an expiry: the holder must renew before the time-to-live elapses, or the store treats the lock as free. A lease stops a dead holder from blocking everyone forever — and it creates the hazard this chapter is about.
+</Define>
+
+<Define term="Split-brain">
+Two nodes each believing they are the active writer for the same data, usually because a lease expired or a partition hid one from the other. Both write, and storage keeps whichever write landed last — which may be the stale one.
+</Define>
 
 Distributed locks serve two completely different objectives, and confusing them causes multi-million dollar outages:
 
@@ -141,7 +227,7 @@ func ReleaseSafe(ctx context.Context, rdb *redis.Client, lockKey, ownerToken str
 
 ---
 
-## The Kleppmann GC Pause Hazard
+### The Kleppmann GC Pause Hazard
 
 In 2016, distributed systems researcher **Martin Kleppmann** published a seminal critique titled *"How to do distributed locking"*. He showed, with a concrete sequence of events, why a lock based on a lease can't by itself stop a paused client from acting after its lease has expired, and what the storage must do about it.
 
@@ -173,14 +259,14 @@ Consider Meridian's wire payout engine.
       ]
     },
     {
-      caption: "Disaster strikes Worker 1: A major GC cycle or hypervisor pause freezes the process for 7 seconds. The lock TTL expires in Redis.",
+      caption: "The worker is frozen for 7 seconds — a hypervisor pause, cgroup CPU throttling or a stalled syscall (not a Go GC pause; see the note below). The lock TTL expires in Redis.",
       beat: "problem",
       cells: [
-        { id: "A1", state: "bad", label: "W1: FROZEN (GC)" },
+        { id: "A1", state: "bad", label: "W1: FROZEN" },
         { id: "A2", state: "bad", label: "TTL EXPIRED" },
         { id: "A3", state: "idle", label: "W2: Checking" },
         { id: "A4", state: "idle", label: "DB: Untouched" },
-        { id: "B1", state: "bad", label: "STW Pause 7s" },
+        { id: "B1", state: "bad", label: "Paused 7s" },
         { id: "B2", state: "bad", label: "Lock Released" },
         { id: "B3", state: "idle", label: "Ready" },
         { id: "B4", state: "idle", label: "Balance: $5M" }
@@ -194,7 +280,7 @@ Consider Meridian's wire payout engine.
         { id: "A2", state: "active", label: "TTL: 5.0s (W2)" },
         { id: "A3", state: "active", label: "W2: Lock Held" },
         { id: "A4", state: "ok", label: "DB: Paid $5M" },
-        { id: "B1", state: "bad", label: "STW Resuming" },
+        { id: "B1", state: "bad", label: "Resuming" },
         { id: "B2", state: "active", label: "Owned by W2" },
         { id: "B3", state: "done", label: "Wrote Payout" },
         { id: "B4", state: "done", label: "Balance: $0" }
@@ -230,7 +316,7 @@ Consider Meridian's wire payout engine.
   caption="A lease says who should be writing. Only the store can say who is allowed to, because only it sees every write. A fencing token makes it say so."
 />
 
-The animation is a real run. `modules/appendix-ch40-fencing` in the book's repository holds a lease table (its `token` column goes up by one on every grant) and a `wire` row that either trusts the caller or applies a write only when `token <= $newToken`. Worker A takes the lease with a 500 ms TTL and stalls for 1.2 seconds; B takes it after it expires and writes; A wakes and writes. Same steps, once without fencing and once with (PostgreSQL 14, Go 1.27):
+The animation is a real run. `modules/appendix-ch40-fencing` in the book's repository holds a lease table (its `token` column goes up by one on every grant) and a `wire` row that either trusts the caller or applies a write only when `token < $newToken`. Worker A takes the lease with a 500 ms TTL and stalls for 1.2 seconds; B takes it after it expires and writes; A wakes and writes. Same steps, once without fencing and once with (PostgreSQL 14, Go 1.27):
 
 ```text
 == no fencing ==
@@ -277,7 +363,7 @@ The vulnerability where a distributed worker acquires a time-bounded lease, expe
   title="A lock cannot stop a process that already stopped believing it lost"
   concept="Fencing tokens"
   metaphor="A numbered permit the storeroom checks, not the one in your pocket"
-  analogy="A distributed lock has an expiry, because a holder that dies must not block everyone forever. That expiry creates the hazard. Your process takes the lock, then pauses — a GC pause, a descheduled VM, a slow disk — long enough for the lease to expire. Someone else takes the lock legitimately. Your process wakes up with no idea any time passed, still believing it holds the lock, and writes. Two writers, both convinced they are alone. The lock service did nothing wrong. The fix is a fencing token: every lock grant carries a number that only ever increases, the writer sends it with each write, and the STORAGE rejects any token lower than the highest it has seen."
+  analogy="A distributed lock has an expiry, because a holder that dies must not block everyone forever. That expiry creates the hazard. Your process takes the lock, then pauses — a GC pause, a descheduled VM, a slow disk — long enough for the lease to expire. Someone else takes the lock legitimately. Your process wakes up with no idea any time passed, still believing it holds the lock, and writes. Two writers, both convinced they are alone. The lock service did nothing wrong. The fix is a fencing token: every lock grant carries a number that only ever increases, the writer sends it with each write, and the STORAGE rejects any token lower than the highest it has seen (or lower-or-equal when each lease authorizes only a single write)."
   realWorld="A numbered permit where the storeroom keeps the highest number it has honoured. Turning up with permit 41 after 42 has been through gets you turned away, no matter what your permit says."
   goCode="Redis INCR or a Postgres sequence gives the monotonic number. The essential part is that the check lives in the resource being protected — a token nobody validates is decoration."
   takeaway="If your storage cannot reject a stale token, a distributed lock is a performance optimisation rather than a correctness guarantee. Say so out loud when designing, because it is usually assumed to be the latter."
@@ -286,11 +372,15 @@ The vulnerability where a distributed worker acquires a time-bounded lease, expe
 
 ## Monotonic Fencing Tokens
 
+*Stop 2 of 6.*
+
 How do we solve the Kleppmann hazard?
 
 You cannot fix it at the lock server alone. **The storage engine must participate in mutual exclusion.**
 
 The solution is **Monotonic Fencing Tokens**.
+
+<LocksmithAnim title="TTL lease expiry + monotonic fencing tokens protecting storage" />
 
 ```
   Lock Server (etcd/Consul)                   Database / Storage Engine
@@ -307,7 +397,7 @@ The solution is **Monotonic Fencing Tokens**.
 
 1. When a worker requests a lock, the lock manager grants the lease AND a **monotonically increasing integer** (Token: `1, 2, 3...` or etcd `Raft Revision`).
 2. Every write request sent to the storage system (PostgreSQL, MySQL, S3 object storage) must attach the current `fencing_token`.
-3. The storage engine validates that the incoming `fencing_token` is **strictly greater** than the highest token it has ever committed.
+3. The storage engine checks the incoming `fencing_token` against the highest token it has ever committed: it rejects any token lower than (`<`) the highest seen when one lease may issue several writes during a critical section, or lower-or-equal (`<=`, requiring strictly greater) when each lease authorizes only a single non-idempotent write such as `UpdateBalanceFenced` below.
 4. If a stale worker wakes up from a GC pause and tries to write with an older token, the database rejects the write (`0 rows updated`).
 
 <ExecTimeline
@@ -330,7 +420,7 @@ The solution is **Monotonic Fencing Tokens**.
 />
 
 <Define term="Fencing Token">
-A strictly monotonically increasing number generated by a consensus-backed lock manager upon each lock grant. Downstream storage systems verify that incoming operations have a higher token than previously seen operations, rejecting stale writes from expired lock holders.
+A strictly monotonically increasing number generated by a consensus-backed lock manager upon each lock grant. Downstream storage checks the token on every write and rejects stale writes from expired lock holders: it rejects any token lower than (`<`) the highest seen when a single lease holder issues multiple writes, or lower-or-equal (`<=`) when each lease permits only a single non-idempotent write (such as `UpdateBalanceFenced` below).
 </Define>
 
 <GoPlayground>
@@ -417,6 +507,8 @@ func main() {
 
 ## PostgreSQL Advisory Locks
 
+*Stop 3 of 6.*
+
 If your application already uses PostgreSQL as its source of truth, you don't need Redis or etcd for many distributed locking workflows. PostgreSQL provides built-in application-level locks known as **Advisory Locks**.
 
 ```
@@ -425,8 +517,8 @@ If your application already uses PostgreSQL as its source of truth, you don't ne
 │  ┌───────────────────────────────────────────────────────┐  │
 │  │                   pg_locks Catalog                    │  │
 │  │   - locktype: 'advisory'                              │  │
-│  │   - objid: 4294967296 (64-bit BigInt key)             │  │
-│  │   - pid: 14022 (Bound to backend connection)          │  │
+│  │   - classid/objid: the two 32-bit halves of the key   │  │
+│  │   - pid: 14022 (the backend connection holding it)    │  │
 │  │   - granted: true                                     │  │
 │  └───────────────────────────────────────────────────────┘  │
 └─────────────────────────────────────────────────────────────┘
@@ -437,7 +529,7 @@ Postgres advisory locks come in two distinct scopes:
 2. **Session-Level (`pg_advisory_lock`)**: Held for the lifetime of the database connection until explicitly released with `pg_advisory_unlock` or when the TCP connection closes.
 
 <Define term="PostgreSQL Advisory Lock">
-An application-controlled mutual exclusion primitive managed directly by PostgreSQL's in-kernel lock table (`pg_locks`). They lock arbitrary 64-bit integer numbers rather than table rows or pages, incurring zero disk I/O.
+An application-controlled mutual exclusion primitive managed by PostgreSQL's shared-memory lock table (`pg_locks` is the view over it). Advisory locks lock arbitrary 64-bit integer keys rather than table rows or pages, and create no Write-Ahead Log (WAL) records for the lock itself.
 </Define>
 
 ### The Go `database/sql` Connection Pool Trap ⚠
@@ -449,7 +541,7 @@ Go's `sql.DB` is a **connection pool**, not a single connection. When you execut
 If another goroutine later checks out that same connection, it unintentionally inherits your lock! If your goroutine tries to unlock on a different connection, the unlock fails or unlocks someone else's resource.
 
 ```go
-// ❌ BROKEN: Session lock leaks across sql.DB connection pool
+// BROKEN: Session lock leaks across sql.DB connection pool
 func BrokenLock(db *sql.DB, lockID int64, work func()) {
 	// Checked out Conn A, acquired lock, returned Conn A to pool!
 	db.Exec("SELECT pg_advisory_lock($1)", lockID)
@@ -460,7 +552,7 @@ func BrokenLock(db *sql.DB, lockID int64, work func()) {
 	db.Exec("SELECT pg_advisory_unlock($1)", lockID)
 }
 
-// ✅ IDIOMATIC 1: Transaction-level advisory lock (Always safe)
+// IDIOMATIC 1: Transaction-level advisory lock (Always safe)
 func SafeTxLock(ctx context.Context, db *sql.DB, lockID int64, fn func(tx *sql.Tx) error) error {
 	tx, err := db.BeginTx(ctx, nil)
 	if err != nil {
@@ -479,7 +571,7 @@ func SafeTxLock(ctx context.Context, db *sql.DB, lockID int64, fn func(tx *sql.T
 	return tx.Commit()
 }
 
-// ✅ IDIOMATIC 2: Dedicated sql.Conn for session locks
+// IDIOMATIC 2: Dedicated sql.Conn for session locks
 func SafeSessionLock(ctx context.Context, db *sql.DB, lockID int64) (*sql.Conn, error) {
 	conn, err := db.Conn(ctx) // Checkout dedicated connection
 	if err != nil {
@@ -495,7 +587,7 @@ func SafeSessionLock(ctx context.Context, db *sql.DB, lockID int64) (*sql.Conn, 
 
 <ConceptGrid cols={3}>
   <ConceptCard label="pg_advisory_xact_lock">Transaction-scoped. Zero risk of connection leaks. Automatically unlocked when transaction commits or fails.</ConceptCard>
-  <ConceptCard label="64-Bit Integer Keys">Advisory locks accept a single bigint (`int64`). Use deterministic hashing (e.g. FNV-1a or Murmur3) to convert entity strings (`settlement:101`) to int64.</ConceptCard>
+  <ConceptCard label="64-Bit Integer Keys">Advisory locks accept a single 64-bit key (or a pair of 32-bit keys). Use deterministic hashing (e.g. Fowler-Noll-Vo, FNV-1a, or Murmur3) to convert entity strings (`settlement:101`) to int64.</ConceptCard>
   <ConceptCard label="Zero Disk I/O">Advisory locks live entirely in PostgreSQL shared memory (`pg_locks`). They create no WAL logs and generate no table bloat.</ConceptCard>
   <Gotcha>⚠ sql.DB Pool Hazard: Never execute session-level pg_advisory_lock on a bare *sql.DB handle. Always use an explicit sql.Tx with pg_advisory_xact_lock or acquire a dedicated *sql.Conn.</Gotcha>
 </ConceptGrid>
@@ -503,6 +595,8 @@ func SafeSessionLock(ctx context.Context, db *sql.DB, lockID int64) (*sql.Conn, 
 ---
 
 ## etcd Leases & Revision Mutexes
+
+*Stop 4 of 6.*
 
 When building distributed systems outside a single PostgreSQL database, **etcd** (the consensus engine behind Kubernetes) is the gold standard.
 
@@ -531,7 +625,7 @@ etcd implements distributed locks using the **Raft consensus algorithm**, guaran
 ```
 
 <Define term="etcd Revision Fencing">
-Using etcd's 64-bit globally monotonic Raft store revision number as an unforgeable, consensus-backed fencing token for downstream storage checks.
+Using etcd's 64-bit globally monotonic Raft store revision number as a consensus-ordered fencing token for downstream storage checks.
 </Define>
 
 ```go
@@ -580,11 +674,29 @@ func processSettlementWithFencing(ctx context.Context, token int64) error {
 }
 ```
 
+<QuickCheck
+  question={"Why does etcd's store revision work as a fencing token out of the box, while a Redis TTL lease does not?"}
+  options={[
+    "The revision is a 64-bit number that increases on every mutation and is ordered by Raft consensus, so no later lock holder can ever be issued a smaller token",
+    "etcd replicates the lock to every node, which makes its TTL exact",
+    "The revision is a wall-clock timestamp with millisecond precision",
+    "Raft prevents any client from pausing longer than the lease"
+  ]}
+  answer={0}
+  explain="Revisions are assigned in Raft log order and only ever increase cluster-wide, surviving leader changes. A paused client keeps whatever revision it received when it acquired the lock, so downstream storage can reject any write carrying an older token (or an equal one too, when each lease permits only a single non-idempotent write). A TTL tells you nothing about who is still running."
+/>
+
 ---
 
 ## The Redlock Debate & Redis Realities
 
+*Stop 5 of 6.*
+
 No discussion of distributed locks is complete without addressing **Redlock**, the multi-node Redis locking algorithm created by Salvatore Sanfilippo (Antirez).
+
+<Define term="Redlock">
+A distributed-lock algorithm that acquires the same key independently on N Redis masters and treats the lock as held only if a majority (for N=5, at least 3) succeeded within the lock's validity time. It avoids a single Redis point of failure, but it is still a time-bounded lease, so a paused holder can wake after expiry unless storage validates a fencing token.
+</Define>
 
 ### The Redlock Algorithm
 
@@ -610,15 +722,16 @@ To avoid single-point-of-failure issues with a single Redis instance, Redlock us
 
 | Solution | Strongest Use Case | Consensus Model | Fencing Token Available? |
 | :--- | :--- | :--- | :--- |
-| **PostgreSQL Advisory Locks** | Single-cluster apps with Postgres database | ACID / Postgres Shared Memory | Yes (via monotonic `SEQUENCE` / timestamps) |
+| **PostgreSQL Advisory Locks** | Single-cluster apps with Postgres database | ACID / Postgres Shared Memory | Yes (via a monotonic `SEQUENCE`) |
 | **etcd / Consul** | Correctness, financial ledgers, distributed microservices | Linearizable Raft Consensus | **Yes (Raft Store Revision Number)** |
 | **Redis (Single Instance `SET NX PX`)** | High-throughput efficiency locks (cron deduplication, cache warmers) | Asynchronous single-threaded in-memory | Manual sequence required |
+
 <UnderTheHood title="The Physics of Distributed Locking: Clock Drift, Consensus & Connection Pools">
 
 Distributed locking is where hardware physics and network realities collide with programmatic guarantees:
 
-1. **The Physical Impossibility of Synchronized Clocks**: Server clocks are quartz oscillators whose rate varies with temperature. Kleppmann's *Designing Data-Intensive Applications* cites Google's assumption of up to 200 ppm drift: about 6 ms for a clock resynchronised every 30 seconds, or 17 seconds for one resynchronised once a day. Network Time Protocol (NTP) synchronizes clocks with unpredictable network jitter (±5ms to ±50ms). Crucially, NTP can jump backwards during synchronization steps unless monotonic time (`time.Since`) is used exclusively.
-2. **TrueTime vs. Raft Consensus**: Google Spanner achieves external consistency by using GPS receivers and atomic clocks with bounded uncertainty (the Spanner paper reports it typically between 1 and 7 ms), waiting out the uncertainty window before committing. `etcd` orders operations with Raft terms and revision numbers instead of clocks, so which write came first never depends on a clock; its leases, though, still expire by the leader's clock.
+1. **The Physical Impossibility of Synchronized Clocks**: Server clocks are quartz oscillators whose rate varies with temperature. Kleppmann's *Designing Data-Intensive Applications* cites Google's assumption of up to 200 parts per million (ppm) drift: about 6 ms for a clock resynchronised every 30 seconds, or 17 seconds for one resynchronised once a day. Network Time Protocol (NTP) synchronizes clocks with unpredictable network jitter (±5ms to ±50ms). Crucially, NTP can jump backwards during synchronization steps unless monotonic time (`time.Since`) is used exclusively.
+2. **TrueTime vs. Raft Consensus**: Google Spanner achieves external consistency by using GPS receivers and atomic clocks with bounded uncertainty (the Spanner paper reports it as typically under about 7 ms), waiting out the uncertainty window before committing. `etcd` orders operations with Raft terms and revision numbers instead of clocks, so which write came first never depends on a clock; its leases, though, still expire by the leader's clock.
 3. **Database Connection Pool Hazards**: PostgreSQL advisory locks are bound to physical backend server processes (`PGPROC`). If your Go service executes `pg_advisory_lock` on a generic `*sql.DB` pool without holding a dedicated `*sql.Conn` or wrapping inside `sql.Tx`, subsequent queries may execute on different pooled connections, silently bypassing the lock and leaking locks indefinitely.
 
 </UnderTheHood>
@@ -627,15 +740,17 @@ Distributed locking is where hardware physics and network realities collide with
 
 ## Production Fenced Lock Engine in Go
 
+*Stop 6 of 6.*
+
 Let's assemble a complete, production-grade distributed lock manager with monotonic fencing token tracking, simulated network pauses, and storage validation in pure Go.
 
 <CodeWalk
   title="A lock manager with leases, owners and fencing tokens"
   steps={[
-    {"lines": "14-33", "note": "A lock is more than a boolean: a key, a random owner ID, a fencing token and a lease expiry. The manager guards its map with a mutex and keeps a counter that only goes up.", "pose": "run"},
-    {"lines": "35-46", "note": "Acquire fails if the key is held and the lease has not expired. An EXPIRED lease counts as free, which is what lets the system recover from a holder that died, and also what makes fencing necessary.", "pose": "guard", "role": "guard"},
-    {"lines": "48-63", "note": "A new holder gets a random owner ID and the next fencing token from the counter, so every acquisition has a strictly bigger number than any before it. A storage layer can then reject a write carrying an older token.", "beat": "solution", "pose": "happy", "state": "ok"},
-    {"lines": "65-81", "note": "Release checks the owner ID before deleting: compare, then act, under the mutex. If the lease already expired and someone else took the lock, the old holder's Release does nothing and returns false, instead of freeing a lock that is no longer its own.", "beat": "problem", "pose": "blocked"}
+    {"lines": "13-32", "note": "A lock is more than a boolean: a key, a random owner ID, a fencing token and a lease expiry. The manager guards its map with a mutex and keeps a counter that only goes up.", "pose": "run"},
+    {"lines": "34-45", "note": "Acquire fails if the key is held and the lease has not expired. An EXPIRED lease counts as free, which is what lets the system recover from a holder that died, and also what makes fencing necessary.", "pose": "guard", "role": "guard"},
+    {"lines": "47-62", "note": "A new holder gets a random owner ID and the next fencing token from the counter, so every acquisition has a strictly bigger number than any before it. A storage layer can then reject a write carrying an older token.", "beat": "solution", "pose": "happy", "state": "ok"},
+    {"lines": "64-80", "note": "Release checks the owner ID before deleting: compare, then act, under the mutex. If the lease already expired and someone else took the lock, the old holder's Release does nothing and returns false, instead of freeing a lock that is no longer its own.", "beat": "problem", "pose": "blocked"}
   ]}
   caption="Leases can expire under a holder that does not know. The owner check and the token are what make that survivable."
 >
@@ -648,7 +763,6 @@ import (
 	"crypto/rand"
 	"encoding/hex"
 	"errors"
-	"fmt"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -939,25 +1053,24 @@ The 64-bit FNV-1a algorithm provides rapid, non-cryptographic distribution with 
 
 ---
 
-## Recap
-
-- **Distributed locks require leases (TTLs)** to prevent infinite deadlocks on node failure, but leases can expire silently during GC pauses, hypervisor stalls, or network partitions.
-- The **Martin Kleppmann GC Hazard** proves that client-side lock checks cannot protect against split-brain writes when processes freeze.
-- **Monotonic Fencing Tokens** provide the only mathematically sound defense: storage engines must reject incoming writes where `fencing_token <= last_seen_token`.
-- **PostgreSQL Advisory Locks** provide zero-overhead transactional mutual exclusion, but require using `pg_advisory_xact_lock` inside a transaction to prevent connection-pool leaks.
-- **etcd** utilizes the Raft consensus algorithm to provide linearizable distributed mutexes, where the Raft store revision number acts as an unforgeable fencing token.
-- **Redis single-instance locks** require atomic Lua CAS scripts for safe release, and should be reserved for efficiency optimization rather than financial correctness unless combined with storage fencing.
-
----
+<Recap>
+- **Efficiency vs. Correctness**: Efficiency locks (single-instance Redis) avoid duplicated work like cron runs. Correctness locks (financial settlement, ledger writes) require linearizable consensus and storage-level validation.
+- **The Kleppmann Hazard**: No distributed lock based on time leases can guarantee mutual exclusion on asynchronous networks when clients experience stop-the-world GC pauses, CPU starvation, or hypervisor freezes.
+- **Fencing Tokens**: Every lock acquisition returns a strictly monotonically increasing counter (`token = N+1`). Storage engines reject tokens `< highest_seen` (when one lease issues multiple writes) or `<= highest_seen` (when each lease permits one non-idempotent write), deterministically discarding stale writes.
+- **PostgreSQL Advisory Locks**: Session-level (`pg_advisory_lock`) vs Transaction-level (`pg_advisory_xact_lock`). Transaction-level locks auto-release on `COMMIT`/`ROLLBACK` and are safe for Go connection pools.
+- **etcd Consensus Leases**: Built on Raft linearizability. etcd generates monotonic 64-bit store revision numbers on every mutation, providing native fencing tokens directly out of the box.
+</Recap>
 
 <Lab
   title="The Split-Brain Payout Heist"
   archetype="fix-it"
   difficulty="hard"
+  points={95}
   verify="self-check"
   expect="ALL CHECKS PASS"
+  objective="Meridian's payout processor can double-pay after a lease expires. Worker 1's release deletes whatever lock is present, even when Worker 2 owns it, and FencedStorage applies a payout without comparing fencing tokens. Fix Release so only the matching owner can delete the lock, and fix CommitPayout so it rejects any token that is not strictly greater than the last committed token. main is the self-check harness — do not edit it."
   hints={[
-    "Look at UnsafeRelease in DistributedLockManager: it deletes the lock key unconditionally without verifying that ownerUUID matches the current lock owner.",
+    "Look at Release in DistributedLockManager: it deletes the lock key unconditionally without verifying that ownerUUID matches the current lock owner.",
     "Inspect CommitPayout in FencedStorage: it currently performs a blind update without checking if the incoming fencingToken is strictly greater than lastFencingToken.",
     "Ensure CommitPayout returns an error when fencingToken <= lastFencingToken so stale workers are rejected."
   ]}
@@ -1064,7 +1177,7 @@ func main() {
 	// Scenario: Worker 1 acquires lock (short TTL) -> gets Token 1
 	token1, err := lockMgr.Acquire("settlement:batch:99", "worker-1", 50*time.Millisecond)
 	if err != nil {
-		fmt.Printf("FAIL: Worker 1 could not acquire lock: %v\n", err)
+		fmt.Printf("FAIL: Worker 1 could not acquire lock: %v\\n", err)
 		return
 	}
 
@@ -1074,13 +1187,13 @@ func main() {
 	// Worker 2 acquires lock -> gets Token 2
 	token2, err := lockMgr.Acquire("settlement:batch:99", "worker-2", 200*time.Millisecond)
 	if err != nil {
-		fmt.Printf("FAIL: Worker 2 could not acquire lock: %v\n", err)
+		fmt.Printf("FAIL: Worker 2 could not acquire lock: %v\\n", err)
 		return
 	}
 
 	// Worker 2 completes valid payout of $50,000
 	if err := storage.CommitPayout(5_000_000, token2); err != nil {
-		fmt.Printf("FAIL: Worker 2 commit rejected: %v\n", err)
+		fmt.Printf("FAIL: Worker 2 commit rejected: %v\\n", err)
 		return
 	}
 
@@ -1102,12 +1215,12 @@ func main() {
 	}
 
 	if storage.BalanceCents != 5_000_000 {
-		fmt.Printf("FAIL: Storage Balance = $%d, want $50,000 (double payout occurred!)\n", storage.BalanceCents/100)
+		fmt.Printf("FAIL: Storage Balance = $%d, want $50,000 (double payout occurred!)\\n", storage.BalanceCents/100)
 		ok = false
 	}
 
 	if storage.PayoutCount != 1 {
-		fmt.Printf("FAIL: PayoutCount = %d, want 1\n", storage.PayoutCount)
+		fmt.Printf("FAIL: PayoutCount = %d, want 1\\n", storage.PayoutCount)
 		ok = false
 	}
 
@@ -1116,19 +1229,12 @@ func main() {
 		fmt.Println("ALL CHECKS PASS")
 	}
 }`}
+  verifier="main replays the Kleppmann scenario against the repaired lock manager and fenced storage: Worker 1 acquires with a 50 ms TTL and stalls past expiry, Worker 2 acquires the freed lock and commits a valid $50,000 payout with its higher token, Worker 1's release must return false (its owner UUID no longer matches), and its stale commit with the lower token must be rejected — leaving the balance at $50,000 with exactly one payout. The flag unlocks only on a clean build that prints ALL CHECKS PASS."
 >
 
 Meridian's payout processor is suffering from split-brain double-disbursements caused by unvalidated lock releases and missing storage-level fencing checks. Fix `Release` to only delete matching owner locks and fix `CommitPayout` to reject stale fencing tokens. When all invariants hold, `ALL CHECKS PASS` will print and unlock the flag.
 
 </Lab>
-
-<Recap>
-- **Efficiency vs. Correctness**: Efficiency locks (single-instance Redis) avoid duplicated work like cron runs. Correctness locks (financial settlement, ledger writes) require linearizable consensus and storage-level validation.
-- **The Kleppmann Hazard**: No distributed lock based on time leases can guarantee mutual exclusion on asynchronous networks when clients experience stop-the-world GC pauses, CPU starvation, or hypervisor freezes.
-- **Fencing Tokens**: Every lock acquisition returns a strictly monotonically increasing counter ($Token = N+1$). Storage engines enforce `WHERE fencing_token > highest_seen_token`, deterministically discarding stale writes.
-- **PostgreSQL Advisory Locks**: Session-level (`pg_advisory_lock`) vs Transaction-level (`pg_advisory_xact_lock`). Transaction-level locks auto-release on `COMMIT`/`ROLLBACK` and are safe for Go connection pools.
-- **etcd Consensus Leases**: Built on Raft linearizability. etcd generates monotonic 64-bit store revision numbers on every mutation, providing native fencing tokens directly out of the box.
-</Recap>
 
 <Scoreboard
   streak={10}

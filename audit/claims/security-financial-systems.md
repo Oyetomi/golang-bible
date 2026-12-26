@@ -45,3 +45,33 @@ Rows 2-5, 7-8, 12-13, 15-21 verified CORRECT against fetched sources (rows 4, 5,
 
 ## Tally
 Flagged: 6 (1 OUTDATED [row 1], 1 PARTIALLY-WRONG/UNVERIFIABLE [row 6 runtime/secret], 2 WRONG historical-facts [row 9 TLS version, row 14 HMAC-MD5→SHA1], 2 notes/softenings [rows 10, 11]) + 16 verified CORRECT. Worst finding: **the 2009 Keyczar timing attack was against HMAC-SHA1, not "HMAC-MD5" (row 14), and the 2016 GCM nonce-reuse attack hit deployed TLS 1.2 servers, not "TLS 1.3 candidates" (row 9) — two confidently-stated historical facts are wrong. Also notable: the `runtime/secret` description invents a `Value[T]`/zero-on-GC API the Go 1.26 release notes do not document and omits the required `GOEXPERIMENT=runtimesecret` flag (row 6).**
+
+## Proofread pass updates (2026-12-26)
+
+Note: `content/part-3/12-security-financial-systems.mdx` was rebuilt around the `cardvault` lab-bench project after the earlier audit above. All 6 prior flagged rows were re-checked against the current chapter, and all Go 1.27.4 / PCI DSS 4.0.1 / NIST / OWASP / RFC claims and code snippets in the rebuilt chapter were verified.
+
+| Claim | Verdict | Source / Verification | Status |
+|---|---|---|---|
+| Prior row 1 (`crypto/rand` naming `/dev/urandom` & `BCryptGenRandom`) | Superseded by rebuild ("operating system's secure generator"); verified Go 1.27.4 uses `getrandom(2)` / `ProcessPrng` / `arc4random_buf` | `$GOROOT/src/crypto/rand/rand.go:24-30` | ALREADY FIXED |
+| Prior row 6 (`runtime/secret` invented `Value[T]` API & omitted `GOEXPERIMENT`) | Superseded by rebuild (section removed) | Current chapter text | ALREADY FIXED |
+| Prior row 9 (2016 GCM nonce-reuse "TLS 1.3 candidates") | Rebuilt chapter correctly says "184 HTTPS servers repeating GCM nonces in deployed TLS 1.2" | Böck et al. (USENIX WOOT 2016) | ALREADY FIXED |
+| Prior row 10 (GCM tag check constant-time) | Rebuilt UnderTheHood says "`Open` recomputes the tag and compares in constant time before it decrypts anything" | `$GOROOT/src/crypto/internal/fips140/aes/gcm/gcm_generic.go:36-41` | ALREADY FIXED |
+| Prior row 11 (`crypto/aes` hardware AES "Go 1.21+") | Rebuilt chapter drops bogus 1.21+ pin ("M1 has AES and polynomial-multiply instructions, and Go's `crypto/aes` uses them") | Current chapter text | ALREADY FIXED |
+| Prior row 14 (2009 Keyczar "HMAC-MD5" claim) | Superseded by rebuild (replaced by real `sign/equal_test.go` benchmark) | Current chapter text | ALREADY FIXED |
+| GCM `<UnderTheHood>`: "AES encrypts the nonce followed by a counter (1, 2, 3…), producing a keystream that is XORed with the plaintext" | **WRONG** — for 96-bit nonces, counter `1` (`J_0 = nonce \|\| 1`) masks the GHASH authentication tag (`tagMask`), and plaintext keystream starts at counter `2, 3, 4…` | `$GOROOT/src/crypto/internal/fips140/aes/gcm/gcm_generic.go:16-19,56-58`; NIST SP 800-38D §7.1 | FIXED |
+| `fmt.Formatter`: "`Format` is used by `fmt` for every verb" / "and every other verb" | **IMPRECISE** — `%T` and `%p` are handled before `handleMethods` and bypass `Format`; `%T` prints only type name and `%p` falls back to structural printing (protected by the nested `*number` pointer) | `$GOROOT/src/fmt/print.go:686-694,542-550,380-392`; direct run on Go 1.27.4 | FIXED |
+| `String()` verbs (`%v`, `%s`, `%x`, `%X`, `%q`), `CanInterface()` check on unexported fields, nested pointer rule | **CORRECT** | `$GOROOT/src/fmt/print.go:650-651,758-763,902-915`; PredictLab run on Go 1.27.4 | Verified |
+| `cmd/rotate/main.go` snippet: `rows, _ := keyops.Query(...)`, missing `rows.Close()`, unchecked `rows.Scan`, missing `rows.Err()` | **BUG** — swallowed DB errors and omitted `rows.Close()` / `rows.Err()` | Go SQL/pgx correctness check | FIXED |
+| `vault/kms.go` snippet: unchecked `d["plaintext"].(string)` / `d["ciphertext"].(string)` | **BUG** — panics on malformed Vault response | Go defensive type assertion check | FIXED |
+| `sign/sign.go` `<CodeWalk>` line 20 comment `// constant time: see Step 3` (inside Step 3) | **WRONG REF** — constant-time comparison is Step 5; all 6 CodeWalk line ranges (`2-7`, `8-11`, `12-18`, `19-22`, `23-27`, `28-31`) verified exact | Chapter structure inspection | FIXED |
+| `<SignAnim>` Frame 7: "refused at the first check, before any hashing" | **IMPRECISE** — timestamp is the third check (after header format and key lookup), before HMAC | `sign/sign.go` `Verify` order | FIXED |
+| Narrator #1: "750 card numbers ended up in the logs" | **IMPRECISE** — 500 in logs + 250 in retry queue = 750 total | `cmd/leak` output & Recap | FIXED |
+| PCI DSS 4.0.1 Req 3.4.1 ("at most the first six and last four digits") | **IMPRECISE for 4.0.1** — PCI DSS 4.0/4.0.1 allows at most the BIN (6 or 8 digits) and last 4 | PCI DSS v4.0.1 Req 3.4.1 | FIXED |
+| PCI DSS 4.0.1 Req 3.3.1, 3.5.1, 3.5.1.1 (keyed hash mandatory 31 Mar 2025), 3.6/3.7, Req 7, 8.3.4 (≤10 fails, ≥30m), 8.3.6 (≥12 chars + alpha/numeric), 8.4.2 (MFA), 10.2.1.1, 10.2.1.4, 4.2.1 | **CORRECT** (added alphanumeric note on 8.3.6 and "why" for 3.3.1 & TLS on signed/internal traffic) | PCI DSS v4.0.1 primary requirements | Verified / Clarified |
+| `crypto/rand.Text` (Go 1.24, 26 base32 chars, ≥128 bits) & `crypto/rand.Read` crashing irrecoverably instead of returning error (Go 1.24) | **CORRECT** | `$GOROOT/src/crypto/rand/text.go`, `rand.go:41-68`; Go 1.24 release notes | Verified |
+| NIST SP 800-38D `2^32` invocation limit for random 96-bit GCM nonces | **CORRECT** | NIST SP 800-38D §8.3 | Verified |
+| `hmac.Equal` wraps `crypto/subtle.ConstantTimeCompare` | **CORRECT** | `$GOROOT/src/crypto/hmac/hmac.go:60-65` | Verified |
+| OWASP Argon2id minimum (`19 MiB`, `t=2`, `p=1`) & RFC 9106 second recommended option (`64 MiB`, `t=3`, `p=4`) | **CORRECT** | OWASP Password Storage Cheat Sheet; RFC 9106 §4 | Verified |
+| `tls.Config.MinVersion` defaults to TLS 1.2 for servers since Go 1.22; `X25519MLKEM768` (FIPS 203) enabled by default since Go 1.24 | **CORRECT** | `$GOROOT/src/crypto/tls/common.go:795-821,1239-1241`; Go 1.22 & Go 1.24 release notes | Verified |
+| Standalone snippets (`PredictLab`, `GoPlayground` AAD swap) & self-check `Lab` ("The Card Vault") | **CORRECT** — PredictLab & GoPlayground outputs match verbatim on Go 1.27.4; Lab starter fails 21 checks (no `ALL CHECKS PASS`); working solution prints `ALL CHECKS PASS` under plain `go run` and `-race` | Executed on Go 1.27.4 | Verified |
+

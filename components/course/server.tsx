@@ -2,6 +2,7 @@ import Link from "next/link";
 import type { CSSProperties, ReactNode } from "react";
 import { PlaygroundRunner, KbdHint } from "@/components/course/Playground";
 import { highlightGo } from "@/lib/highlight";
+import { ExerciseCompletion } from "./Progress";
 
 let plyCounter = 0;
 
@@ -138,7 +139,7 @@ export function UnderTheHood({
 }) {
   return (
     <section className="uth">
-      <div className="uth-tag">⚙ {title}</div>
+      <div className="uth-tag">{title}</div>
       <div className="uth-body">{children}</div>
     </section>
   );
@@ -168,8 +169,8 @@ export function GoPlayground({
             <i className="gb-dot-g" />
           </span>
           <div className="gb-ide-tab">
-            <span className="gb-ide-folder">📁 {folder}</span>
-            <span className="gb-ide-file">📄 {title}</span>
+            <span className="gb-ide-folder">{folder}</span>
+            <span className="gb-ide-file">{title}</span>
           </div>
         </div>
         <div className="gb-ide-right">
@@ -244,7 +245,7 @@ export function Callout({
       : kind === "tip"
       ? "✦"
       : kind === "advanced"
-      ? "⚙"
+      ? "*"
       : "❖";
   return (
     <div className={`callout callout-${kind}`}>
@@ -277,6 +278,7 @@ export function Exercise({
         {level && <span className={`exo-lvl exo-lvl-${level}`}>{level}</span>}
       </div>
       <div className="exo-body">{children}</div>
+      <ExerciseCompletion title={title} />
     </section>
   );
 }

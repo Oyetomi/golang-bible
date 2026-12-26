@@ -78,9 +78,13 @@ Four Redis 8.10 containers in cluster mode on a Docker network; three form the c
 
 *Stop 1 of 6.*
 
+<Define term="Shard key">
+The value whose hash decides which shard a record lives on — here, the Redis key itself, or the part inside its hash tag. Also called the partition key. Why it matters: multi-key operations and hot spots both follow from this one choice, and changing it later means migrating data.
+</Define>
+
 ### Step 1: 16,384 slots
 
-A Redis Cluster doesn't assign keys to nodes directly. Every key belongs to one of **16,384 hash slots**: CRC16 of the key, modulo 16384. Each master owns ranges of slots. Creating a three-master cluster splits them evenly:
+A Redis Cluster doesn't assign keys to nodes directly. Every key belongs to one of **16,384 hash slots**: the **CRC16** checksum (a fast 16-bit hash, 0 to 65,535) of the key, modulo 16,384 (the remainder after dividing by 16,384, giving a slot from 0 to 16,383). Each **master** (Redis Cluster's name for a primary node that accepts writes) owns ranges of slots. Creating a three-master cluster splits them evenly:
 
 ```text
 M: 172.21.0.2:6379   slots:[0-5460] (5461 slots) master
@@ -139,11 +143,11 @@ $ shardlab crossslot     # the cinema's Redis store, on a 3-master Redis Cluster
   Seats(inception): 40 seats, err: <nil>
 ```
 
-With plain keys, `Hold(A7)` works (one key, one slot), and **the seat map fails with CROSSSLOT**: A1 is in slot 15270, A7 in 7008, C3 in 15750, and an `MGET` must run on one node, atomically. The service's most frequent request, broken by the change of deployment alone.
+With plain keys, `Hold(A7)` works (one key, one slot), and **the seat map fails with CROSSSLOT**: A1 is in slot 15270, A7 in 7008, C3 in 15750, and an `MGET` must stay within one hash slot — even two slots that currently sit on the same master fail with `CROSSSLOT`, because resharding can move one away at any time. The service's most frequent request, broken by the change of deployment alone.
 
 ### Step 2: hash tags
 
-Redis's answer is the **hash tag**: if a key contains `{…}`, only the part inside the braces is hashed. `seat:{inception}:A7` hashes `inception`, so every seat of the film lands in slot 6229, on one node, and `MGET` works again (the second half of the output above). The store keeps both spellings behind a setting:
+Redis's answer is the **hash tag**: if a key contains `{…}` (the first `{` followed later by a `}` with at least one character between them), only the part inside those braces is hashed. `seat:{inception}:A7` hashes `inception`, so every seat of the film lands in slot 6229, on one node, and `MGET` works again (the second half of the output above). The store keeps both spellings behind a setting:
 
 ```go noverify
 // redisstore.go, lines 37–47
@@ -164,10 +168,10 @@ Changing the key format of a running service is a **migration**: existing holds 
 
 ### Step 3: or read across shards
 
-The alternative is to leave the keys spread and read them with one `GET` per seat. go-redis's cluster client splits a **pipeline** by node, so it's one round trip per node rather than per key:
+The alternative is to leave the keys spread and read them with one `GET` per seat. go-redis's cluster client splits a **pipeline** (a batch of commands sent together over one network round trip) by node, so it's one round trip per node rather than per key:
 
 ```go noverify
-// redisstore.go, lines 105–129
+// redisstore.go
 // mget reads keys in one round trip per node: one MGET when they share a
 // slot (one server, or hash-tagged keys on a cluster), otherwise a
 // pipeline of GETs, which the cluster client splits by node.
@@ -187,15 +191,20 @@ func (s *Store) mget(ctx context.Context, keys []string) ([]any, error) {
 	}
 	vals := make([]any, len(keys))
 	for i, c := range cmds {
-		if v, err := c.Result(); err == nil {
-			vals[i] = v
+		v, err := c.Result()
+		if errors.Is(err, redis.Nil) {
+			continue
 		}
+		if err != nil {
+			return nil, err
+		}
+		vals[i] = v
 	}
 	return vals, nil
 }
 ```
 
-Both now work. Which is better is stop 3's question.
+Checking each command's error in the loop matters: `Pipelined` returns only the first error in the batch, so an earlier missing key (`redis.Nil`) would otherwise hide a real node error (such as `CLUSTERDOWN`) on a later key and make a taken seat look free. Both approaches now work. Which is better is stop 3's question.
 
 <QuickCheck
   question="How does seat:{inception}:A7 end up in the same slot as seat:{inception}:C3?"
@@ -212,6 +221,10 @@ Both now work. Which is better is stop 3's question.
 ## Hot Spots
 
 *Stop 3 of 6.*
+
+<Define term="Hot shard (hot spot)">
+A shard that receives a disproportionate share of the traffic, because the data mapped to it, or the way clients ask for it, is popular. Why it matters: a sharded system is only as fast as its busiest shard, so adding machines does not help until the hot key is split.
+</Define>
 
 ### Step 1: opening night
 
@@ -230,13 +243,13 @@ HashTag=true: 502616 seat maps in 5s (0 errors), p50 206µs, p99 1.942ms
   172.21.0.4:6379    slots 10923-16383      50603 commands   10.1%  ████
 ```
 
-**Spread keys** (no tag): the load is shared by all three masters (28%, 35%, 37%), but each seat map is 40 `GET`s over three nodes: about 38 commands per seat map, 114,040 seat maps in 5 s, p99 7.5 ms.
+**Spread keys** (no tag): the load is shared by all three masters (28%, 35%, 37%), but each seat map is one `GET` per seat over three nodes (40 seats for *inception*, 24 for *dune* — about 38 commands per seat map on average), 114,040 seat maps in 5 s, p99 7.5 ms.
 
 **Hash-tagged**: each seat map is one `MGET` to one node. **4.4 times the throughput** (502,616 seat maps), p50 206 µs, p99 1.9 ms. And **90% of the load on one master**, 10% on another, and the third doing nothing: *inception*'s slot is on one node, *dune*'s on another, and there's no third film.
 
 ### Step 2: what a hot spot means
 
-Co-location made each request cheaper and the cluster lopsided. Today the hot node copes, because one MGET is so cheap. But the cluster's capacity for *inception* is now one node's capacity, and adding masters won't help, because the film is one slot and a slot can't be split. That's the fundamental sharding trade-off: **keys you keep together for atomicity or efficiency are keys you can't spread for load**. The usual remedies:
+Co-location (keeping a film's keys on the same shard) made each request cheaper and the cluster lopsided. Today the hot node copes, because one MGET is so cheap. But the cluster's capacity for *inception* is now one node's capacity, and adding masters won't help, because the film is one slot and a slot can't be split. That's the fundamental sharding trade-off: **keys you keep together for atomicity or efficiency are keys you can't spread for load**. The usual remedies:
 
 - **Choose the partition key for your hottest access pattern.** The cinema reads whole seat maps constantly: per-film co-location is right, and a film's 40 seats are small.
 - **Split a hot key further** when one partition outgrows a node: per-film-per-showing (`seat:{inception:2026-09-27T20:00}:A7`) spreads a film's showings across slots while keeping each hall together.
@@ -279,6 +292,10 @@ Co-location made each request cheaper and the cluster lopsided. Today the hot no
 
 *Stop 4 of 6.*
 
+<Define term="Resharding">
+Moving data between shards to even out the load or to add or remove a machine, while the system keeps serving. Why it matters: it is what makes sharding elastic, and it is the window in which clients see redirects and transient errors.
+</Define>
+
 ### Step 1: add a node under load
 
 `reshard.sh` writes 10,000 booking keys, starts `shardlab churn` (16 workers holding seats and reading seat maps, both films, for 30 s), adds a fourth master while that runs, and rebalances:
@@ -312,6 +329,51 @@ The rebalance moved **1,365–1,366 slots from each master** to the new one, in 
 
 Of about 574,700 rounds of holds and seat maps, **94 failed**, all with `CLUSTERDOWN The cluster is down`, clustered in the moments when the new node joined and the slot configuration changed. Everything else went through: while a slot migrates, a node answers requests for keys already moved with **ASK** (a one-time redirect, "this key is over there for now"), and go-redis follows it. Resharding is online, but not invisible: clients need retries for transient cluster errors, like chapter 12's retries for a slow Redis.
 
+<RuntimeStage
+  title="Online slot migration: slot 6229 moving from rc2 to rc4"
+  kicker="resharding under live traffic"
+  height={344}
+  zones={[
+    { id: "client", label: "shardlab client", sub: "cached slot map: 6229 -> rc2", x: 16, y: 16, w: 356, h: 146, kind: "plain" },
+    { id: "rc2", label: "rc2 (172.21.0.3)", sub: "source · 1,366 slots leaving", x: 388, y: 16, w: 356, h: 146, kind: "queue" },
+    { id: "rc4", label: "rc4 (172.21.0.5)", sub: "target · 4,096 slots arriving", x: 16, y: 180, w: 356, h: 146, kind: "chan" },
+    { id: "ctrl", label: "cluster ownership", sub: "SETSLOT state machine", x: 388, y: 180, w: 356, h: 146, kind: "wait" }
+  ]}
+  actors={[
+    { id: "cli", label: "worker", role: "worker", tag: "C" },
+    { id: "mig", label: "reshard", role: "courier", tag: "M" },
+    { id: "kA7", label: "A7 (6229)", kind: "value" },
+    { id: "kC3", label: "C3 (6229)", kind: "value" }
+  ]}
+  events={[
+    { at: 0, id: "cli", to: "client", state: "runnable", clock: "3 masters", note: "Before rebalance: rc2 (172.21.0.3) owns slots 5461 to 10922, including slot 6229 with seat:{inception}:A7 and seat:{inception}:C3. The client caches slot 6229 on rc2." },
+    { at: 0, id: "mig", to: "ctrl", state: "runnable" },
+    { at: 0, id: "kA7", to: "rc2", state: "value" },
+    { at: 0, id: "kC3", to: "rc2", state: "value" },
+    { at: 1.5, id: "mig", to: "rc4", state: "running", carry: "IMPORTING", hot: ["rc4", "rc2"], clock: "slot 6229", note: "Reshard marks slot 6229 as IMPORTING on rc4 and MIGRATING on rc2. rc2 keeps serving every key of slot 6229 that has not moved yet." },
+    { at: 3.2, id: "mig", to: "rc2", state: "running", carry: "MIGRATE", hot: ["rc2", "rc4"], note: "MIGRATE serializes seat:{inception}:A7, restores it on rc4, and deletes it on rc2 in one atomic handoff so A7 never exists on both masters or neither." },
+    { at: 3.2, id: "kA7", to: "rc4", state: "value" },
+    { at: 5.0, id: "cli", to: "rc2", state: "running", carry: "GET A7", hot: ["rc2"], beat: "problem", note: "A live shardlab worker asks rc2 for A7 using its cached map. A7 has already left, so rc2 answers ASK 6229 172.21.0.5:6379 -- a one-time redirect that leaves the client map untouched." },
+    { at: 6.8, id: "cli", to: "rc4", state: "running", carry: "ASKING+GET", hot: ["rc4"], beat: "solution", note: "go-redis sends ASKING followed by GET A7 to rc4. Because rc4 is IMPORTING slot 6229, it serves A7 after ASKING; without ASKING it would answer MOVED back to rc2." },
+    { at: 8.6, id: "cli", to: "client", state: "done", carry: null, hot: ["rc4"], note: "seat:{inception}:C3 migrates to rc4 next. Once slot 6229 on rc2 has zero keys left, the cluster can switch permanent ownership." },
+    { at: 8.6, id: "mig", to: "rc4", state: "running", carry: "MIGRATE" },
+    { at: 8.6, id: "kC3", to: "rc4", state: "value" },
+    { at: 10.4, id: "mig", to: "ctrl", state: "done", carry: "NODE rc4", hot: ["ctrl", "rc4"], clock: "3.1 s", beat: "solution", note: "CLUSTER SETSLOT 6229 NODE rc4 commits the new owner. A client that still asks rc2 now receives MOVED 6229 172.21.0.5:6379 and updates its cached slot table." },
+    { at: 12.2, id: "cli", to: "rc4", state: "done", carry: "GET A7", hot: ["rc4"], clock: "4 masters", beat: "solution", note: "Across 3.1 s, 1,365 to 1,366 slots leave each old master (4,096 total) and only 2,474 of 10,000 keys (25%) travel. Live churn logged 574,583 rounds ok and 94 CLUSTERDOWN errors during config flips." }
+  ]}
+  caption="Classic slot-by-slot migration: IMPORTING and MIGRATING keep reads live through ASK redirects until CLUSTER SETSLOT flips permanent ownership and MOVED updates the client."
+/>
+
+<UnderTheHood title="What a slot migration actually does, key by key">
+
+A reshard is a small state machine run one slot at a time, driven by the classic commands `redis-cli --cluster` was built around. The target is told `CLUSTER SETSLOT <slot> IMPORTING <source>`, the source `CLUSTER SETSLOT <slot> MIGRATING <target>`. While a slot is **MIGRATING**, the source still serves every existing key of it — but a key of that slot that is *gone* gets `ASK <slot> <target>`: a one-time redirect whose contract is "send `ASKING` and then the command to the target, and don't update your map yet". **IMPORTING** is the mirror: the target accepts a command for that slot only after `ASKING`; without `ASKING`, it answers `MOVED` pointing back to the source (which still owns the slot), so a client that updated its map early gets corrected instead of reading a half-moved slot.
+
+The keys travel with `MIGRATE`, enumerated by `CLUSTER GETKEYSINSLOT`: each key is serialized, restored on the target, and only then deleted on the source, blocking both instances for that instant — so from outside, a key exists at the source or the target, never both and never neither. When the slot is empty, `CLUSTER SETSLOT <slot> NODE <target>` records the new owner and the cluster propagates it; a client still asking the old node gets `MOVED` and refreshes. Since Redis 8.4 (including this bench's 8.10), Redis also supports **Atomic Slot Migration** (`CLUSTER MIGRATION IMPORT`), which replicates whole slot ranges in the background and flips ownership in one atomic step — avoiding per-key `MIGRATE` pauses and `ASK` redirects — though cluster clients still implement `ASK`/`ASKING` for the classic slot-by-slot protocol and older servers.
+
+The measured numbers match the state machine: 1,365–1,366 slots per source moved in 3.1 s, about 25% of the 10,000 keys — only the moved slots' keys — and 94 rounds hit `CLUSTERDOWN`, the node saying its view of the cluster was failed (it could not confirm a majority of masters agreed, or not all 16,384 slots were covered in its map — the default `cluster-require-full-coverage`). That window is why the client needs a retry loop.
+
+</UnderTheHood>
+
 <QuickCheck
   question="Resharding from 3 to 4 masters moved 2,474 of 10,000 keys. Why about a quarter?"
   options={[
@@ -342,7 +404,7 @@ mod-N placement (slot % N): going from 3 to 4 nodes would move 7508 of 10000 key
 
 Both widely used fixes keep most keys in place when nodes come and go:
 
-- **Fixed slots** (Redis Cluster, Elasticsearch shards, Couchbase vBuckets): hash keys into a fixed, large number of slots that never changes, and move *slots* between nodes. Adding a node takes a fair share of slots from the others.
+- **Fixed slots** (Redis Cluster, Elasticsearch shards, Couchbase vBuckets): hash keys into a fixed number of slots (many more than the number of nodes) that stays constant as nodes join or leave, and move *slots* between nodes. Adding a node takes a fair share of slots from the others.
 - **Consistent hashing** (Dynamo, Cassandra's token ring): place nodes and keys on the same hash ring; each key belongs to the next node clockwise. Adding a node takes over only the arc before it; virtual nodes (many points per node) keep the arcs even.
 
 <QuickCheck
@@ -374,7 +436,7 @@ MULTI SET seat:{inception}:A7 (slot 6229) + SADD holds:{alice} (slot 749): CROSS
 MULTI SET seat:{inception}:A7 (slot 6229) + SADD holds:{inception}:alice (slot 6229): <nil>
 ```
 
-It isn't. `seat:{inception}:A7` is in slot 6229, `holds:{alice}` in slot 749, and a `MULTI` across slots fails with **CROSSSLOT**. The local index, tagged by film, commits with the hold.
+It isn't. `seat:{inception}:A7` is in slot 6229, `holds:{alice}` in slot 749, and a `MULTI` (Redis's multi-command transaction block) across slots fails with **CROSSSLOT**. The local index, tagged by film, commits with the hold.
 
 ### Step 2: living with a global index
 
@@ -448,11 +510,11 @@ With a ring, adding the fourth server moves only the keys on the arcs it takes o
 
 <Exercise n={5} title="A resharding-safe client" level="hard">
 
-`churn` saw 94 CLUSTERDOWN errors while the fourth node joined. Wrap the cinema's store calls so that transient cluster errors (CLUSTERDOWN, TRYAGAIN, a connection reset during failover) are retried, and prove with `reshard.sh` that no customer request fails. What must not be retried blindly?
+`churn` saw 94 CLUSTERDOWN errors while the fourth node joined. Wrap the cinema's store calls so that transient cluster errors (CLUSTERDOWN, TRYAGAIN — when a multi-key command hits a slot mid-migration — or a connection reset during failover) are retried, and prove with `reshard.sh` that no customer request fails. What must not be retried blindly?
 
 <Solution>
 
-Retry with backoff and jitter (chapter 12) on errors whose message starts with CLUSTERDOWN or TRYAGAIN and on network errors, within the request's deadline; go-redis already follows MOVED and ASK. Rerunning `reshard.sh` should show 0 failures. What must not be retried blindly: `Hold` after an ambiguous failure (the SET NX may have applied, as chapter 12 measured), so use the idempotent Hold that recognises its own earlier success, and never retry business answers like "seat taken".
+Retry with backoff and jitter (chapter 12) on errors whose message starts with CLUSTERDOWN or TRYAGAIN and on network errors, within the request's deadline; go-redis already follows MOVED and ASK (and runs a small built-in retry budget for brief CLUSTERDOWN/TRYAGAIN errors, which a longer rebalance can exhaust). Rerunning `reshard.sh` should show 0 failures. What must not be retried blindly: `Hold` after an ambiguous failure (the SET NX may have applied, as chapter 12 measured), so use the idempotent Hold that recognises its own earlier success, and never retry business answers like "seat taken" — that is a real result, not a transient fault, so retrying it only adds wasted load and latency.
 
 </Solution>
 
@@ -571,9 +633,9 @@ func main() {
 		fmt.Println("ALL CHECKS PASS")
 	}
 }`}
-  verifier="Check 1: nine keys whose slots were measured on the cluster, including seat:inception:A7 (7008), seat:{inception}:A1 (6229) and 123456789 (12739, the CRC16/XMODEM check value). Check 2: five hash-tag edge cases (empty tag, nested braces, two tags, no closing brace, a brace before the tag). Check 3: routing on the cluster's layout after the fourth master joined, including every range boundary, and a million lookups that must give the fourth master a quarter of them. Prints ALL CHECKS PASS."
+  verifier="Check 1: nine keys whose slots were measured on the cluster, including seat:inception:A7 (7008), seat:{inception}:A1 (6229) and 123456789 (12739, the CRC16/XMODEM check value). Check 2: five hash-tag edge cases (empty tag, nested braces, two tags, no closing brace, a brace before the tag). Check 3: routing on the cluster's layout after the fourth master joined, including range boundaries, and a million lookups that must give the fourth master a quarter of them. Prints ALL CHECKS PASS."
   hints={[
-    "CRC16/XMODEM, bit by bit: crc = 0; for each byte: crc ^= byte << 8, then 8 times: if the top bit is set, crc = crc<<1 ^ 0x1021, else crc <<= 1. The check value for '123456789' is 0x31C3 = 12739.",
+    "CRC16/XMODEM, bit by bit (using uint16): crc = 0; for each byte b: crc ^= uint16(b) << 8, then 8 times: if the top bit (0x8000) is set, crc = (crc<<1) ^ 0x1021, else crc <<= 1. The check value for '123456789' is 0x31C3 = 12739.",
     "Hash tag: find the first '{'; then the first '}' after it. Only if there's at least one character between them, hash just those characters. 'foo{}{bar}' has an empty first tag, so the whole key is hashed.",
     "Routing: sort.Search for the first range whose End >= slot, then check that its Start <= slot. That's O(log n) per lookup instead of a scan."
   ]}

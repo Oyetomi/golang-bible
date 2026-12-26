@@ -1,5 +1,25 @@
 # Accuracy audit — building-shipping-binaries
 
+## Proofread pass updates (2026-12-25)
+
+| Claim / Area | Verdict | Source / Verification | Status |
+|---|---|---|---|
+| Prior audit cluster: `ReadBuildInfo` version pins (L318/L323 in pre-rewrite chapter claiming module/dep info since 1.18/1.21) | ALREADY FIXED (rewritten chapter accurately splits VCS since 1.18 and main module version since 1.24; added clarifying parenthetical that module/dep versions date from module mode) | `go.dev/doc/go1.18`, `go.dev/doc/go1.24`, Go 1.27.4 `go doc runtime/debug.ReadBuildInfo` | ALREADY FIXED (clarified) |
+| `go tool dist list` target count = 47 in Go 1.27 | Verified | `go version` (`go1.27.4 darwin/arm64`) + `go tool dist list \| wc -l` = 47 | Verified |
+| `GOOS`/`GOARCH` cross-compilation, `file` output, `CGO_ENABLED=1` macOS-to-Linux failure (`linux_syscall.c:73:13 ... setresuid`), `otool -L` on macOS (`libSystem`) | Verified | Direct execution on Go 1.27.4 darwin/arm64 | Verified |
+| "`Static` is a Linux (and BSD) idea" (Stop 2) | IMPRECISE — OpenBSD Go binaries are dynamically linked (`interpreter /usr/libexec/ld.so`) even with `CGO_ENABLED=0`, while FreeBSD is statically linked | Built `GOOS=openbsd` and `GOOS=freebsd` on Go 1.27.4 and ran `file` | FIXED |
+| `isstatic` example (`b[:len(b)-1]` and ignored `p.ReadAt` error) | BUGGY on edge case (panics if `p.Filesz == 0` and ignores read error) | Code review + verified fixed version (`bytes.TrimRight(b, "\x00")` + `err == nil`) with `go vet` and `go run` on Go 1.27.4 | FIXED |
+| `go build` main module version from git tags (`v1.4.2`, `v1.4.2+dirty`, pseudo-version, `(devel)` with `-buildvcs=false`/`go run`) since Go 1.24 | Verified | `go.dev/doc/go1.24` + direct `git` + `go build`/`go run` test on Go 1.27.4 | Verified |
+| `-ldflags -X` constraints (package-level string `var`, constant initializer or uninitialized; `main` vs full import path) | Verified | `go doc cmd/link` on Go 1.27.4 | Verified |
+| `-s` implies `-w` since Go 1.22, `-w=0` negates; `go tool nm` output and `go tool pprof` symbolization on stripped binaries | IMPRECISE — `go tool nm` prints `no symbol section` (not empty), and `go tool pprof` still symbolizes from `.gopclntab` while DWARF-based debuggers/external profilers lose info | `go.dev/doc/go1.22`, `go doc cmd/link`, `go tool nm` test on stripped Go 1.27.4 binary | FIXED |
+| `toolchain` line in `go.mod` "picks the exact release the `go` command should use" (Stop 4) | WRONG / OVERSTATED — with default `GOTOOLCHAIN=auto`, `toolchain` only upgrades an older local Go and never downgrades a newer local Go (`gover.Compare(toolVers, minVers) > 0`) | `$GOROOT/src/cmd/go/internal/toolchain/select.go` + `go.dev/doc/toolchain` + `go version` test in temp module with `toolchain go1.27.0` on Go 1.27.4 | FIXED |
+| GoReleaser v2 config (`version: 2`, `formats:` plural, `homebrew_casks:` replacing deprecated `brews:`, `mod_timestamp` under `builds:`) | IMPRECISE on `mod_timestamp` scope — `builds[].mod_timestamp` sets the built binary's `mtime`, not every file in the repo/archive | `goreleaser.com` v2 docs (`customization/build`, `customization/archive`, `homebrew_casks`) | FIXED |
+| `<CodeWalk>` `.goreleaser.yaml` line ranges (`1`, `3-6`, `7-10`, `11-16`, `17`, `19-23`, `25-26`, `28-37`) | Verified | Exact 1-based line count against fenced YAML block (lines 1–37) | Verified |
+| Exercise 2 `/version` handler output + Lab starter/solution (`Version`, `setting`) | Verified (`go1.27.4` on Go 1.27.4; Lab starter fails 3/5 checks without `ALL CHECKS PASS`; intended solution passes 5/5 and prints `ALL CHECKS PASS`) | Direct `go vet` + `go run` on Go 1.27.4; updated Exercise 2 prose to reflect Go 1.27.4 | FIXED |
+| Exercise 3 `shasum -a 256` portability note + rules/jargon clarity (ELF/PE expansion, `ldd` safety, `GOAMD64=v3`, glibc/musl, DWARF) | Enhanced | Direct chapter review | FIXED |
+
+---
+
 Chapter: `content/part-1/26-building-shipping-binaries.mdx` (Tier-3 deploy chapter — light sweep of confident infra/version facts).
 REPORT ONLY — no content file was edited. Fixes are proposed, not applied.
 

@@ -3,6 +3,8 @@ import path from "path";
 import os from "os";
 import { execSync } from "child_process";
 import { fileURLToPath } from "url";
+import { createHash } from "node:crypto";
+import { parseShard, takeShard } from "../lib/shard.mjs";
 
 const CONTENT_DIR = "content";
 // The corpus targets this Go release; GOTOOLCHAIN=auto fetches it when the
@@ -17,6 +19,8 @@ const VET = process.argv.includes("--vet");
 // toolchain that produced them, and when. The site shows this under each
 // chapter title, so it must only ever describe a run that actually happened.
 const RECORD = process.argv.includes("--record");
+// A shard sees only part of the book, so it must never replace the full record.
+if (RECORD && parseShard(process.argv)) throw new Error("--record needs a full run; it cannot be combined with --shard");
 
 /**
  * Import paths declared by a snippet — only the ones inside an `import` clause.
@@ -97,7 +101,11 @@ try {
   console.log("[test-snippets] cache warm-up skipped");
 }
 
-const files = getMdxFiles(CONTENT_DIR);
+const fileAt = process.argv.indexOf("--file");
+const requestedFile = fileAt < 0 ? null : process.argv[fileAt + 1];
+const allFiles = getMdxFiles(CONTENT_DIR);
+const files = fileAt < 0 ? takeShard(allFiles, process.argv) : allFiles.filter((file) => requestedFile && path.resolve(file) === path.resolve(requestedFile));
+if (!files.length) throw new Error("--file must name an existing MDX chapter under content/");
 let totalSnippets = 0;
 let totalPackageMain = 0;
 let skippedCount = 0;
@@ -108,8 +116,9 @@ let moduleTierFailures = [];
 
 const perFile = {};
 for (const file of files) {
-  const tally = (perFile[file] = { built: 0, failed: 0 });
+  const tally = (perFile[file] = { built: 0, failed: 0, skipped: 0, deferred: 0, fragments: 0, sourceHash: "" });
   const content = fs.readFileSync(file, "utf8");
+  tally.sourceHash = createHash("sha256").update(content).digest("hex");
   const lines = content.split("\n");
 
   let inGoBlock = false;
@@ -153,6 +162,7 @@ for (const file of files) {
 
         if (isSkipped) {
           skippedCount++;
+          tally.skipped++;
           continue;
         }
 
@@ -161,12 +171,14 @@ for (const file of files) {
         // proving that code compiles.
         if (VET && (blockMeta.includes("novet") || code.includes("// bible:novet"))) {
           skippedCount++;
+          tally.skipped++;
           continue;
         }
 
         const thirdParty = needsModules(code);
         if (thirdParty && !WITH_MODULES) {
           moduleTierCount++;
+          tally.deferred++;
           continue;
         }
 
@@ -198,7 +210,7 @@ for (const file of files) {
           else failedSnippets.push(failure);
           tally.failed++;
         }
-      }
+      } else { tally.fragments++; }
       continue;
     }
 
@@ -221,6 +233,9 @@ try {
 fs.rmSync(tmpDir, { recursive: true, force: true });
 
 if (RECORD) {
+  if (REPORT_ONLY || VET || failedSnippets.length || moduleTierFailures.length || !toolchain) {
+    throw new Error("Refusing to replace verification records: recording requires a successful strict compilation run and a known toolchain.");
+  }
   const lastChanged = (file) => {
     try {
       return execSync(`git log -1 --format=%cs -- "${file}"`).toString().trim();
@@ -239,9 +254,17 @@ if (RECORD) {
     } catch {
       dirty = false;
     }
-    chapters[rel] = { built: t.built, failed: t.failed, updated: dirty ? today : lastChanged(file) || today };
+    chapters[rel] = { ...t, checked: today, updated: dirty ? today : lastChanged(file) || today };
   }
-  const out = { toolchain, checked: today, modules: WITH_MODULES, chapters };
+  let previousChapters = {};
+  if (requestedFile) {
+    const previous = JSON.parse(fs.readFileSync(path.join(CONTENT_DIR, "_verified.json"), "utf8"));
+    if (previous.toolchain !== toolchain || previous.modules !== WITH_MODULES) {
+      throw new Error("A partial record must use the same toolchain and dependency tier as the saved record. Run a full verification instead.");
+    }
+    previousChapters = previous.chapters;
+  }
+  const out = { toolchain, checked: today, modules: WITH_MODULES, chapters: { ...previousChapters, ...chapters } };
   fs.writeFileSync(path.join(CONTENT_DIR, "_verified.json"), JSON.stringify(out, null, 2) + "\n");
   console.log(`[test-snippets] recorded ${Object.keys(chapters).length} chapters to content/_verified.json (${toolchain})`);
 }

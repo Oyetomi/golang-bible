@@ -27,3 +27,15 @@ Two-pointer converging TwoSumSorted O(n)/O(1) and the elimination argument (sort
 ## Tally
 WRONG: 1 (#1 pdqsort attributed to 1.24; algorithm correct, version wrong) · IMPRECISE: 3 (#2 O(1)/O(k) inconsistency, #3 array-escape absolute, #4 strings-unsafe version pin) · OUTDATED: 0 · UNVERIFIABLE: 0 · CORRECT: ~25 spot-checked.
 Worst finding: #1 — "As of Go 1.24, `slices.Sort` uses pdqsort" hands the reader a wrong version mental model (pdqsort backed Go's sort since 1.19/1.21). The algorithm name and its complexity are correct; only the "new in 1.24" framing is false. Frontmatter unchanged: yes (report-only).
+
+## Proofread pass updates (Go 1.27.4)
+
+| Claim | Verdict | Source / Verification |
+|---|---|---|
+| Previous audit items #1 (`pdqsort` version), #3 (`[256]int` escape), #4 (`strings` `unsafe` version) | Already fixed | Confirmed fixed in MDX. |
+| Previous audit item #2 (`LongestUniqueSubstring` space `O(k)` vs `O(1)`) | Fixed | Harmonized both snippets to `O(min(n, k))` (≤256 bytes, so `O(1)` for byte input). |
+| `TwoSumSorted` `<CodeWalk>` steps 4–5 and `<UnderTheHood>` elimination argument listed the wrong eliminated pairs (`(left, right-1)...(left, left+1)` when `sum > target`, and "every pair using `right`" when `sum < target`) | False (fixed) | Fixed mathematical proof: `sum > target` eliminates `(left, right)...(right-1, right)` (all remaining pairs using `right`); `sum < target` eliminates `(left, right)...(left, left+1)` (all remaining pairs using `left`). |
+| `<BeforeAfter>` labeled `counts := [3]int{}` as "Extra space O(n)" | False (fixed) | `[3]int` is O(1) space; relabeled "Two passes (counting)" vs "One pass in-place (Dutch Flag)". |
+| Exercise 2 comment `// 5.0` for `fmt.Println(float64(5))` | Inaccurate (fixed) | Go's `fmt.Println(5.0)` prints `5`. |
+| `<Recap>` categorized `RemoveDuplicates` under converging pointers on sorted data | False (fixed) | `RemoveDuplicates` is fast/slow on sorted data. |
+| `<Lab>` ("rate-limiter sliding window") objective text vs `max(0, maxWindowSum - limit)` check | Clarified | Clarified objective to match the actual worst-window excess check; verified starter fails and solution prints `ALL CHECKS PASS` on Go 1.27.4. |

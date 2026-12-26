@@ -1,9 +1,21 @@
 # Accuracy audit — transactions-consistency
 
 Chapter: `content/part-3/03-transactions-consistency.mdx`
-Tier 2 (correctness-critical: ACID isolation levels + saga canon). REPORT ONLY — no content file was edited.
+Tier 2 (correctness-critical: ACID isolation levels + saga canon). Proofread verified & updated (2026-12-25, Go 1.27.4).
 
-## Audit log
+## Proofread pass updates (2026-12-25)
+
+| Claim / item | Verdict | Source / verification | Status |
+|---|---|---|---|
+| Prior audit WRONG item (#10 deadlock victim "lower cost to abort") | ALREADY FIXED before this pass | Line 531 already states: "Which transaction loses is not documented and the docs say not to rely on it; only the retry is guaranteed." | Verified in file |
+| Stop 4 choosing prose (line 436): "needs every caller to retry on `40001`, and so do the other two retry-based strategies" | **WRONG (count & error code)** | Only two retry strategies are in the table (`Serializable + retry` and `optimistic version + retry`), and optimistic locking retries on `RowsAffected() == 0`, not SQLSTATE `40001`. | **FIXED** — distinguished `40001` retries (Serializable / Repeatable Read) from `RowsAffected() == 0` retries (optimistic locking). |
+| Stop 5 honesty note (line 490): `ORDER BY id ... FOR UPDATE` "the plan locks each row when it is scanned" | **IMPRECISE (PG executor order)** | PostgreSQL docs (`sql-select.html`): `LockRows` executes *above* `Sort` on a single-table `SELECT ... ORDER BY ... FOR UPDATE` (sorting first, then locking in sorted order while the sort key is unchanged), though SQL doesn't guarantee lock order in general and joins/subqueries can alter plans. | **FIXED** — described `LockRows` after `Sort` accurately while keeping the separate-sorted-statements / `40P01` safety-net advice. |
+| `<Define term="Deadlock">` (line 456) vs `part-1/04:413` | **ALIGNED (cross-chapter harmonization)** | Broadened core definition to circular wait across concurrent operations (goroutines, threads, or DB transactions) before specializing to PostgreSQL `deadlock_timeout` / `40P01`; `part-1/04:413` will be harmonized to match. | **FIXED** |
+| Stop 2 isolation intro (line 144) | CLARIFIED | Added parenthetical matching PostgreSQL docs (`transaction-iso.html`): Postgres accepts `Read Uncommitted` as a synonym for `Read Committed`. | **FIXED** |
+| `LockLanesAnim #2` Step 3/5 mobile overlap (`69.0px × 6.3px`) | **VISUAL BUG (390px)** | Browser inspection at 390×844 showed `account_versions.version` colliding with long `bad` label; shortened `bad` to `"B: version = 0 (0 rows)"` and re-verified `0px` overlap (`63.5px` gap). | **FIXED** |
+| `saga.go` `<CodeWalk>` line ranges & Lab starter (`One Transfer at a Time`) | VERIFIED | All 5 `<CodeWalk>` line ranges verified exact (`2-11`, `14-38`, `40-58`, `60-72`, `74-102`). Lab starter executed on Go 1.27.4: failed Check 1 (overdraft) and Check 2 (3s deadlock) cleanly. | Verified |
+
+## Audit log (prior audit)
 
 | # | Claim (as written) | Verdict | Source (quoted) | Proposed fix (not applied) |
 |---|---|---|---|---|

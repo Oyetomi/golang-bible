@@ -1,5 +1,31 @@
 # Technical-Accuracy Audit — background-jobs-scheduling
 
+## Proofread pass updates (2026-12-25)
+
+Note: The chapter was rebuilt around the cinema booking lab bench (Asynq, River, Mailpit, Redis 8.4 leases) since the 2026-06-14 audit below. All current claims were re-checked against Go 1.27.4 (`$GOROOT/src/time`, `$GOROOT/src/runtime/time.go`, live execution) and primary docs.
+
+| # | Claim / Item checked | Verdict | Source / Verification | Status |
+|---|---|---|---|---|
+| P1 | Prior #9 ("Go 1.24+ generics" for River) | Already fixed in chapter rebuild (`Go 1.18` generics, line 864) | Verified in `content/part-2/13-background-jobs-scheduling.mdx` line 864 | ALREADY FIXED |
+| P2 | Go 1.23+ `time.Ticker`: `cap(t.C) == 0`, `len(t.C) == 0`, at most 1 pending tick after slow receive, `Stop()` retracts pending tick, GC collects unreferenced tickers, `next = t.when + t.period*(1+delay/t.period)` | CORRECT | Verified against `/usr/local/go/src/time/tick.go`, `/usr/local/go/src/time/sleep.go`, `/usr/local/go/src/runtime/time.go`, `go doc time.NewTicker`, and live Go 1.27.4 run (`cap=0 len=0`, 1 tick after 35ms sleep, `afterStop=false`) | Verified |
+| P3 | Exercise 1 solution called the ticker's waiting tick "the ticker's buffered tick", contradicting Stop 1's `<UnderTheHood>` (`cap(t.C) == 0`, unbuffered with at most one pending tick) | INCONSISTENT | Internal consistency with line 219 + Go 1.23+ unbuffered timer channels (`time/sleep.go`) | FIXED |
+| P4 | `<RuntimeStage>` event order sent `res` to Alice (`at: 1.6`) before `job` was enqueued to Redis (`at: 2.1`), contradicting `at: 0` and real handler order | WRONG SEQUENCE | Reordered `job -> queue` (`at: 1.5`) before `res -> client` (`at: 2.1`); layout untouched | FIXED |
+| P5 | Stop 2 `Timeout(10s)` claimed "the handler's context is cancelled after 10 s, so a hung SMTP connection can't hold a worker forever", omitting that `net/smtp.SendMail` ignores `ctx` | IMPRECISE | `go doc net/smtp.SendMail` (no `ctx` param) + Asynq `processor.go` (`select` on `ctx.Done()` frees worker slot while blocked handler goroutine leaks unless socket has a deadline) | FIXED |
+| P6 | Stop 2 prose pointed to "the last line" for the re-enqueue count, when the literal last line of the transcript was the worker startup log | INCONSISTENT | Checked lines 469–474; updated wording to "the re-enqueue after processing" | FIXED |
+| P7 | Stop 4 snippet comment said `// email.go, lines 60–97`, mismatched with CodeWalk #1's `email/confirmation.go` | TYPO / MISMATCH | Updated to `// email/confirmation.go, lines 60–97`; verified both `<CodeWalk>` blocks' `lines` ranges are exact (0 off-by-one) | FIXED |
+| P8 | Stop 4 `Message-ID` callout claimed "which is what mail systems use to drop duplicates" (too absolute across all SMTP relays) | SLIGHTLY OVERSTATED | Narrowed to "which many mail systems use to drop duplicates" | FIXED |
+| P9 | Asynq defaults: `DefaultRetryDelayFunc` (`n^4 + 15 + rand.IntN(30)*(n+1)` seconds; reaches days by 25th retry), 30 s lease, 1 min recoverer interval, 30 s clock-skew cutoff, `SkipRetry`, `RunAllArchivedTasks`, `Retention` | CORRECT | Verified against `github.com/hibiken/asynq` (`server.go`, `recoverer.go`, `processor.go`, `pkg.go.dev/github.com/hibiken/asynq`) | Verified |
+| P10 | River: `river_job`, `SELECT ... FOR UPDATE SKIP LOCKED`, `InsertTx`, `WorkerDefaults[T]`, `QueueDefault`, `FetchPollInterval`, `DefaultMaxAttempts` (25), leader-elected `PeriodicJobs` | CORRECT | Verified against `riverqueue.com/docs` and `pkg.go.dev/github.com/riverqueue/river` | Verified |
+| P11 | Mailpit Docker image `axllent/mailpit`, ports `1025` (SMTP) and `8025` (API), `/api/v1/messages` `.total` field | CORRECT | Verified against Mailpit docs | Verified |
+| P12 | Redis 8.4 `SET ... IFEQ ... PX` and `DELEX ... IFEQ` conditional compare-and-set / compare-and-delete | CORRECT | Verified against Redis 8.4 documentation (`redis.io`) | Verified |
+| P13 | Stop 6 claimed per-tick `TaskID` alone deduplicates across replicas and implied `asynq.Scheduler` handles multi-replica deduplication out of the box | IMPRECISE / MISSING CAVEAT | Asynq deletes completed tasks immediately without `asynq.Retention` (clock skew allows duplicate enqueues), and `asynq.Scheduler` has no built-in cross-replica leader election (`github.com/hibiken/asynq` issues #376/#653) | FIXED |
+| P14 | Exercise 2 solution said retrying an SMTP 550 error sends "five more times" (off-by-one vs chapter's `MaxRetry(4)` = 4 retries, 5 total attempts) | OFF-BY-ONE | Corrected to "four more times" (matches lines 531, 564) | FIXED |
+| P15 | Rules without reasons (`ShutdownTimeout` below orchestrator kill deadline; designing scheduled jobs to catch up) & undefined jargon/acronyms (`SMTP`, `ack`, `kill -9`/`SIGKILL`, `SIGTERM`, `SIGSTOP`/`SIGCONT`, `clock skew`, `NX`/`EX`/`PX`, `TTL`, `FOR UPDATE SKIP LOCKED`, `monotonic clock`, `GC`, `VM`, 6-field cron) | IMPROVED | Added concise "why" clauses and inline plain-English explanations on first use | FIXED |
+| P16 | `<Lab>` "Send Each Confirmation Once": starter vs intended solution on Go 1.27.4 | CORRECT | Ran exact starter (`FAIL redelivery`, `FAIL concurrent`, no `ALL CHECKS PASS`) and intended solution (`ALL CHECKS PASS`, exit 0) on Go 1.27.4 | Verified |
+| P17 | Cross-chapter references (`part-2/08`, `part-2/12`, `part-1/24`, `part-2/07`, `part-2/23` fencing tokens) | CORRECT | Checked target files in workspace; all chapter numbers, slugs, and topics match | Verified |
+
+---
+
 Chapter: `content/part-2/13-background-jobs-scheduling.mdx` (Tier-2 / REPORT-ONLY — no content file edited)
 Baseline Go version: 1.26. Date: 2026-06-14.
 
