@@ -204,7 +204,7 @@ for (const file of files) {
             ? `timed out after ${thirdParty ? 120 : 60}s (not a compile failure)`
             : stderr
                 .split("\n")
-                .filter((l) => l.trim() && !l.startsWith("#"))[0];
+                .filter((l) => l.trim() && !l.startsWith("#") && !l.startsWith("go: downloading "))[0];
           const failure = { file, line: startLine, error: detail || "compile error" };
           if (thirdParty) moduleTierFailures.push(failure);
           else failedSnippets.push(failure);

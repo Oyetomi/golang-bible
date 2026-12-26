@@ -9,7 +9,7 @@ import { FUNDAMENTALS_LESSONS, fundamentalsTrace } from "../lib/fundamentals-mod
 test("Chapter 1 printed examples match their stated output in real Go", () => {
   const source = readFileSync("content/part-1/01-go-fundamentals.mdx", "utf8");
   const examples = [...source.matchAll(/<GoPlayground>\s*```go\n([\s\S]*?)\n```\s*<\/GoPlayground>(?:\s*<\/CodeWalk>)?\s*Expected output:\s*```text\n([\s\S]*?)\n```/g)];
-  assert.equal(examples.length, 8, "every labelled expected-output example must be checked");
+  assert.equal(examples.length, 9, "every labelled expected-output example must be checked");
   const dir = mkdtempSync(join(tmpdir(), "gb-fundamentals-output-"));
   writeFileSync(join(dir, "go.mod"), "module examplecheck\n\ngo 1.27\n");
   try {
