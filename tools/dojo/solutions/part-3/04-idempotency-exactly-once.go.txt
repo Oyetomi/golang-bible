@@ -1,0 +1,169 @@
+package main
+
+import (
+	"errors"
+	"fmt"
+	"runtime"
+	"sync"
+	"sync/atomic"
+)
+
+type Request struct {
+	Merchant string
+	Amount   int64
+}
+
+type Response struct {
+	TxID   int64
+	Amount int64
+}
+
+var ErrMismatch = errors.New("idempotency key reused with a different request")
+
+type entry struct {
+	req  Request
+	resp Response
+	err  error
+	done chan struct{}
+}
+
+// Store makes a payment handler idempotent. Do runs fn at most once per
+// key: later calls with the same key and request get the stored response
+// (replayed = true), concurrent calls wait for the first to finish, a
+// different request under the same key gets ErrMismatch, and a call whose
+// fn fails leaves nothing stored, so a retry runs fn again.
+type Store struct {
+	mu      sync.Mutex
+	entries map[string]*entry
+}
+
+func NewStore() *Store { return &Store{entries: map[string]*entry{}} }
+
+func (s *Store) Do(key string, req Request, fn func(Request) (Response, error)) (Response, bool, error) {
+	for {
+		s.mu.Lock()
+		e, exists := s.entries[key]
+		if !exists {
+			e = &entry{req: req, done: make(chan struct{})}
+			s.entries[key] = e
+			s.mu.Unlock()
+
+			resp, err := fn(req)
+			s.mu.Lock()
+			e.resp = resp
+			e.err = err
+			if err != nil {
+				delete(s.entries, key)
+			}
+			close(e.done)
+			s.mu.Unlock()
+			return resp, false, err
+		}
+		if e.req != req {
+			s.mu.Unlock()
+			return Response{}, false, ErrMismatch
+		}
+		s.mu.Unlock()
+
+		<-e.done
+		if e.err != nil {
+			continue
+		}
+		return e.resp, true, nil
+	}
+}
+
+// ── below this line: do not edit ──
+
+func main() {
+	ok := true
+	fail := func(f string, a ...any) { fmt.Printf("FAIL "+f+"\n", a...); ok = false }
+
+	// Check 1: 1,000 payments, each sent by 8 callers at once (retries and
+	// double clicks). Each must be charged exactly once, and every caller
+	// must get the same response.
+	s := NewStore()
+	var charges sync.Map // key -> *atomic.Int64
+	charge := func(key string) func(Request) (Response, error) {
+		return func(r Request) (Response, error) {
+			c, _ := charges.LoadOrStore(key, new(atomic.Int64))
+			n := c.(*atomic.Int64).Add(1)
+			runtime.Gosched() // the database round trip
+			return Response{TxID: n*1_000_000 + r.Amount, Amount: r.Amount}, nil
+		}
+	}
+	var replays, differing atomic.Int64
+	var wg sync.WaitGroup
+	for k := range 1000 {
+		key := fmt.Sprintf("key-%d", k)
+		req := Request{Merchant: "acme", Amount: int64(100 + k)}
+		results := make([]Response, 8)
+		for c := range 8 {
+			wg.Go(func() {
+				resp, replayed, err := s.Do(key, req, charge(key))
+				if err != nil {
+					fail("%s: %v", key, err)
+				}
+				if replayed {
+					replays.Add(1)
+				}
+				results[c] = resp
+			})
+		}
+		wg.Wait()
+		for c := 1; c < 8; c++ {
+			if results[c] != results[0] {
+				differing.Add(1)
+				break
+			}
+		}
+	}
+	if differing.Load() > 0 {
+		fail("%d of 1000 payments gave their callers different responses", differing.Load())
+	}
+	dup := 0
+	charges.Range(func(_, v any) bool {
+		if v.(*atomic.Int64).Load() != 1 {
+			dup++
+		}
+		return true
+	})
+	if dup > 0 {
+		fail("%d of 1000 payments were charged more than once", dup)
+	}
+	if replays.Load() != 7000 {
+		fail("%d replayed responses, want 7000 (7 of the 8 callers per payment)", replays.Load())
+	}
+
+	// Check 2: the same key with a different request is refused, not charged.
+	called := false
+	_, _, err := s.Do("key-5", Request{Merchant: "acme", Amount: 999_999}, func(Request) (Response, error) { called = true; return Response{}, nil })
+	if !errors.Is(err, ErrMismatch) || called {
+		fail("reusing a key for a different request: err %v, charged %v; want ErrMismatch, not charged", err, called)
+	}
+
+	// Check 3: a failure isn't remembered: a retry with the same key runs again.
+	attempts := 0
+	flaky := func(r Request) (Response, error) {
+		attempts++
+		if attempts == 1 {
+			return Response{}, errors.New("card network timeout")
+		}
+		return Response{TxID: 42, Amount: r.Amount}, nil
+	}
+	req := Request{Merchant: "acme", Amount: 1999}
+	if _, _, err := s.Do("retry-me", req, flaky); err == nil {
+		fail("the first attempt's error was swallowed")
+	}
+	resp, replayed, err := s.Do("retry-me", req, flaky)
+	if err != nil || replayed || resp.TxID != 42 || attempts != 2 {
+		fail("retry after a failure: %v %v %v after %d attempts; want TxID 42, not replayed, 2 attempts", resp, replayed, err, attempts)
+	}
+	if resp, replayed, _ := s.Do("retry-me", req, flaky); !replayed || resp.TxID != 42 || attempts != 2 {
+		fail("a third call must replay the stored response without charging")
+	}
+
+	if ok {
+		fmt.Println("ALL CHECKS PASS")
+	}
+}

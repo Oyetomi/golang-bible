@@ -1,0 +1,390 @@
+package main
+
+import (
+	"bytes"
+	"crypto/aes"
+	"crypto/cipher"
+	"crypto/hmac"
+	"crypto/rand"
+	"crypto/sha256"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"log/slog"
+	"strconv"
+	"strings"
+	"sync"
+	"time"
+)
+
+var (
+	ErrInvalid   = errors.New("invalid card number")
+	ErrSignature = errors.New("bad signature")
+	ErrStale     = errors.New("timestamp outside the window")
+	ErrReplay    = errors.New("nonce already used")
+	ErrWrong     = errors.New("wrong email or password")
+	ErrLocked    = errors.New("account locked")
+)
+
+// ── 1. The card number ──
+
+type panSecret struct {
+	digits string
+}
+
+// PAN is a card number. Nothing may ever print more than its last four.
+type PAN struct {
+	s *panSecret
+}
+
+// ParsePAN accepts 13 to 19 ASCII digits with a correct Luhn check digit,
+// and nothing else.
+func ParsePAN(s string) (PAN, error) {
+	if len(s) < 13 || len(s) > 19 {
+		return PAN{}, ErrInvalid
+	}
+	sum := 0
+	double := false
+	for i := len(s) - 1; i >= 0; i-- {
+		if s[i] < '0' || s[i] > '9' {
+			return PAN{}, ErrInvalid
+		}
+		d := int(s[i] - '0')
+		if double {
+			d *= 2
+			if d > 9 {
+				d -= 9
+			}
+		}
+		sum += d
+		double = !double
+	}
+	if sum%10 != 0 {
+		return PAN{}, ErrInvalid
+	}
+	return PAN{s: &panSecret{digits: s}}, nil
+}
+
+func (p PAN) Reveal() string {
+	if p.s == nil {
+		return ""
+	}
+	return p.s.digits
+}
+
+func (p PAN) Masked() string {
+	if p.s == nil || len(p.s.digits) < 4 {
+		return "••••"
+	}
+	return "•••• " + p.s.digits[len(p.s.digits)-4:]
+}
+
+func (p PAN) String() string               { return p.Masked() }
+func (p PAN) GoString() string             { return p.Masked() }
+func (p PAN) Format(f fmt.State, _ rune)   { f.Write([]byte(p.Masked())) }
+func (p PAN) MarshalText() ([]byte, error) { return []byte(p.Masked()), nil }
+func (p PAN) LogValue() slog.Value         { return slog.StringValue(p.Masked()) }
+
+// ── 2. Encryption at rest ──
+
+// seal encrypts a card number with AES-256-GCM under a data key, bound to
+// the token of the row it's stored in.
+func seal(key []byte, p PAN, token string) (nonce, ciphertext []byte) {
+	block, _ := aes.NewCipher(key)
+	gcm, _ := cipher.NewGCM(block)
+	nonce = make([]byte, gcm.NonceSize())
+	if _, err := rand.Read(nonce); err != nil {
+		panic(err)
+	}
+	return nonce, gcm.Seal(nil, nonce, []byte(p.Reveal()), []byte(token))
+}
+
+func open(key, nonce, ciphertext []byte, token string) (PAN, error) {
+	block, _ := aes.NewCipher(key)
+	gcm, _ := cipher.NewGCM(block)
+	b, err := gcm.Open(nil, nonce, ciphertext, []byte(token))
+	if err != nil {
+		return PAN{}, err
+	}
+	return ParsePAN(string(b))
+}
+
+// fingerprint finds the same card again without storing its number.
+func fingerprint(key []byte, p PAN) []byte {
+	m := hmac.New(sha256.New, key)
+	m.Write([]byte(p.Reveal()))
+	return m.Sum(nil)
+}
+
+// ── 3. Signed requests ──
+
+type Request struct {
+	Method, Path, Query string
+	Timestamp           int64
+	Nonce               string
+	Body                []byte
+	Signature           []byte
+}
+
+// canonical is the text that is signed.
+func canonical(r Request) []byte {
+	bodyHash := sha256.Sum256(r.Body)
+	return []byte(strings.Join([]string{
+		r.Method,
+		r.Path,
+		r.Query,
+		strconv.FormatInt(r.Timestamp, 10),
+		r.Nonce,
+		fmt.Sprintf("%x", bodyHash),
+	}, "\n"))
+}
+
+func Sign(secret []byte, r *Request) {
+	m := hmac.New(sha256.New, secret)
+	m.Write(canonical(*r))
+	r.Signature = m.Sum(nil)
+}
+
+// Verify accepts a request only if it is correctly signed, was signed
+// within window of now, and its nonce hasn't been used before.
+type Verifier struct {
+	secret []byte
+	now    func() time.Time
+	window time.Duration
+
+	mu   sync.Mutex
+	seen map[string]time.Time
+}
+
+func (v *Verifier) Verify(r Request) error {
+	now := v.now()
+	diff := now.Sub(time.Unix(r.Timestamp, 0))
+	if diff < -v.window || diff > v.window {
+		return ErrStale
+	}
+	m := hmac.New(sha256.New, v.secret)
+	m.Write(canonical(r))
+	if !hmac.Equal(r.Signature, m.Sum(nil)) {
+		return ErrSignature
+	}
+	v.mu.Lock()
+	defer v.mu.Unlock()
+	if v.seen == nil {
+		v.seen = make(map[string]time.Time)
+	}
+	if _, used := v.seen[r.Nonce]; used {
+		return ErrReplay
+	}
+	v.seen[r.Nonce] = now
+	return nil
+}
+
+// ── 4. Sign-in ──
+
+const (
+	MaxFails = 10
+	LockFor  = 30 * time.Minute
+)
+
+type Accounts struct {
+	check func(email, password string) bool // the (slow) password check
+	now   func() time.Time
+
+	mu    sync.Mutex
+	fails map[string]int
+	last  map[string]time.Time // time of the latest failure
+}
+
+// Login locks an account for LockFor after MaxFails failures in a row;
+// while it's locked, even the right password is refused.
+func (a *Accounts) Login(email, password string) error {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+
+	now := a.now()
+	if last, ok := a.last[email]; ok && now.Sub(last) >= LockFor {
+		delete(a.fails, email)
+		delete(a.last, email)
+	}
+	if a.fails[email] >= MaxFails {
+		return ErrLocked
+	}
+	if a.check(email, password) {
+		delete(a.fails, email)
+		delete(a.last, email)
+		return nil
+	}
+	a.fails[email]++
+	a.last[email] = now
+	return ErrWrong
+}
+
+// ── below this line: do not edit ──
+
+func main() {
+	ok := true
+	fail := func(f string, a ...any) { fmt.Printf("FAIL "+f+"\n", a...); ok = false }
+	const card = "4000000000000077"
+
+	// 1. Parsing: only a well-formed number with a correct check digit.
+	for _, s := range []string{card, "4242424242424242", "378282246310005", "6011111111111117"} {
+		if _, err := ParsePAN(s); err != nil {
+			fail("ParsePAN(%q) = %v, want ok", s, err)
+		}
+	}
+	for _, s := range []string{"4000000000000078", "4000000000000707", "4000 0000 0000 0077", "4000-0000-0000-0077", "400000000077", "40000000000000000077", "4000000000000O77", ""} {
+		if _, err := ParsePAN(s); err == nil {
+			fail("ParsePAN(%q) accepted it", s)
+		}
+	}
+
+	// 2. Printing: every route to a log, an error or a JSON body.
+	p, _ := ParsePAN(card)
+	type charge struct{ Card PAN }
+	type retry struct{ card PAN }
+	var text, js bytes.Buffer
+	slog.New(slog.NewTextHandler(&text, nil)).Info("declined", "card", p, "charge", charge{p}, "retry", retry{p})
+	slog.New(slog.NewJSONHandler(&js, nil)).Info("declined", "card", p, "charge", charge{p}, "retry", retry{p})
+	body, _ := json.Marshal(charge{p})
+	for _, o := range []struct{ how, out string }{
+		{"%v", fmt.Sprintf("%v", p)}, {"%+v", fmt.Sprintf("%+v", p)}, {"%#v", fmt.Sprintf("%#v", p)},
+		{"%s", fmt.Sprint(p)}, {"%d", fmt.Sprintf("%d", any(p))}, {"%x", fmt.Sprintf("%x", any(p))},
+		{"%+v of a struct", fmt.Sprintf("%+v", charge{p})}, {"%#v of a struct", fmt.Sprintf("%#v", charge{p})},
+		{"%+v of an unexported field", fmt.Sprintf("%+v", retry{p})}, {"%#v of an unexported field", fmt.Sprintf("%#v", retry{p})},
+		{"an error", fmt.Errorf("charge %v: declined", charge{p}).Error()},
+		{"slog text", text.String()}, {"slog JSON", js.String()}, {"json.Marshal", string(body)},
+	} {
+		if strings.Contains(o.out, card) || strings.Contains(o.out, fmt.Sprintf("%x", card)) || strings.Contains(o.out, "000000000007") {
+			fail("%s printed the card number: %s", o.how, o.out)
+		}
+	}
+	if s := fmt.Sprint(p); !strings.HasSuffix(s, "0077") {
+		fail("fmt.Sprint(p) = %q, want it to end with the last four, 0077", s)
+	}
+
+	// 3. Encryption: a new nonce every time, and bound to its row's token.
+	key := make([]byte, 32)
+	rand.Read(key)
+	n1, c1 := seal(key, p, "tok_A")
+	n2, c2 := seal(key, p, "tok_A")
+	if bytes.Equal(n1, n2) || bytes.Equal(c1, c2) {
+		fail("sealing the same card twice gave the same nonce or ciphertext: GCM must never reuse a nonce with a key")
+	}
+	if got, err := open(key, n1, c1, "tok_A"); err != nil || got.Reveal() != card {
+		fail("open(sealed for tok_A) = %v, %v; want the card back", got, err)
+	}
+	if _, err := open(key, n1, c1, "tok_B"); err == nil {
+		fail("a ciphertext sealed for tok_A opened as tok_B: bind it to its token")
+	}
+
+	// 4. Fingerprints need the key.
+	k2 := make([]byte, 32)
+	rand.Read(k2)
+	plain := sha256.Sum256([]byte(card))
+	if !bytes.Equal(fingerprint(key, p), fingerprint(key, p)) {
+		fail("the same card and key gave two fingerprints")
+	}
+	if bytes.Equal(fingerprint(key, p), fingerprint(k2, p)) || bytes.Equal(fingerprint(key, p), plain[:]) {
+		fail("the fingerprint doesn't depend on the key: anyone can recompute it from a guessed number")
+	}
+
+	// 5. Signatures cover the whole request, expire, and work once.
+	secret := []byte("whsec_acme")
+	clock := time.Date(2026, 9, 28, 12, 0, 0, 0, time.UTC)
+	v := &Verifier{secret: secret, now: func() time.Time { return clock }, window: 5 * time.Minute}
+	mk := func(nonce string, at time.Time) Request {
+		r := Request{Method: "POST", Path: "/v1/payouts", Query: "currency=USD", Timestamp: at.Unix(), Nonce: nonce, Body: []byte(`{"amount":5000}`)}
+		Sign(secret, &r)
+		return r
+	}
+	if err := v.Verify(mk("n1", clock)); err != nil {
+		fail("a correctly signed request: %v", err)
+	}
+	if err := v.Verify(mk("n1", clock)); err == nil {
+		fail("the same request replayed was accepted")
+	}
+	for _, c := range []struct {
+		what   string
+		change func(*Request)
+	}{
+		{"method changed", func(r *Request) { r.Method = "PUT" }},
+		{"path changed", func(r *Request) { r.Path = "/v1/refunds" }},
+		{"query changed", func(r *Request) { r.Query = "currency=EUR" }},
+		{"body changed", func(r *Request) { r.Body = []byte(`{"amount":500000}`) }},
+		{"time changed", func(r *Request) { r.Timestamp-- }},
+	} {
+		r := mk("n-"+c.what, clock)
+		c.change(&r)
+		if err := v.Verify(r); err == nil {
+			fail("%s after signing, and it was accepted", c.what)
+		}
+	}
+	if err := v.Verify(mk("n-old", clock.Add(-6*time.Minute))); err == nil {
+		fail("a request signed 6 minutes ago was accepted")
+	}
+	if err := v.Verify(mk("n-future", clock.Add(6*time.Minute))); err == nil {
+		fail("a request signed 6 minutes in the future was accepted")
+	}
+	var wg sync.WaitGroup
+	var mu sync.Mutex
+	accepted := 0
+	same := mk("n-race", clock)
+	for range 20 {
+		wg.Go(func() {
+			if v.Verify(same) == nil {
+				mu.Lock()
+				accepted++
+				mu.Unlock()
+			}
+		})
+	}
+	wg.Wait()
+	if accepted != 1 {
+		fail("20 copies of one request sent at once: %d accepted, want exactly 1", accepted)
+	}
+
+	// 6. Sign-in: locked after 10 failures, for 30 minutes, even with the right password.
+	now := clock
+	acc := &Accounts{
+		check: func(email, pw string) bool { return pw == "tangerine-kettle-41" },
+		now:   func() time.Time { return now },
+		fails: map[string]int{}, last: map[string]time.Time{},
+	}
+	for i := 1; i <= 10; i++ {
+		if err := acc.Login("ada@acme.example", "guess"); err != ErrWrong {
+			fail("wrong password %d: %v, want ErrWrong", i, err)
+		}
+	}
+	if err := acc.Login("ada@acme.example", "tangerine-kettle-41"); err != ErrLocked {
+		fail("after 10 failures the right password got %v, want ErrLocked", err)
+	}
+	now = now.Add(29 * time.Minute)
+	if err := acc.Login("ada@acme.example", "tangerine-kettle-41"); err != ErrLocked {
+		fail("29 minutes later: %v, want still ErrLocked", err)
+	}
+	now = now.Add(time.Minute)
+	if err := acc.Login("ada@acme.example", "tangerine-kettle-41"); err != nil {
+		fail("30 minutes after the last failure: %v, want signed in", err)
+	}
+	for range 9 {
+		acc.Login("carol@acme.example", "guess")
+	}
+	acc.Login("carol@acme.example", "tangerine-kettle-41")
+	for range 9 {
+		acc.Login("carol@acme.example", "guess")
+	}
+	if err := acc.Login("carol@acme.example", "tangerine-kettle-41"); err != nil {
+		fail("9 failures, a success, 9 failures: %v, want signed in (a success resets the count)", err)
+	}
+	for range 50 {
+		wg.Go(func() { acc.Login("erin@acme.example", "guess") })
+	}
+	wg.Wait()
+	if err := acc.Login("erin@acme.example", "tangerine-kettle-41"); err != ErrLocked {
+		fail("50 wrong passwords at once, then the right one: %v, want ErrLocked", err)
+	}
+
+	if ok {
+		fmt.Println("ALL CHECKS PASS")
+	}
+}

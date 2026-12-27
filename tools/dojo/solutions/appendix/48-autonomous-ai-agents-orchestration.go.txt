@@ -1,0 +1,237 @@
+package main
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"sync"
+	"time"
+)
+
+type Tool struct {
+	Name        string
+	Description string
+	Dangerous   bool
+	Execute     func(ctx context.Context, args []byte) (string, error)
+}
+
+type ToolRegistry struct {
+	mu    sync.RWMutex
+	tools map[string]Tool
+}
+
+func NewToolRegistry() *ToolRegistry {
+	return &ToolRegistry{tools: make(map[string]Tool)}
+}
+
+func (r *ToolRegistry) Register(tool Tool) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.tools[tool.Name] = tool
+}
+
+// ExecuteTool looks up a registered tool by name and runs it safely.
+func (r *ToolRegistry) ExecuteTool(ctx context.Context, name string, args []byte) (string, error) {
+	r.mu.RLock()
+	tool, ok := r.tools[name]
+	r.mu.RUnlock()
+	if !ok {
+		return "", fmt.Errorf("tool %q not found", name)
+	}
+	return tool.Execute(ctx, args)
+}
+
+type ApprovalDecision struct {
+	Approved bool
+	Reason   string
+}
+
+type ApprovalGate struct {
+	mu      sync.Mutex
+	pending map[string]chan ApprovalDecision
+}
+
+func NewApprovalGate() *ApprovalGate {
+	return &ApprovalGate{
+		pending: make(map[string]chan ApprovalDecision),
+	}
+}
+
+// RequestApproval registers a per-request channel, waits for a human decision or context
+// cancellation, and always removes the pending entry on exit to avoid leaks.
+func (g *ApprovalGate) RequestApproval(ctx context.Context, requestID string) (bool, error) {
+	ch := make(chan ApprovalDecision, 1)
+
+	g.mu.Lock()
+	g.pending[requestID] = ch
+	g.mu.Unlock()
+
+	defer func() {
+		g.mu.Lock()
+		delete(g.pending, requestID)
+		g.mu.Unlock()
+	}()
+
+	select {
+	case decision := <-ch:
+		if !decision.Approved {
+			reason := decision.Reason
+			if reason == "" {
+				reason = "rejected"
+			}
+			return false, fmt.Errorf("approval rejected: %s", reason)
+		}
+		return true, nil
+	case <-ctx.Done():
+		return false, ctx.Err()
+	}
+}
+
+func (g *ApprovalGate) ResolveApproval(requestID string, decision ApprovalDecision) bool {
+	g.mu.Lock()
+	ch, exists := g.pending[requestID]
+	g.mu.Unlock()
+
+	if !exists {
+		return false
+	}
+	ch <- decision
+	return true
+}
+
+type AgentTask struct {
+	ID       string
+	ToolName string
+	Args     []byte
+}
+
+type AgentResult struct {
+	TaskID string
+	Output string
+	Err    error
+}
+
+// FanOutSwarm executes all agent tasks concurrently and collects indexed results safely.
+func FanOutSwarm(ctx context.Context, registry *ToolRegistry, tasks []AgentTask) ([]AgentResult, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+
+	results := make([]AgentResult, len(tasks))
+	var wg sync.WaitGroup
+
+	for i, task := range tasks {
+		wg.Add(1)
+		go func(idx int, t AgentTask) {
+			defer wg.Done()
+			out, err := registry.ExecuteTool(ctx, t.ToolName, t.Args)
+			results[idx] = AgentResult{
+				TaskID: t.ID,
+				Output: out,
+				Err:    err,
+			}
+		}(i, task)
+	}
+
+	wg.Wait()
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	return results, nil
+}
+
+// ── checks: do not edit. Run to verify your fix. ──
+func main() {
+	reg := NewToolRegistry()
+	reg.Register(Tool{
+		Name:        "get_balance",
+		Description: "Fetches account balance",
+		Dangerous:   false,
+		Execute: func(ctx context.Context, args []byte) (string, error) {
+			var p struct{ AccountID string }
+			if err := json.Unmarshal(args, &p); err != nil {
+				return "", err
+			}
+			return fmt.Sprintf("account: %s, balance: 500000", p.AccountID), nil
+		},
+	})
+	reg.Register(Tool{
+		Name:        "release_wire",
+		Description: "Releases high-value wire",
+		Dangerous:   true,
+		Execute: func(ctx context.Context, args []byte) (string, error) {
+			return "status: TRANSFERRED", nil
+		},
+	})
+
+	ctx := context.Background()
+
+	// Check 1: Tool execution
+	out, err := reg.ExecuteTool(ctx, "get_balance", []byte(`{"AccountID": "ACC-1"}`))
+	if err != nil || out == "" {
+		fmt.Printf("FAIL check 1: tool exec failed: %v\n", err)
+		return
+	}
+
+	// Check 2: Approval Gate - Approved
+	gate := NewApprovalGate()
+	go func() {
+		time.Sleep(10 * time.Millisecond)
+		gate.ResolveApproval("req-123", ApprovalDecision{Approved: true})
+	}()
+	appCtx, cancelApp := context.WithTimeout(ctx, 500*time.Millisecond)
+	defer cancelApp()
+	approved, err := gate.RequestApproval(appCtx, "req-123")
+	if err != nil || !approved {
+		fmt.Printf("FAIL check 2: expected approval, got %v (%v)\n", approved, err)
+		return
+	}
+
+	// Check 3: Approval Gate - Rejected
+	go func() {
+		time.Sleep(10 * time.Millisecond)
+		gate.ResolveApproval("req-456", ApprovalDecision{Approved: false, Reason: "exceeds policy limit"})
+	}()
+	approved2, err := gate.RequestApproval(appCtx, "req-456")
+	if approved2 || err == nil {
+		fmt.Printf("FAIL check 3: expected rejection, got approved=%v err=%v\n", approved2, err)
+		return
+	}
+
+	// Check 4: Approval Gate - Timeout and cleanup
+	toCtx, toCancel := context.WithTimeout(ctx, 20*time.Millisecond)
+	defer toCancel()
+	_, err = gate.RequestApproval(toCtx, "req-timeout")
+	if !errors.Is(err, context.DeadlineExceeded) {
+		fmt.Printf("FAIL check 4: expected deadline exceeded, got %v\n", err)
+		return
+	}
+	gate.mu.Lock()
+	pendingCount := len(gate.pending)
+	gate.mu.Unlock()
+	if pendingCount != 0 {
+		fmt.Printf("FAIL check 4: approval gate leaked pending map entries: %d\n", pendingCount)
+		return
+	}
+
+	// Check 5: Fan-out swarm
+	tasks := []AgentTask{
+		{ID: "t1", ToolName: "get_balance", Args: []byte(`{"AccountID": "ACC-1"}`)},
+		{ID: "t2", ToolName: "get_balance", Args: []byte(`{"AccountID": "ACC-2"}`)},
+		{ID: "t3", ToolName: "release_wire", Args: []byte(`{}`)},
+	}
+	results, err := FanOutSwarm(ctx, reg, tasks)
+	if err != nil || len(results) != 3 {
+		fmt.Printf("FAIL check 5: fan-out failed: len=%d err=%v\n", len(results), err)
+		return
+	}
+	for _, res := range results {
+		if res.Err != nil || res.Output == "" {
+			fmt.Printf("FAIL check 5: task %s failed: %v\n", res.TaskID, res.Err)
+			return
+		}
+	}
+
+	fmt.Println("ALL CHECKS PASS")
+}

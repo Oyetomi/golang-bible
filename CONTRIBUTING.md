@@ -105,6 +105,10 @@ Use the slice and concurrency workbenches as examples of explorable models: a le
 
 Task identity is chapter-scoped. `lib/course-facts.mjs` reads literal MDX attributes without evaluating them; the outline and scoreboard use the same extracted tasks. Exercises are explicitly self-reported. A solution disclosure never records completion.
 
-Practice exercises live in `exercises/`, and [`exercises/README.md`](exercises/README.md) says how to write one. `pnpm verify:workshops` runs the same acceptance tests on the starter, which must compile and fail readably, and on the reference, which must pass with `-race` on one CPU and on several. The practice page and its download pick up a new track by themselves. Do not run infrastructure tests against an existing personal database: use an explicitly disposable fixture.
+Practice exercises live in `exercises/`, and [`exercises/README.md`](exercises/README.md) says how to write one. `pnpm verify:workshops` runs the same acceptance tests on the starter, which must compile and fail readably, and on the reference, which must pass with `-race` on one CPU and on several. The practice page and its download pick up a new track by themselves.
+
+Every chapter lab also has a solution in `tools/dojo/solutions/`. When you add or change a lab, update its solution and run `go run -C tools/dojo . verify --labs`.
+
+Do not run infrastructure tests against an existing personal database: use an explicitly disposable fixture.
 
 `pnpm verify:record` records source hashes only after a successful strict compilation run. Changing any MDX source invalidates that chapter's badge until it is checked again. It does not certify the chapter's prose, outputs, race freedom, or skipped examples.

@@ -1,0 +1,208 @@
+package main
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"net"
+	"net/http"
+	"slices"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"time"
+)
+
+// Component is one part of a service with a lifecycle: a database pool, a
+// cache, an HTTP server. Start must return once the component is running.
+type Component struct {
+	Name  string
+	Start func(ctx context.Context) error
+	Stop  func(ctx context.Context) error
+}
+
+func stopAll(started []Component, stopTimeout time.Duration) error {
+	var errs []error
+	for _, c := range slices.Backward(started) {
+		if c.Stop == nil {
+			continue
+		}
+		sctx, cancel := context.WithTimeout(context.Background(), stopTimeout)
+		err := c.Stop(sctx)
+		cancel()
+		if err != nil {
+			errs = append(errs, fmt.Errorf("stop %s: %w", c.Name, err))
+		}
+	}
+	return errors.Join(errs...)
+}
+
+// runAll starts comps in order, runs until ctx is done, then stops them
+// in reverse order, rolling back on a Start failure and bounding each Stop
+// by stopTimeout.
+func runAll(ctx context.Context, comps []Component, stopTimeout time.Duration) error {
+	started := make([]Component, 0, len(comps))
+	for _, c := range comps {
+		if c.Start != nil {
+			if err := c.Start(ctx); err != nil {
+				startErr := fmt.Errorf("start %s: %w", c.Name, err)
+				return errors.Join(startErr, stopAll(started, stopTimeout))
+			}
+		}
+		started = append(started, c)
+	}
+	<-ctx.Done()
+	return stopAll(started, stopTimeout)
+}
+
+// ── below this line: do not edit ──
+
+// The service: a store (closed = every lookup fails) and a real HTTP
+// server whose one route reads the store after 200 ms of work.
+type store struct{ closed atomic.Bool }
+
+func (s *store) lookup() error {
+	if s.closed.Load() {
+		return errors.New("store is closed")
+	}
+	return nil
+}
+
+type recorder struct {
+	mu     sync.Mutex
+	events []string
+}
+
+func (r *recorder) add(e string) { r.mu.Lock(); r.events = append(r.events, e); r.mu.Unlock() }
+func (r *recorder) get() []string {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return slices.Clone(r.events)
+}
+
+func service(rec *recorder, addr string) ([]Component, *store, <-chan string, <-chan struct{}) {
+	st := &store{}
+	ready := make(chan string, 1)
+	inFlight := make(chan struct{}, 1)
+	srv := &http.Server{Handler: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		select {
+		case inFlight <- struct{}{}:
+		default:
+		}
+		time.Sleep(200 * time.Millisecond)
+		if err := st.lookup(); err != nil {
+			http.Error(w, err.Error(), http.StatusInternalServerError)
+			return
+		}
+		fmt.Fprint(w, "seat map")
+	})}
+	return []Component{
+		{
+			Name:  "store",
+			Start: func(context.Context) error { rec.add("start store"); return nil },
+			Stop:  func(context.Context) error { rec.add("stop store"); st.closed.Store(true); return nil },
+		},
+		{
+			Name:  "cache",
+			Start: func(context.Context) error { rec.add("start cache"); return nil },
+			Stop:  func(context.Context) error { rec.add("stop cache"); return nil },
+		},
+		{
+			Name: "http",
+			Start: func(context.Context) error {
+				ln, err := net.Listen("tcp", addr)
+				if err != nil {
+					return err
+				}
+				ready <- "http://" + ln.Addr().String()
+				rec.add("start http")
+				go srv.Serve(ln)
+				return nil
+			},
+			Stop: func(ctx context.Context) error { rec.add("stop http"); return srv.Shutdown(ctx) },
+		},
+	}, st, ready, inFlight
+}
+
+func main() {
+	allOK := true
+	fail := func(format string, a ...any) { fmt.Printf("FAIL "+format+"\n", a...); allOK = false }
+
+	// Check 1: order, and a request in flight at shutdown still succeeds.
+	rec := &recorder{}
+	comps, _, ready, inFlight := service(rec, "127.0.0.1:0")
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan error, 1)
+	go func() { done <- runAll(ctx, comps, time.Second) }()
+	base := <-ready
+	status := make(chan string, 1)
+	go func() {
+		resp, err := http.Get(base + "/seats")
+		if err != nil {
+			status <- err.Error()
+			return
+		}
+		resp.Body.Close()
+		status <- resp.Status
+	}()
+	<-inFlight // the request is now in flight
+	cancel()
+	if err := <-done; err != nil {
+		fail("order: runAll returned %v", err)
+	}
+	if s := <-status; s != "200 OK" {
+		fail("in flight: the request in flight at shutdown got %q, want 200 OK", s)
+	}
+	want := []string{"start store", "start cache", "start http", "stop http", "stop cache", "stop store"}
+	if got := rec.get(); !slices.Equal(got, want) {
+		fail("order: %v, want %v", got, want)
+	}
+
+	// Check 2: http can't start (its port is taken): the others are stopped.
+	taken, _ := net.Listen("tcp", "127.0.0.1:0")
+	defer taken.Close()
+	rec = &recorder{}
+	comps, _, _, _ = service(rec, taken.Addr().String())
+	ctx2, cancel2 := context.WithTimeout(context.Background(), 800*time.Millisecond) // runAll should return long before
+	defer cancel2()
+	err := runAll(ctx2, comps, time.Second)
+	if err == nil || !strings.Contains(err.Error(), "http") {
+		fail("start failure: runAll returned %v, want an error naming http", err)
+	}
+	want = []string{"start store", "start cache", "stop cache", "stop store"}
+	if got := rec.get(); !slices.Equal(got, want) {
+		fail("start failure: %v, want %v", got, want)
+	}
+
+	// Check 3: one Stop fails, one hangs; the rest still stop, in time.
+	rec = &recorder{}
+	comps, _, _, _ = service(rec, "127.0.0.1:0")
+	comps[1].Stop = func(ctx context.Context) error { rec.add("stop cache"); <-ctx.Done(); return ctx.Err() }
+	comps[0].Stop = func(context.Context) error { rec.add("stop store"); return errors.New("flush failed") }
+	ctx, cancel = context.WithCancel(context.Background())
+	cancel()
+	start := time.Now()
+	res := make(chan error, 1)
+	go func() { res <- runAll(ctx, comps, 300*time.Millisecond) }()
+	select {
+	case err = <-res:
+	case <-time.After(1500 * time.Millisecond):
+		fail("stop timeout: runAll still hadn't returned after 1.5s (a Stop that hangs must be cut off)")
+		fmt.Println("(stopping here)")
+		return
+	}
+	took := time.Since(start)
+	if err == nil || !strings.Contains(err.Error(), "flush failed") || !errors.Is(err, context.DeadlineExceeded) {
+		fail("stop errors: runAll returned %v, want both the flush error and the cache's deadline", err)
+	}
+	if got := rec.get(); !slices.Contains(got, "stop store") {
+		fail("stop errors: the store was never stopped: %v", got)
+	}
+	if took > time.Second {
+		fail("stop timeout: shutdown took %v with a 300ms stop timeout", took.Round(time.Millisecond))
+	}
+
+	if allOK {
+		fmt.Println("ALL CHECKS PASS")
+	}
+}

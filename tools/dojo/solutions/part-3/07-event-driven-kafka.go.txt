@@ -1,0 +1,209 @@
+// The receipts service, without Kafka: an in-memory topic with 4
+// partitions, one consumer goroutine per partition, committed offsets,
+// and a process that crashes now and then.
+package main
+
+import (
+	"errors"
+	"fmt"
+	"hash/fnv"
+	"slices"
+	"sync"
+)
+
+// Event is a payment.succeeded event. Seq numbers a merchant's payments
+// 1, 2, 3, … in the order they were made.
+type Event struct {
+	ID       string
+	Merchant string
+	Seq      int
+}
+
+// Topic is a Kafka topic: each partition is an append-only list.
+type Topic struct {
+	parts [][]Event
+	next  int
+}
+
+// Produce appends e to the partition chosen for its merchant.
+func (t *Topic) Produce(e Event) {
+	p := partitionFor(e.Merchant, len(t.parts), &t.next)
+	t.parts[p] = append(t.parts[p], e)
+}
+
+// partitionFor chooses a partition deterministically from the key so
+// all events for one merchant land in the same partition.
+func partitionFor(key string, n int, _ *int) int {
+	h := fnv.New32a()
+	h.Write([]byte(key))
+	return int(h.Sum32() % uint32(n))
+}
+
+// consume reads partition p from its committed offset to the end, a
+// poll (up to 10 events) at a time, and hands each event to apply.
+// apply may panic: that's the process dying. The committed offset is
+// all that survives it.
+func consume(t *Topic, p int, off *Offsets, apply func(Event)) {
+	for {
+		from := off.Get(p)
+		batch := t.Poll(p, from, 10)
+		if len(batch) == 0 {
+			return
+		}
+		for _, e := range batch {
+			apply(e)
+		}
+		off.Commit(p, from+len(batch)) // commit only after the batch is applied
+	}
+}
+
+// Apply sends the merchant a receipt for e at most once using the inbox.
+func (r *Receipts) Apply(e Event) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if r.inbox[e.ID] {
+		return
+	}
+	r.inbox[e.ID] = true
+	r.send(e)
+}
+
+// Receipts is the service's database: receipts sent, and an inbox of
+// event ids already applied.
+type Receipts struct {
+	mu     sync.Mutex
+	inbox  map[string]bool
+	sent   map[string]int // event id → receipts sent
+	latest map[string]int // merchant → highest Seq receipted
+	late   int            // receipts for a payment older than one already receipted
+}
+
+// ── below this line: do not edit ──
+
+func (r *Receipts) send(e Event) {
+	r.sent[e.ID]++
+	if r.sent[e.ID] > 1 {
+		return // a duplicate: counted as one, not as out of order
+	}
+	if e.Seq < r.latest[e.Merchant] {
+		r.late++
+	}
+	r.latest[e.Merchant] = max(r.latest[e.Merchant], e.Seq)
+}
+
+// Poll returns up to max events of partition p from offset from.
+func (t *Topic) Poll(p, from, max int) []Event {
+	return slices.Clone(t.parts[p][from:min(from+max, len(t.parts[p]))])
+}
+
+// Offsets are the group's committed offsets, per partition.
+type Offsets struct {
+	mu   sync.Mutex
+	next map[int]int
+}
+
+func (o *Offsets) Get(p int) int          { o.mu.Lock(); defer o.mu.Unlock(); return o.next[p] }
+func (o *Offsets) Commit(p int, next int) { o.mu.Lock(); defer o.mu.Unlock(); o.next[p] = next }
+
+var errCrash = errors.New("crash")
+
+// run consumes partition p until it's done, restarting after each crash.
+// The process dies before sending the 37th, 74th, … receipt, and after
+// sending the 41st, 82nd, …: before and after the work.
+func run(t *Topic, p int, off *Offsets, r *Receipts) (restarts int, ok bool) {
+	calls := 0
+	apply := func(e Event) {
+		calls++
+		if calls%37 == 0 {
+			panic(errCrash)
+		}
+		r.Apply(e)
+		if calls%41 == 0 {
+			panic(errCrash)
+		}
+	}
+	for restarts = 0; restarts < 1000; restarts++ {
+		crashed := func() (crashed bool) {
+			defer func() {
+				if v := recover(); v != nil {
+					if v != errCrash {
+						panic(v)
+					}
+					crashed = true
+				}
+			}()
+			consume(t, p, off, apply)
+			return false
+		}()
+		if !crashed && off.Get(p) == len(t.parts[p]) {
+			return restarts, true
+		}
+	}
+	return restarts, false
+}
+
+func main() {
+	ok := true
+	fail := func(f string, a ...any) { fmt.Printf("FAIL "+f+"\n", a...); ok = false }
+
+	// 12 merchants, 3,000 payments, 4 partitions.
+	t := &Topic{parts: make([][]Event, 4)}
+	seq := map[string]int{}
+	for i := range 3000 {
+		m := fmt.Sprintf("m%02d", 1+(i*7+i/5)%12)
+		seq[m]++
+		t.Produce(Event{ID: fmt.Sprintf("pay-%04d", i+1), Merchant: m, Seq: seq[m]})
+	}
+	spread := 0
+	for m := range seq {
+		in := 0
+		for _, part := range t.parts {
+			if slices.ContainsFunc(part, func(e Event) bool { return e.Merchant == m }) {
+				in++
+			}
+		}
+		if in != 1 {
+			spread++
+		}
+	}
+	if spread > 0 {
+		fail("keys: %d of 12 merchants have payments in more than one partition", spread)
+	}
+
+	// One consumer per partition, as a group of four would run.
+	off := &Offsets{next: map[int]int{}}
+	r := &Receipts{inbox: map[string]bool{}, sent: map[string]int{}, latest: map[string]int{}}
+	var wg sync.WaitGroup
+	results := make([]bool, 4)
+	restarts := make([]int, 4)
+	for p := range 4 {
+		wg.Go(func() { restarts[p], results[p] = run(t, p, off, r) })
+	}
+	wg.Wait()
+	if slices.Contains(results, false) {
+		fail("progress: a partition never reached its end (did you commit?)")
+	}
+
+	lost, twice := 0, 0
+	for i := range 3000 {
+		switch n := r.sent[fmt.Sprintf("pay-%04d", i+1)]; {
+		case n == 0:
+			lost++
+		case n > 1:
+			twice++
+		}
+	}
+	if lost > 0 {
+		fail("lost: %d payments got no receipt (committed before they were processed)", lost)
+	}
+	if twice > 0 {
+		fail("duplicates: %d payments got more than one receipt", twice)
+	}
+	if r.late > 0 {
+		fail("order: %d receipts were for a payment older than one already receipted", r.late)
+	}
+	fmt.Printf("3000 payments, 4 partitions, %d crashes: %d receipts\n", restarts[0]+restarts[1]+restarts[2]+restarts[3], len(r.sent))
+	if ok {
+		fmt.Println("ALL CHECKS PASS")
+	}
+}

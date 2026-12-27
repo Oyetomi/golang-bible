@@ -1,0 +1,273 @@
+package main
+
+import (
+	"encoding/csv"
+	"errors"
+	"fmt"
+	"io"
+	"strconv"
+	"strings"
+)
+
+// A settlement file, one record per line:
+//
+//	H,<file id>
+//	D,<txn id>,<amount>     (amount in dollars: "12.34", "-0.50", "7")
+//	T,<detail count>,<total>
+type Row struct {
+	Line  int
+	Txn   string
+	Cents int64
+}
+
+// Checkpoint is where the next run starts: the byte offset of the next
+// record in the file, and that record's line number.
+type Checkpoint struct {
+	Offset int64
+	Line   int
+}
+
+var ErrControl = errors.New("control totals don't match")
+
+func allDigits(s string) bool {
+	for i := range len(s) {
+		if s[i] < '0' || s[i] > '9' {
+			return false
+		}
+	}
+	return true
+}
+
+// parseCents reads a dollar amount exactly, as a whole number of cents:
+// digits, optionally a minus sign first, optionally a dot and one or two
+// digits after it. Anything else is an error; nothing is rounded.
+func parseCents(s string) (int64, error) {
+	orig := s
+	neg := false
+	if rest, ok := strings.CutPrefix(s, "-"); ok {
+		neg = true
+		s = rest
+	}
+	whole, frac, hasDot := strings.Cut(s, ".")
+	if len(whole) == 0 || !allDigits(whole) {
+		return 0, fmt.Errorf("bad amount %q", orig)
+	}
+	if hasDot {
+		if len(frac) == 0 || len(frac) > 2 || !allDigits(frac) {
+			return 0, fmt.Errorf("bad amount %q", orig)
+		}
+		if len(frac) == 1 {
+			frac += "0"
+		}
+	} else {
+		frac = "00"
+	}
+	cents, err := strconv.ParseInt(whole+frac, 10, 64)
+	if err != nil {
+		return 0, fmt.Errorf("bad amount %q: %w", orig, err)
+	}
+	if neg {
+		cents = -cents
+	}
+	return cents, nil
+}
+
+// load reads the file from r, which holds the file's bytes from cp.Offset
+// on (line cp.Line). After every chunk records it calls commit with the
+// chunk's good rows, the line numbers it rejected, and the checkpoint just
+// after the chunk; the caller stores all three atomically. At the trailer
+// it commits the rest and checks the control totals: good plus rejected
+// rows must equal the trailer's count, and when nothing was rejected the
+// rows must add up to its total. A file that ends without a trailer is
+// incomplete: an error.
+func load(r io.Reader, cp Checkpoint, chunk int, commit func(rows []Row, rejected []int, next Checkpoint) error) error {
+	cr := csv.NewReader(r)
+	cr.FieldsPerRecord = -1
+	cr.ReuseRecord = true
+	var rows []Row
+	var rejected []int
+	for {
+		rec, err := cr.Read()
+		if err == io.EOF {
+			return errors.New("incomplete file: missing trailer")
+		}
+		if err != nil {
+			return err
+		}
+		pos, _ := cr.FieldPos(0)
+		line := cp.Line - 1 + pos
+		// Where the next record starts in the full file.
+		next := Checkpoint{Offset: cp.Offset + cr.InputOffset(), Line: line + 1}
+		switch rec[0] {
+		case "H":
+			continue
+		case "T":
+			if err := commit(rows, rejected, next); err != nil {
+				return err
+			}
+			return checkTrailer(rec)
+		}
+		cents, err := parseCents(rec[len(rec)-1])
+		if len(rec) != 3 || rec[0] != "D" || err != nil {
+			rejected = append(rejected, line)
+		} else {
+			rows = append(rows, Row{Line: line, Txn: rec[1], Cents: cents})
+		}
+		if len(rows)+len(rejected) == chunk {
+			if err := commit(rows, rejected, next); err != nil {
+				return err
+			}
+			rows, rejected = nil, nil
+		}
+	}
+}
+
+// ── below this line: do not edit ──
+
+// The "database": rows by line, rejected lines, and the checkpoint, all
+// updated together by commit, the way one transaction would.
+type store struct {
+	rows     map[int]Row
+	dup      int
+	rejected []int
+	cp       Checkpoint
+	commits  int
+	crashAt  int // fail this commit (1-based) as if the process died; 0: never
+}
+
+var errCrash = errors.New("kill -9")
+
+func (s *store) commit(rows []Row, rejected []int, next Checkpoint) error {
+	s.commits++
+	if s.commits == s.crashAt {
+		return errCrash
+	}
+	for _, r := range rows {
+		if _, ok := s.rows[r.Line]; ok {
+			s.dup++
+		}
+		s.rows[r.Line] = r
+	}
+	s.rejected = append(s.rejected, rejected...)
+	s.cp = next
+	return nil
+}
+
+// checkTrailer is called by load with the T record. It compares against the
+// store currently being loaded.
+var current *store
+
+func checkTrailer(rec []string) error {
+	if len(rec) != 3 {
+		return fmt.Errorf("%w: bad trailer", ErrControl)
+	}
+	count, err1 := strconv.Atoi(rec[1])
+	total, err2 := parseCents(rec[2])
+	if err1 != nil || err2 != nil {
+		return fmt.Errorf("%w: bad trailer", ErrControl)
+	}
+	var sum int64
+	for _, r := range current.rows {
+		sum += r.Cents
+	}
+	if len(current.rows)+len(current.rejected) != count {
+		return fmt.Errorf("%w: %d rows + %d rejected, trailer says %d", ErrControl, len(current.rows), len(current.rejected), count)
+	}
+	if len(current.rejected) == 0 && sum != total {
+		return fmt.Errorf("%w: rows add up to %d cents, trailer says %d", ErrControl, sum, total)
+	}
+	return nil
+}
+
+// run loads file into a fresh store, crashing at the given commits and
+// resuming from the stored checkpoint each time, like a job restarted by
+// its scheduler.
+func run(file string, chunk int, crashes ...int) (*store, error) {
+	s := &store{rows: map[int]Row{}, cp: Checkpoint{Offset: 0, Line: 1}}
+	current = s
+	for attempt := 0; ; attempt++ {
+		s.commits, s.crashAt = 0, 0
+		if attempt < len(crashes) {
+			s.crashAt = crashes[attempt]
+		}
+		err := load(strings.NewReader(file[s.cp.Offset:]), s.cp, chunk, s.commit)
+		if errors.Is(err, errCrash) {
+			continue
+		}
+		return s, err
+	}
+}
+
+func makeFile(n int, bad map[int]string) string {
+	var b strings.Builder
+	b.WriteString("H,SETTLE-20260926\n")
+	var total int64
+	for i := 1; i <= n; i++ {
+		cents := int64(i*37%50000 + 1)
+		if i%10 == 0 {
+			cents = -cents
+		}
+		total += cents
+		amt := fmt.Sprintf("%d.%02d", cents/100, max(cents, -cents)%100)
+		if cents < 0 && cents > -100 {
+			amt = "-" + amt
+		}
+		if v, ok := bad[i]; ok {
+			amt = v
+		}
+		fmt.Fprintf(&b, "D,txn_%06d,%s\n", i, amt)
+	}
+	fmt.Fprintf(&b, "T,%d,%d.%02d\n", n, total/100, total%100)
+	return b.String()
+}
+
+func main() {
+	ok := true
+	fail := func(f string, a ...any) { fmt.Printf("FAIL "+f+"\n", a...); ok = false }
+
+	// Check 1: amounts, exactly.
+	for s, want := range map[string]int64{"12.34": 1234, "0.29": 29, "4.35": 435, "-0.50": -50, "7": 700, "19.9": 1990, "1000000.01": 100000001} {
+		if got, err := parseCents(s); err != nil || got != want {
+			fail("parseCents(%q) = %d, %v; want %d", s, got, err, want)
+		}
+	}
+	for _, s := range []string{"12.345", "1e3", "$5.00", "", " 5.00", "1,299.00", "0.1.2", "5.", "-", "NaN", "+5"} {
+		if _, err := parseCents(s); err == nil {
+			fail("parseCents(%q) accepted a malformed amount", s)
+		}
+	}
+
+	// Check 2: a clean file, no crashes.
+	clean := makeFile(1000, nil)
+	s, err := run(clean, 64)
+	if err != nil || len(s.rows) != 1000 || s.dup != 0 {
+		fail("clean file: err %v, %d rows, %d duplicates; want nil, 1000, 0", err, len(s.rows), s.dup)
+	}
+
+	// Check 3: killed three times; every row exactly once.
+	s, err = run(clean, 64, 3, 2, 5)
+	if err != nil || len(s.rows) != 1000 || s.dup != 0 {
+		fail("killed three times: err %v, %d rows, %d duplicates; want nil, 1000, 0", err, len(s.rows), s.dup)
+	}
+
+	// Check 4: bad rows are quarantined by line number, and the count balances.
+	s, err = run(makeFile(500, map[int]string{7: "12.345", 250: "1e3", 499: "$1.00"}), 50, 2)
+	if err != nil || len(s.rows) != 497 || fmt.Sprint(s.rejected) != "[8 251 500]" {
+		fail("bad rows: err %v, %d rows, rejected lines %v; want nil, 497, [8 251 500]", err, len(s.rows), s.rejected)
+	}
+
+	// Check 5: a file cut off in transit.
+	if _, err := run(clean[:len(clean)/2], 64); err == nil {
+		fail("a file with no trailer was accepted")
+	}
+
+	// Check 6: a trailer that disagrees with the rows.
+	extra := strings.Replace(clean, "T,1000,", "T,1001,", 1)
+	if _, err := run(extra, 64); !errors.Is(err, ErrControl) {
+		fail("trailer count 1001 for 1000 rows: got %v, want ErrControl", err)
+	}
+
+	if ok {
+		fmt.Println("ALL CHECKS PASS")
+	}
+}

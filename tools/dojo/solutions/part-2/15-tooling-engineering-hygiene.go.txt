@@ -1,0 +1,213 @@
+package main
+
+import (
+	"fmt"
+	"go/ast"
+	"go/parser"
+	"go/token"
+	"slices"
+	"strings"
+)
+
+func holdsLock(expr ast.Expr, structs map[string]*ast.StructType, visited map[string]bool) bool {
+	switch e := expr.(type) {
+	case *ast.ParenExpr:
+		return holdsLock(e.X, structs, visited)
+	case *ast.SelectorExpr:
+		id, ok := e.X.(*ast.Ident)
+		return ok && id.Name == "sync" && (e.Sel.Name == "Mutex" || e.Sel.Name == "RWMutex")
+	case *ast.Ident:
+		st, ok := structs[e.Name]
+		if !ok || visited[e.Name] {
+			return false
+		}
+		visited[e.Name] = true
+		defer delete(visited, e.Name)
+		if st.Fields == nil {
+			return false
+		}
+		for _, field := range st.Fields.List {
+			if holdsLock(field.Type, structs, visited) {
+				return true
+			}
+		}
+		return false
+	case *ast.StructType:
+		if e.Fields == nil {
+			return false
+		}
+		for _, field := range e.Fields.List {
+			if holdsLock(field.Type, structs, visited) {
+				return true
+			}
+		}
+		return false
+	case *ast.ArrayType:
+		if e.Len != nil {
+			return holdsLock(e.Elt, structs, visited)
+		}
+		return false
+	default:
+		return false
+	}
+}
+
+func recvTypeName(expr ast.Expr) string {
+	for {
+		switch e := expr.(type) {
+		case *ast.StarExpr:
+			expr = e.X
+		case *ast.ParenExpr:
+			expr = e.X
+		case *ast.IndexExpr:
+			expr = e.X
+		case *ast.IndexListExpr:
+			expr = e.X
+		case *ast.Ident:
+			return e.Name
+		default:
+			return ""
+		}
+	}
+}
+
+// lockCopies parses one Go file and reports every function or method that
+// receives, by value, a struct holding a lock: the bug vet's copylocks
+// check caught in the cinema's Occupancy method. Report methods as
+// "Type.Method" and functions by name, sorted.
+func lockCopies(src string) ([]string, error) {
+	fset := token.NewFileSet()
+	f, err := parser.ParseFile(fset, "src.go", src, 0)
+	if err != nil {
+		return nil, err
+	}
+
+	structs := map[string]*ast.StructType{}
+	ast.Inspect(f, func(n ast.Node) bool {
+		ts, ok := n.(*ast.TypeSpec)
+		if !ok {
+			return true
+		}
+		if st, ok := ts.Type.(*ast.StructType); ok {
+			structs[ts.Name.Name] = st
+		}
+		return true
+	})
+
+	var found []string
+	for _, decl := range f.Decls {
+		fn, ok := decl.(*ast.FuncDecl)
+		if !ok {
+			continue
+		}
+		if fn.Recv != nil && len(fn.Recv.List) > 0 {
+			recvType := fn.Recv.List[0].Type
+			if holdsLock(recvType, structs, map[string]bool{}) {
+				found = append(found, recvTypeName(recvType)+"."+fn.Name.Name)
+				continue
+			}
+			if fn.Type.Params != nil {
+				for _, field := range fn.Type.Params.List {
+					if holdsLock(field.Type, structs, map[string]bool{}) {
+						found = append(found, recvTypeName(recvType)+"."+fn.Name.Name)
+						break
+					}
+				}
+			}
+			continue
+		}
+		if fn.Type.Params != nil {
+			for _, field := range fn.Type.Params.List {
+				if holdsLock(field.Type, structs, map[string]bool{}) {
+					found = append(found, fn.Name.Name)
+					break
+				}
+			}
+		}
+	}
+	slices.Sort(found)
+	return found, nil
+}
+
+// ── below this line: do not edit ──
+
+func main() {
+	allOK := true
+	check := func(name, src string, want ...string) {
+		got, err := lockCopies("package p\n\nimport \"sync\"\n\nvar _ sync.Mutex\n\n" + src)
+		if err != nil {
+			fmt.Printf("FAIL %s: %v\n", name, err)
+			allOK = false
+			return
+		}
+		slices.Sort(got)
+		if want == nil {
+			want = []string{}
+		}
+		if got == nil {
+			got = []string{}
+		}
+		if !slices.Equal(got, want) {
+			fmt.Printf("FAIL %s: got [%s], want [%s]\n", name, strings.Join(got, " "), strings.Join(want, " "))
+			allOK = false
+		}
+	}
+
+	store := `
+type MemoryStore struct {
+	mu    sync.Mutex
+	seats map[string]string
+}
+`
+	check("value receiver (the cinema's bug)", store+`
+func (s MemoryStore) Occupancy() int { return len(s.seats) }
+func (s *MemoryStore) Hold(seat string) { s.seats[seat] = "held" }
+`, "MemoryStore.Occupancy")
+
+	check("pointer receivers are fine", store+`
+func (s *MemoryStore) Occupancy() int { return len(s.seats) }
+func (s *MemoryStore) Hold(seat string) { s.seats[seat] = "held" }
+`)
+
+	check("embedded RWMutex", `
+type Cache struct {
+	sync.RWMutex
+	films []string
+}
+func (c Cache) Films() []string { return c.films }
+func (c *Cache) Add(f string) { c.films = append(c.films, f) }
+`, "Cache.Films")
+
+	check("a pointer to a mutex copies no lock", `
+type Counter struct {
+	mu *sync.Mutex
+	n  int
+}
+func (c Counter) Value() int { return c.n }
+`)
+
+	check("a lock inside a struct field", store+`
+type Cinema struct {
+	name  string
+	store MemoryStore
+}
+func (c Cinema) Name() string { return c.name }
+func (c *Cinema) Rename(n string) { c.name = n }
+`, "Cinema.Name")
+
+	check("functions with a value parameter", store+`
+func report(s MemoryStore) int { return len(s.seats) }
+func reportPtr(s *MemoryStore) int { return len(s.seats) }
+func count(n int, s MemoryStore, m *MemoryStore) int { return n }
+`, "count", "report")
+
+	check("structs without locks", `
+type Seat struct{ ID, Status string }
+func (s Seat) Free() bool { return s.Status == "free" }
+func show(s Seat) string { return s.ID }
+`)
+
+	if allOK {
+		fmt.Println("ALL CHECKS PASS")
+	}
+}

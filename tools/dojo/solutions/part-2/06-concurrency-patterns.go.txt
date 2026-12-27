@@ -1,0 +1,143 @@
+package main
+
+import (
+	"context"
+	"fmt"
+	"net/http"
+	"net/http/httptest"
+	"runtime"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"time"
+)
+
+const maxInFlight = 8 // the receiver answers 503 beyond this
+
+// deliverAll POSTs one statement per account ID read from ids and sends
+// each HTTP status to results, closing results when it's finished.
+func deliverAll(ctx context.Context, client *http.Client, url string, ids <-chan int, results chan<- int) {
+	defer close(results)
+	var wg sync.WaitGroup
+	for range maxInFlight {
+		wg.Go(func() {
+			for {
+				select {
+				case <-ctx.Done():
+					return
+				case id, ok := <-ids:
+					if !ok {
+						return
+					}
+					status := post(ctx, client, url, id)
+					select {
+					case results <- status:
+					case <-ctx.Done():
+						return
+					}
+				}
+			}
+		})
+	}
+	wg.Wait()
+}
+
+// ── below this line: do not edit ──
+
+// post sends one statement and returns the HTTP status (0 if the request failed).
+func post(ctx context.Context, client *http.Client, url string, id int) int {
+	body := strings.NewReader(fmt.Sprintf(`{"account_id":%d}`, id))
+	req, err := http.NewRequestWithContext(ctx, "POST", url, body)
+	if err != nil {
+		return 0
+	}
+	resp, err := client.Do(req)
+	if err != nil {
+		return 0
+	}
+	resp.Body.Close()
+	return resp.StatusCode
+}
+
+// accountIDs is the generator the job uses: it stops when ctx is cancelled.
+func accountIDs(ctx context.Context, n int) <-chan int {
+	out := make(chan int)
+	go func() {
+		defer close(out)
+		for id := 1; id <= n; id++ {
+			select {
+			case out <- id:
+			case <-ctx.Done():
+				return
+			}
+		}
+	}()
+	return out
+}
+
+func main() {
+	var inFlight, peak atomic.Int64
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		n := inFlight.Add(1)
+		defer inFlight.Add(-1)
+		for p := peak.Load(); n > p && !peak.CompareAndSwap(p, n); p = peak.Load() {
+		}
+		if n > maxInFlight {
+			w.WriteHeader(http.StatusServiceUnavailable)
+			return
+		}
+		time.Sleep(20 * time.Millisecond)
+		w.WriteHeader(http.StatusNoContent)
+	}))
+	defer srv.Close()
+	client := &http.Client{Transport: &http.Transport{DisableKeepAlives: true}}
+	allOK := true
+
+	// Check 1: 200 statements, every one accepted.
+	ctx := context.Background()
+	results := make(chan int)
+	go deliverAll(ctx, client, srv.URL, accountIDs(ctx, 200), results)
+	got := map[int]int{}
+	for status := range results {
+		got[status]++
+	}
+	if got[http.StatusNoContent] != 200 {
+		fmt.Printf("FAIL all delivered: %d accepted, %d refused with 503, %d failed; want 200 accepted\n",
+			got[http.StatusNoContent], got[http.StatusServiceUnavailable], got[0])
+		allOK = false
+	}
+	if peak.Load() > maxInFlight {
+		fmt.Printf("FAIL in flight: the receiver saw %d requests at once, want at most %d\n", peak.Load(), maxInFlight)
+		allOK = false
+	}
+
+	// Check 2: the caller reads 10 results, then cancels and walks away.
+	time.Sleep(100 * time.Millisecond)
+	before := runtime.NumGoroutine()
+	ctx, cancel := context.WithCancel(context.Background())
+	results = make(chan int)
+	returned := make(chan struct{})
+	go func() {
+		deliverAll(ctx, client, srv.URL, accountIDs(ctx, 200), results)
+		close(returned)
+	}()
+	for range 10 {
+		<-results
+	}
+	cancel()
+	select {
+	case <-returned:
+	case <-time.After(time.Second):
+		fmt.Println("FAIL stop: deliverAll still hadn't returned 1s after ctx was cancelled")
+		allOK = false
+	}
+	time.Sleep(200 * time.Millisecond)
+	if leaked := runtime.NumGoroutine() - before; leaked > 0 {
+		fmt.Printf("FAIL stop: %d goroutines left running after the job was cancelled\n", leaked)
+		allOK = false
+	}
+
+	if allOK {
+		fmt.Println("ALL CHECKS PASS")
+	}
+}

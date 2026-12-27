@@ -1,0 +1,151 @@
+package main
+
+import (
+	"context"
+	"fmt"
+	"net"
+	"net/http"
+	"sync"
+	"sync/atomic"
+	"time"
+)
+
+// Pod is Meridian's ledger as Kubernetes sees it: probes, work, and what
+// happens when the kubelet sends SIGTERM during a rolling update.
+type Pod struct {
+	ready atomic.Bool
+	srv   *http.Server
+}
+
+func NewPod() *Pod {
+	p := &Pod{}
+	mux := http.NewServeMux()
+	mux.HandleFunc("GET /healthz", func(w http.ResponseWriter, r *http.Request) {
+		w.Write([]byte("ok"))
+	})
+	mux.HandleFunc("GET /readyz", func(w http.ResponseWriter, r *http.Request) {
+		if !p.ready.Load() {
+			http.Error(w, "not ready", http.StatusServiceUnavailable)
+			return
+		}
+		w.Write([]byte("ready"))
+	})
+	mux.HandleFunc("POST /work", func(w http.ResponseWriter, r *http.Request) {
+		time.Sleep(20 * time.Millisecond)
+		w.Write([]byte("done"))
+	})
+	mux.HandleFunc("POST /slow-transfer", func(w http.ResponseWriter, r *http.Request) {
+		time.Sleep(400 * time.Millisecond)
+		w.Write([]byte("transferred"))
+	})
+	p.srv = &http.Server{Handler: mux}
+	p.ready.Store(true)
+	return p
+}
+
+// OnSIGTERM runs when Kubernetes starts terminating the pod. The load
+// balancer in front of it only stops sending traffic some time AFTER it
+// notices the pod is no longer ready.
+func (p *Pod) OnSIGTERM(ctx context.Context) error {
+	p.ready.Store(false)
+	timer := time.NewTimer(1 * time.Second)
+	defer timer.Stop()
+	select {
+	case <-timer.C:
+	case <-ctx.Done():
+		return ctx.Err()
+	}
+	return p.srv.Shutdown(ctx)
+}
+
+// ── checks: do not edit below this line ──
+
+func main() {
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		panic(err)
+	}
+	pod := NewPod()
+	go pod.srv.Serve(ln)
+	base := "http://" + ln.Addr().String()
+	client := &http.Client{Timeout: 2 * time.Second, Transport: &http.Transport{DisableKeepAlives: true}}
+
+	// The load balancer: polls /readyz every 50ms, and keeps routing traffic
+	// until 300ms after it first sees the pod not ready (propagation delay).
+	var lbStop atomic.Bool
+	var readyzSaw503, healthzDuringDrain atomic.Bool
+	var sent, failed atomic.Int32
+	go func() {
+		for {
+			time.Sleep(50 * time.Millisecond)
+			resp, err := client.Get(base + "/readyz")
+			notReady := err != nil
+			if err == nil {
+				notReady = resp.StatusCode != http.StatusOK
+				if resp.StatusCode == http.StatusServiceUnavailable {
+					readyzSaw503.Store(true)
+					if h, err := client.Get(base + "/healthz"); err == nil {
+						healthzDuringDrain.Store(h.StatusCode == http.StatusOK)
+						h.Body.Close()
+					}
+				}
+				resp.Body.Close()
+			}
+			if notReady {
+				time.Sleep(300 * time.Millisecond)
+				lbStop.Store(true)
+				return
+			}
+		}
+	}()
+	var wg sync.WaitGroup
+	for range 5 {
+		wg.Go(func() {
+			for !lbStop.Load() {
+				sent.Add(1)
+				resp, err := client.Post(base+"/work", "", nil)
+				if err != nil || resp.StatusCode != http.StatusOK {
+					failed.Add(1)
+					time.Sleep(5 * time.Millisecond)
+				}
+				if err == nil {
+					resp.Body.Close()
+				}
+			}
+		})
+	}
+
+	// A slow transfer is in flight when SIGTERM arrives.
+	time.Sleep(200 * time.Millisecond)
+	slowOK := make(chan bool, 1)
+	go func() {
+		resp, err := client.Post(base+"/slow-transfer", "", nil)
+		slowOK <- err == nil && resp.StatusCode == http.StatusOK
+	}()
+	time.Sleep(50 * time.Millisecond)
+
+	start := time.Now()
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	shutdownErr := pod.OnSIGTERM(ctx)
+	took := time.Since(start)
+	wg.Wait()
+
+	allOK := true
+	check := func(label string, ok bool) {
+		if ok {
+			fmt.Printf("PASS %s\n", label)
+		} else {
+			fmt.Printf("FAIL %s\n", label)
+			allOK = false
+		}
+	}
+	check("/readyz answered 503 while the pod was draining", readyzSaw503.Load())
+	check("/healthz stayed 200 while draining (not a liveness failure)", healthzDuringDrain.Load())
+	check(fmt.Sprintf("no request failed during the rollout (%d of %d failed)", failed.Load(), sent.Load()), failed.Load() == 0 && sent.Load() > 20)
+	check("the in-flight slow transfer completed", <-slowOK)
+	check(fmt.Sprintf("shutdown finished cleanly within the grace period (%v)", took.Round(10*time.Millisecond)), shutdownErr == nil && took < 3*time.Second)
+	if allOK {
+		fmt.Println("ALL CHECKS PASS")
+	}
+}

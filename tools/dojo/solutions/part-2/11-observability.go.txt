@@ -1,0 +1,161 @@
+package main
+
+import (
+	"fmt"
+	"math"
+	"net/http"
+	"net/http/httptest"
+	"sort"
+	"strings"
+	"sync"
+)
+
+// metrics counts requests per (route, status code), like the Prometheus
+// counter cinema_http_requests_total{route, code}.
+type metrics struct {
+	mu     sync.Mutex
+	counts map[string]int // key: route + " " + code
+}
+
+func (m *metrics) inc(route string, code int) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.counts[fmt.Sprintf("%s %d", route, code)]++
+}
+
+type statusRecorder struct {
+	http.ResponseWriter
+	code        int
+	wroteHeader bool
+}
+
+func (sr *statusRecorder) WriteHeader(code int) {
+	if !sr.wroteHeader {
+		sr.code = code
+		sr.wroteHeader = true
+	}
+	sr.ResponseWriter.WriteHeader(code)
+}
+
+func (sr *statusRecorder) Write(b []byte) (int, error) {
+	if !sr.wroteHeader {
+		sr.wroteHeader = true
+	}
+	return sr.ResponseWriter.Write(b)
+}
+
+func (sr *statusRecorder) Unwrap() http.ResponseWriter {
+	return sr.ResponseWriter
+}
+
+// observe wraps the mux and counts every request by matched route pattern and
+// actual HTTP status code.
+func observe(m *metrics, next *http.ServeMux) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		rec := &statusRecorder{ResponseWriter: w, code: http.StatusOK}
+		next.ServeHTTP(rec, r)
+		route := r.Pattern
+		if route == "" {
+			route = "unmatched"
+		}
+		m.inc(route, rec.code)
+	})
+}
+
+// errorRatio is the SLI: the share of requests to route that got a 5xx.
+func errorRatio(m *metrics, route string) float64 {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	var total, failed int
+	for key, n := range m.counts {
+		if !strings.HasPrefix(key, route+" ") {
+			continue
+		}
+		total += n
+		if strings.HasSuffix(key, " 500") || strings.HasSuffix(key, " 503") {
+			failed += n
+		}
+	}
+	if total == 0 {
+		return 0
+	}
+	return float64(failed) / float64(total)
+}
+
+// ── below this line: do not edit ──
+
+func main() {
+	m := &metrics{counts: map[string]int{}}
+	held := map[string]bool{}
+	var mu sync.Mutex
+	storeDown := false
+	mux := http.NewServeMux()
+	mux.HandleFunc("POST /movies/{movie}/seats/{seat}/hold", func(w http.ResponseWriter, r *http.Request) {
+		mu.Lock()
+		defer mu.Unlock()
+		switch key := r.PathValue("movie") + "/" + r.PathValue("seat"); {
+		case storeDown:
+			http.Error(w, "store unavailable", http.StatusInternalServerError)
+		case held[key]:
+			http.Error(w, "taken", http.StatusConflict)
+		default:
+			held[key] = true
+			w.WriteHeader(http.StatusCreated)
+		}
+	})
+	srv := httptest.NewServer(observe(m, mux))
+	defer srv.Close()
+	const route = "POST /movies/{movie}/seats/{seat}/hold"
+	allOK := true
+
+	if r := errorRatio(m, route); r != 0 {
+		fmt.Printf("FAIL no traffic: error ratio is %v, want 0\n", r)
+		allOK = false
+	}
+
+	hold := func(seat string) {
+		resp, err := http.Post(srv.URL+"/movies/inception/seats/"+seat+"/hold", "", nil)
+		if err == nil {
+			resp.Body.Close()
+		}
+	}
+	for i := 1; i <= 8; i++ { // 8 different seats: 8 holds that succeed
+		hold(fmt.Sprint("A", i))
+	}
+	hold("A1") // taken: 409
+	hold("A2") // taken: 409
+	mu.Lock()
+	storeDown = true
+	mu.Unlock()
+	hold("B1") // store down: 500
+	hold("B2") // store down: 500
+
+	m.mu.Lock()
+	var keys []string
+	for k := range m.counts {
+		keys = append(keys, k)
+	}
+	m.mu.Unlock()
+	sort.Strings(keys)
+
+	if len(keys) != 3 {
+		fmt.Printf("FAIL series: %d label combinations, want 3 (201, 409, 500 for one route):\n  %s\n",
+			len(keys), strings.Join(keys, "\n  "))
+		allOK = false
+	}
+	want := map[string]int{route + " 201": 8, route + " 409": 2, route + " 500": 2}
+	for k, n := range want {
+		if m.counts[k] != n {
+			fmt.Printf("FAIL count %q: got %d, want %d\n", k, m.counts[k], n)
+			allOK = false
+		}
+	}
+	if r := errorRatio(m, route); !(math.Abs(r-2.0/12) <= 1e-9) { // NaN fails this too
+		fmt.Printf("FAIL error ratio: got %v, want %.4f (2 of 12)\n", r, 2.0/12)
+		allOK = false
+	}
+
+	if allOK {
+		fmt.Println("ALL CHECKS PASS")
+	}
+}

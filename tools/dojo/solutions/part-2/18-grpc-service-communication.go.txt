@@ -1,0 +1,337 @@
+package main
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"math"
+	"net/http"
+	"net/http/httptest"
+	"strconv"
+	"time"
+)
+
+const maxTimeoutDigits = 99_999_999
+
+type timeoutUnit struct {
+	unit   time.Duration
+	suffix byte
+}
+
+var timeoutUnits = []timeoutUnit{
+	{time.Nanosecond, 'n'},
+	{time.Microsecond, 'u'},
+	{time.Millisecond, 'm'},
+	{time.Second, 'S'},
+	{time.Minute, 'M'},
+	{time.Hour, 'H'},
+}
+
+// encodeTimeout writes d as a grpc-timeout value: the finest unit whose
+// value fits in 8 digits, rounding up (a deadline must never get earlier).
+// d <= 0 encodes as "0n".
+func encodeTimeout(d time.Duration) string {
+	if d <= 0 {
+		return "0n"
+	}
+	for _, u := range timeoutUnits {
+		v := int64(d / u.unit)
+		if d%u.unit != 0 {
+			v++
+		}
+		if v <= maxTimeoutDigits {
+			return strconv.FormatInt(v, 10) + string(u.suffix)
+		}
+	}
+	return strconv.FormatInt(maxTimeoutDigits, 10) + "H"
+}
+
+// decodeTimeout parses a grpc-timeout value. It rejects anything that isn't
+// 1–8 digits followed by one of the six units.
+func decodeTimeout(s string) (time.Duration, error) {
+	if len(s) < 2 || len(s) > 9 {
+		return 0, fmt.Errorf("invalid grpc-timeout %q", s)
+	}
+	digits := s[:len(s)-1]
+	for i := range len(digits) {
+		if digits[i] < '0' || digits[i] > '9' {
+			return 0, fmt.Errorf("invalid grpc-timeout %q", s)
+		}
+	}
+	var unit time.Duration
+	switch s[len(s)-1] {
+	case 'n':
+		unit = time.Nanosecond
+	case 'u':
+		unit = time.Microsecond
+	case 'm':
+		unit = time.Millisecond
+	case 'S':
+		unit = time.Second
+	case 'M':
+		unit = time.Minute
+	case 'H':
+		unit = time.Hour
+	default:
+		return 0, fmt.Errorf("invalid grpc-timeout unit in %q", s)
+	}
+	n, err := strconv.ParseInt(digits, 10, 64)
+	if err != nil {
+		return 0, err
+	}
+	if n > math.MaxInt64/int64(unit) {
+		return time.Duration(math.MaxInt64), nil
+	}
+	return time.Duration(n) * unit, nil
+}
+
+// withDeadline is server middleware: if the request carries grpc-timeout,
+// the handler's context gets that deadline; a malformed value gets 400.
+func withDeadline(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		vals := r.Header.Values("grpc-timeout")
+		if len(vals) == 0 {
+			next.ServeHTTP(w, r)
+			return
+		}
+		d, err := decodeTimeout(vals[0])
+		if err != nil {
+			http.Error(w, "invalid grpc-timeout", http.StatusBadRequest)
+			return
+		}
+		ctx, cancel := context.WithTimeout(r.Context(), d)
+		defer cancel()
+		next.ServeHTTP(w, r.WithContext(ctx))
+	})
+}
+
+// get calls url, sending ctx's remaining time as grpc-timeout.
+func get(ctx context.Context, url string) (*http.Response, error) {
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, url, nil)
+	if err != nil {
+		return nil, err
+	}
+	if dl, ok := ctx.Deadline(); ok {
+		req.Header.Set("grpc-timeout", encodeTimeout(time.Until(dl)))
+	}
+	return http.DefaultClient.Do(req)
+}
+
+// ── below this line: do not edit ──
+
+func main() {
+	allOK := true
+	fail := func(format string, a ...any) { fmt.Printf("FAIL "+format+"\n", a...); allOK = false }
+
+	// Check 1: encoding.
+	for _, tc := range []struct {
+		d    time.Duration
+		want string
+	}{
+		{0, "0n"}, {-time.Second, "0n"}, {50 * time.Nanosecond, "50n"},
+		{99999999 * time.Nanosecond, "99999999n"}, {150 * time.Millisecond, "150000u"},
+		{time.Second + 1, "1000001u"}, {100 * time.Second, "100000m"},
+		{100*time.Second + time.Microsecond, "100001m"}, {48 * time.Hour, "172800S"},
+		{3000 * time.Hour, "10800000S"}, {30000 * time.Hour, "1800000M"},
+	} {
+		if got := encodeTimeout(tc.d); got != tc.want {
+			fail("encode %v: got %q, want %q", tc.d, got, tc.want)
+		}
+	}
+
+	// Check 2: decoding, valid and invalid.
+	for _, tc := range []struct {
+		s    string
+		want time.Duration
+	}{
+		{"150000u", 150 * time.Millisecond}, {"2S", 2 * time.Second}, {"1H", time.Hour},
+		{"30M", 30 * time.Minute}, {"7n", 7}, {"99999999m", 99999999 * time.Millisecond},
+	} {
+		if got, err := decodeTimeout(tc.s); err != nil || got != tc.want {
+			fail("decode %q: got %v, %v; want %v", tc.s, got, err, tc.want)
+		}
+	}
+	for _, bad := range []string{"", "m", "10", "5x", "-5m", "123456789S", "1.5S", " 5S", "5s"} {
+		func() {
+			defer func() {
+				if p := recover(); p != nil {
+					fail("decode %q panicked: %v", bad, p)
+				}
+			}()
+			if _, err := decodeTimeout(bad); err == nil {
+				fail("decode %q: accepted, want an error", bad)
+			}
+		}()
+	}
+
+	// Check 3: a real server and client, synchronized with channels instead of
+	// fixed sleeps so server and client deadlines never race each other.
+	type seen struct {
+		hdr   string
+		hasDL bool
+	}
+	echoSeen := make(chan seen, 1)
+	deadlineErr := make(chan error, 1)
+	hangDone := make(chan error, 1)
+	clientDone := make(chan struct{})
+	abortHang := make(chan struct{})
+	badReached := make(chan struct{}, 1)
+
+	srv := httptest.NewServer(withDeadline(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/bad":
+			badReached <- struct{}{}
+			w.WriteHeader(http.StatusOK)
+		case "/echo":
+			_, ok := r.Context().Deadline()
+			echoSeen <- seen{hdr: r.Header.Get("grpc-timeout"), hasDL: ok}
+			fmt.Fprint(w, "ok")
+		case "/deadline":
+			dl, ok := r.Context().Deadline()
+			if !ok {
+				deadlineErr <- errors.New("no deadline on handler context")
+				w.WriteHeader(http.StatusOK)
+				return
+			}
+			if rem := time.Until(dl); rem > 2*time.Second {
+				deadlineErr <- fmt.Errorf("deadline too far ahead (%v for 20m header)", rem.Round(time.Millisecond))
+				w.WriteHeader(http.StatusOK)
+				return
+			}
+			select {
+			case <-r.Context().Done():
+				deadlineErr <- r.Context().Err()
+				http.Error(w, r.Context().Err().Error(), http.StatusGatewayTimeout)
+			case <-time.After(3 * time.Second):
+				deadlineErr <- errors.New("handler context did not expire")
+				w.WriteHeader(http.StatusOK)
+			}
+		case "/hang":
+			// Wait for cancellation, then hold the response until the client
+			// returns so a server 504 cannot beat the client's DeadlineExceeded.
+			select {
+			case <-r.Context().Done():
+				hangDone <- r.Context().Err()
+				select {
+				case <-clientDone:
+				case <-abortHang:
+				}
+			case <-abortHang:
+				hangDone <- nil
+			}
+		}
+	})))
+	defer srv.Close()
+
+	// 3a: no deadline on ctx -> no grpc-timeout header and no deadline on handler.
+	if resp, err := get(context.Background(), srv.URL+"/echo"); err != nil {
+		fail("client: call without deadline failed: %v", err)
+	} else {
+		resp.Body.Close()
+		select {
+		case got := <-echoSeen:
+			if got.hdr != "" {
+				fail("client: sent grpc-timeout %q when ctx had no deadline", got.hdr)
+			}
+			if got.hasDL {
+				fail("middleware: added a deadline when no grpc-timeout header was sent")
+			}
+		default:
+			fail("middleware: request without grpc-timeout did not reach handler (HTTP %d)", resp.StatusCode)
+		}
+	}
+
+	// 3b: malformed header -> 400 and inner handler is never called.
+	req, _ := http.NewRequest("GET", srv.URL+"/bad", nil)
+	req.Header.Set("grpc-timeout", "soon")
+	if resp, err := http.DefaultClient.Do(req); err != nil || resp.StatusCode != http.StatusBadRequest {
+		code := 0
+		if err == nil {
+			code = resp.StatusCode
+			resp.Body.Close()
+		}
+		fail("middleware: a malformed grpc-timeout got %d (%v), want 400", code, err)
+	} else {
+		resp.Body.Close()
+	}
+	select {
+	case <-badReached:
+		fail("middleware: malformed grpc-timeout still invoked the handler")
+	default:
+	}
+
+	// 3c: middleware enforces grpc-timeout on its own (client has no timeout).
+	req, _ = http.NewRequest("GET", srv.URL+"/deadline", nil)
+	req.Header.Set("grpc-timeout", "20m")
+	if resp, err := http.DefaultClient.Do(req); err != nil {
+		fail("middleware: call with grpc-timeout=20m failed: %v", err)
+	} else {
+		resp.Body.Close()
+		select {
+		case srvErr := <-deadlineErr:
+			if !errors.Is(srvErr, context.DeadlineExceeded) {
+				fail("middleware: handler context err = %v, want context.DeadlineExceeded", srvErr)
+			} else if resp.StatusCode != http.StatusGatewayTimeout {
+				fail("middleware: got HTTP %d after deadline, want 504", resp.StatusCode)
+			}
+		default:
+			fail("middleware: request with grpc-timeout=20m did not reach handler (HTTP %d)", resp.StatusCode)
+		}
+	}
+
+	// 3d: get sends ctx's remaining time as grpc-timeout and middleware decodes it.
+	longCtx, longCancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer longCancel()
+	if resp, err := get(longCtx, srv.URL+"/echo"); err != nil {
+		fail("client: call with 30s deadline failed: %v", err)
+	} else {
+		resp.Body.Close()
+		select {
+		case got := <-echoSeen:
+			if got.hdr == "" {
+				fail("client: get did not send a grpc-timeout header")
+			} else if d, err := decodeTimeout(got.hdr); err != nil || d < 10*time.Second || d > 31*time.Second {
+				fail("client: sent grpc-timeout %q (decoded %v, %v), want ~30s", got.hdr, d, err)
+			}
+			if !got.hasDL {
+				fail("middleware: handler did not receive a deadline from client's grpc-timeout")
+			}
+		default:
+			fail("middleware: call with 30s deadline did not reach handler (HTTP %d)", resp.StatusCode)
+		}
+	}
+
+	// 3e: get attaches ctx to the request; expiring ctx cancels the call and
+	// wakes the server handler without racing a server 504 response.
+	shortCtx, shortCancel := context.WithTimeout(context.Background(), 100*time.Millisecond)
+	defer shortCancel()
+	gotResp := make(chan struct{})
+	go func() {
+		select {
+		case <-gotResp:
+		case <-time.After(1500 * time.Millisecond):
+			close(abortHang)
+		}
+	}()
+	resp, err := get(shortCtx, srv.URL+"/hang")
+	close(gotResp)
+	close(clientDone)
+	if err == nil {
+		resp.Body.Close()
+	}
+	if err == nil || !errors.Is(err, context.DeadlineExceeded) {
+		fail("client: a call with a 100ms deadline returned %v, want context.DeadlineExceeded", err)
+	}
+	select {
+	case srvErr := <-hangDone:
+		if srvErr == nil {
+			fail("server: handler context was never cancelled when the caller's deadline expired")
+		}
+	case <-time.After(2 * time.Second):
+		fail("server: handler never finished")
+	}
+
+	if allOK {
+		fmt.Println("ALL CHECKS PASS")
+	}
+}

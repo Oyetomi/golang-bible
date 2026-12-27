@@ -1,0 +1,216 @@
+package main
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"os"
+	"os/signal"
+	"path/filepath"
+	"runtime"
+	"strconv"
+	"strings"
+	"sync"
+	"syscall"
+	"time"
+)
+
+// readRate reads a rate file: one line holding a number. A file that
+// doesn't hold a number is an error. Every file it opens, it must close.
+func readRate(path string) (float64, error) {
+	f, err := os.Open(path)
+	if err != nil {
+		return 0, err
+	}
+	defer f.Close()
+	buf := make([]byte, 64)
+	n, _ := f.Read(buf)
+	rate, err := strconv.ParseFloat(strings.TrimSpace(string(buf[:n])), 64)
+	if err != nil {
+		return 0, fmt.Errorf("%s: %w", filepath.Base(path), err)
+	}
+	return rate, nil
+}
+
+// exitCode is what a shell, Docker or Kubernetes reports for a process
+// that ended with status ws: its own exit status if it exited, or 128
+// plus the signal's number if a signal killed it.
+func exitCode(ws syscall.WaitStatus) int {
+	if ws.Signaled() {
+		return 128 + int(ws.Signal())
+	}
+	return ws.ExitStatus()
+}
+
+// shutdownContext is cancelled when the process is asked to stop: by
+// SIGTERM (docker stop, kubectl delete, systemctl stop) or SIGINT (Ctrl-C).
+func shutdownContext() (context.Context, context.CancelFunc) {
+	return signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+}
+
+var ErrClosed = errors.New("server is shutting down")
+
+// Server runs requests, like http.Server does, and can shut down the same
+// way: stop taking new requests, then wait for the ones in flight.
+type Server struct {
+	mu       sync.Mutex
+	closed   bool
+	inflight sync.WaitGroup
+}
+
+// Handle runs fn as one request. Once Shutdown has begun it refuses new
+// requests with ErrClosed.
+func (s *Server) Handle(fn func()) error {
+	s.mu.Lock()
+	if s.closed {
+		s.mu.Unlock()
+		return ErrClosed
+	}
+	s.inflight.Add(1)
+	s.mu.Unlock()
+	defer s.inflight.Done()
+	fn()
+	return nil
+}
+
+// Shutdown stops new requests and waits for the ones in flight to finish.
+// If ctx ends first, it gives up and returns ctx.Err().
+func (s *Server) Shutdown(ctx context.Context) error {
+	s.mu.Lock()
+	s.closed = true
+	s.mu.Unlock()
+
+	done := make(chan struct{})
+	go func() {
+		s.inflight.Wait()
+		close(done)
+	}()
+
+	select {
+	case <-done:
+		return nil
+	case <-ctx.Done():
+		return ctx.Err()
+	}
+}
+
+// ── below this line: do not edit ──
+
+// openFDs counts this process's open file descriptors: /proc/self/fd on
+// Linux, /dev/fd on macOS.
+func openFDs() int {
+	for _, dir := range []string{"/proc/self/fd", "/dev/fd"} {
+		if ents, err := os.ReadDir(dir); err == nil {
+			return len(ents)
+		}
+	}
+	return -1
+}
+
+func main() {
+	ok := true
+	fail := func(f string, a ...any) { fmt.Printf("FAIL "+f+"\n", a...); ok = false }
+
+	// 1. No file descriptor leaks, on the error path either.
+	dir, _ := os.MkdirTemp("", "rates")
+	defer os.RemoveAll(dir)
+	for i := range 200 {
+		body := "0.9214\n"
+		if i%2 == 1 {
+			body = "n/a\n" // half the files are bad
+		}
+		os.WriteFile(filepath.Join(dir, fmt.Sprintf("r%03d", i)), []byte(body), 0o644)
+	}
+	runtime.GC()
+	before := openFDs()
+	good, bad := 0, 0
+	for i := range 200 {
+		if _, err := readRate(filepath.Join(dir, fmt.Sprintf("r%03d", i))); err != nil {
+			bad++
+		} else {
+			good++
+		}
+	}
+	if good != 100 || bad != 100 {
+		fail("readRate: %d good and %d bad files, want 100 and 100", good, bad)
+	}
+	if leaked := openFDs() - before; leaked != 0 {
+		fail("readRate leaked %d file descriptors reading 200 files", leaked)
+	}
+
+	// 2. Exit codes, the way a shell reports them. On Linux and macOS a
+	// wait status holds an exit status in bits 8-15, or a signal in bits 0-6.
+	for _, c := range []struct {
+		ws   syscall.WaitStatus
+		want int
+		what string
+	}{
+		{0 << 8, 0, "exited 0"},
+		{1 << 8, 1, "exited 1"},
+		{2 << 8, 2, "exited 2 (a Go panic)"},
+		{syscall.WaitStatus(syscall.SIGTERM), 143, "killed by SIGTERM"},
+		{syscall.WaitStatus(syscall.SIGKILL), 137, "killed by SIGKILL (the OOM killer)"},
+	} {
+		if got := exitCode(c.ws); got != c.want {
+			fail("exitCode(%s) = %d, want %d", c.what, got, c.want)
+		}
+	}
+
+	// 3. Shutdown waits for the request in flight, refuses new ones...
+	s := &Server{}
+	started, finished := make(chan struct{}), make(chan struct{})
+	go s.Handle(func() {
+		close(started)
+		time.Sleep(300 * time.Millisecond)
+		close(finished)
+	})
+	<-started
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	err := s.Shutdown(ctx)
+	cancel()
+	select {
+	case <-finished:
+		if err != nil {
+			fail("Shutdown returned %v after the request finished, want nil", err)
+		}
+	default:
+		fail("Shutdown returned while a request was still in flight")
+	}
+	ran := false
+	if err := s.Handle(func() { ran = true }); !errors.Is(err, ErrClosed) || ran {
+		fail("Handle after Shutdown: err %v, ran %v; want ErrClosed and not run", err, ran)
+	}
+
+	// ...and gives up when its deadline passes.
+	s = &Server{}
+	release := make(chan struct{})
+	started = make(chan struct{})
+	go s.Handle(func() { close(started); <-release })
+	<-started
+	ctx, cancel = context.WithTimeout(context.Background(), 200*time.Millisecond)
+	t0 := time.Now()
+	err = s.Shutdown(ctx)
+	cancel()
+	close(release)
+	if !errors.Is(err, context.DeadlineExceeded) || time.Since(t0) > time.Second {
+		fail("Shutdown with a stuck request: %v after %v; want context.DeadlineExceeded after 200ms", err, time.Since(t0).Round(time.Millisecond))
+	}
+
+	// 4. SIGTERM, for real: the process signals itself, as docker stop would.
+	sctx, stop := shutdownContext()
+	defer stop()
+	fmt.Println("sending SIGTERM to myself (if the program dies here, SIGTERM isn't handled)")
+	syscall.Kill(os.Getpid(), syscall.SIGTERM)
+	select {
+	case <-sctx.Done():
+		if c := context.Cause(sctx); c == nil || !strings.Contains(c.Error(), "terminated") {
+			fail("the shutdown context's cause is %v, want the SIGTERM", c)
+		}
+	case <-time.After(2 * time.Second):
+		fail("SIGTERM didn't cancel the shutdown context")
+	}
+
+	if ok {
+		fmt.Println("ALL CHECKS PASS")
+	}
+}

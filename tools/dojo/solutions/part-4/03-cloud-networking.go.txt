@@ -1,0 +1,166 @@
+package main
+
+import (
+	"errors"
+	"fmt"
+	"sync"
+	"sync/atomic"
+)
+
+// ErrNoBackend is returned by Next when no backend is healthy.
+var ErrNoBackend = errors.New("no healthy backend")
+
+// Backend is one instance behind the balancer.
+type Backend struct {
+	Name    string
+	healthy atomic.Bool
+}
+
+// Pool is the balancer's list of backends. Next is called by every request
+// goroutine, SetHealthy by the health checker's goroutine, all at once.
+type Pool struct {
+	backends []*Backend
+	next     atomic.Uint64
+}
+
+func NewPool(names ...string) *Pool {
+	p := &Pool{}
+	for _, n := range names {
+		b := &Backend{Name: n}
+		b.healthy.Store(true)
+		p.backends = append(p.backends, b)
+	}
+	return p
+}
+
+// SetHealthy records a health-check result. Unknown names are ignored.
+func (p *Pool) SetHealthy(name string, ok bool) {
+	for _, b := range p.backends {
+		if b.Name == name {
+			b.healthy.Store(ok)
+		}
+	}
+}
+
+// Next returns the next healthy backend, round robin, or ErrNoBackend.
+// Skipping an unhealthy backend keeps the load even across the rest.
+func (p *Pool) Next() (*Backend, error) {
+	healthy := make([]*Backend, 0, len(p.backends))
+	for _, b := range p.backends {
+		if b.healthy.Load() {
+			healthy = append(healthy, b)
+		}
+	}
+	if len(healthy) == 0 {
+		return nil, ErrNoBackend
+	}
+	turn := p.next.Add(1) - 1
+	return healthy[turn%uint64(len(healthy))], nil
+}
+
+// ── below this line: do not edit ──
+
+func count(p *Pool, n int) (map[string]int, error) {
+	got := map[string]int{}
+	for range n {
+		b, err := p.Next()
+		if err != nil {
+			return got, err
+		}
+		got[b.Name]++
+	}
+	return got, nil
+}
+
+func main() {
+	ok := true
+	var failMu sync.Mutex
+	fail := func(f string, a ...any) {
+		failMu.Lock()
+		defer failMu.Unlock()
+		fmt.Printf("FAIL "+f+"\n", a...)
+		ok = false
+	}
+	p := NewPool("web-1", "web-2", "web-3")
+
+	// Check 1: all healthy, strict round robin.
+	var order []string
+	for range 6 {
+		b, err := p.Next()
+		if err != nil {
+			fail("all healthy: Next returned %v", err)
+			break
+		}
+		order = append(order, b.Name)
+	}
+	if fmt.Sprint(order) != "[web-1 web-2 web-3 web-1 web-2 web-3]" {
+		fail("all healthy: order %v, want web-1 web-2 web-3 web-1 web-2 web-3", order)
+	}
+
+	// Check 2: web-2 is down. Its share must be split evenly, not handed to web-3.
+	p.SetHealthy("web-2", false)
+	got, err := count(p, 3000)
+	if err != nil || got["web-1"] != 1500 || got["web-3"] != 1500 || got["web-2"] != 0 {
+		fail("web-2 down, 3000 requests: %v (err %v); want web-1 1500, web-3 1500, web-2 0", got, err)
+	}
+
+	// Check 3: every backend down. The balancer must say so, not pick one anyway.
+	p.SetHealthy("web-1", false)
+	p.SetHealthy("web-3", false)
+	if b, err := p.Next(); !errors.Is(err, ErrNoBackend) || b != nil {
+		fail("all down: Next = %v, %v; want nil, ErrNoBackend", b, err)
+	}
+
+	// Check 4: they come back.
+	for _, n := range []string{"web-1", "web-2", "web-3"} {
+		p.SetHealthy(n, true)
+	}
+	got, err = count(p, 3000)
+	if err != nil || got["web-1"] != 1000 || got["web-2"] != 1000 || got["web-3"] != 1000 {
+		fail("all back up, 3000 requests: %v (err %v); want 1000 each", got, err)
+	}
+
+	// Check 5: web-2 is down again; 9 request goroutines and the health
+	// checker run at once. No request may miss the healthy backends.
+	// (The widget runs plain go run; try -race locally if you want.)
+	p.SetHealthy("web-2", false)
+	var mu sync.Mutex
+	total := map[string]int{}
+	var wg sync.WaitGroup
+	stop := make(chan struct{})
+	checker := make(chan struct{})
+	go func() {
+		defer close(checker)
+		for {
+			select {
+			case <-stop:
+				return
+			default:
+				p.SetHealthy("web-2", false) // the health checker's goroutine
+			}
+		}
+	}()
+	for range 9 {
+		wg.Go(func() {
+			got, err := count(p, 1000)
+			if err != nil {
+				fail("concurrent: %v", err)
+			}
+			mu.Lock()
+			for k, v := range got {
+				total[k] += v
+			}
+			mu.Unlock()
+		})
+	}
+	wg.Wait()
+	close(stop)
+	<-checker
+	if total["web-1"] != 4500 || total["web-3"] != 4500 || total["web-2"] != 0 {
+		fail("web-2 down, 9 goroutines x 1000 requests: %v; want web-1 4500, web-3 4500", total)
+	}
+
+	if ok {
+		fmt.Println("ALL CHECKS PASS")
+	}
+}

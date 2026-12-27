@@ -1,0 +1,229 @@
+package main
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"sync"
+	"time"
+)
+
+// Viewer represents the authenticated user context.
+type Viewer struct {
+	TenantID string
+	UserID   string
+	Role     string
+}
+
+type ctxKey struct{}
+
+func WithViewer(ctx context.Context, v Viewer) context.Context {
+	return context.WithValue(ctx, ctxKey{}, v)
+}
+
+func ViewerFromContext(ctx context.Context) (Viewer, bool) {
+	v, ok := ctx.Value(ctxKey{}).(Viewer)
+	return v, ok
+}
+
+// Account represents a financial ledger account.
+type Account struct {
+	ID       string
+	TenantID string
+	Name     string
+	Balance  int64
+}
+
+// BatchResult wraps result or error for individual callers.
+type BatchResult struct {
+	Account Account
+	Err     error
+}
+
+// BatchRequest represents an individual key request waiting for the batch to flush.
+type batchRequest struct {
+	key string
+	res chan<- BatchResult
+}
+
+// DataLoader batches multiple concurrent Account queries per tenant into a single database call.
+type DataLoader struct {
+	mu           sync.Mutex
+	batchTimeout time.Duration
+	maxBatchSize int
+	fetchFunc    func(ctx context.Context, tenantID string, keys []string) (map[string]Account, error)
+	batches      map[string][]batchRequest
+	timers       map[string]*time.Timer
+}
+
+func NewDataLoader(
+	timeout time.Duration,
+	maxSize int,
+	fetch func(ctx context.Context, tenantID string, keys []string) (map[string]Account, error),
+) *DataLoader {
+	return &DataLoader{
+		batchTimeout: timeout,
+		maxBatchSize: maxSize,
+		fetchFunc:    fetch,
+		batches:      make(map[string][]batchRequest),
+		timers:       make(map[string]*time.Timer),
+	}
+}
+
+func (l *DataLoader) Load(ctx context.Context, id string) (Account, error) {
+	viewer, ok := ViewerFromContext(ctx)
+	if !ok || viewer.TenantID == "" {
+		return Account{}, errors.New("unauthorized: missing tenant")
+	}
+	tenantID := viewer.TenantID
+
+	resCh := make(chan BatchResult, 1)
+
+	l.mu.Lock()
+	l.batches[tenantID] = append(l.batches[tenantID], batchRequest{key: id, res: resCh})
+	batchLen := len(l.batches[tenantID])
+
+	if batchLen == 1 {
+		l.timers[tenantID] = time.AfterFunc(l.batchTimeout, func() {
+			l.flush(context.WithoutCancel(ctx), tenantID)
+		})
+	} else if batchLen >= l.maxBatchSize {
+		if t := l.timers[tenantID]; t != nil {
+			t.Stop()
+		}
+		go l.flush(context.WithoutCancel(ctx), tenantID)
+	}
+	l.mu.Unlock()
+
+	select {
+	case <-ctx.Done():
+		return Account{}, ctx.Err()
+	case res := <-resCh:
+		return res.Account, res.Err
+	}
+}
+
+func (l *DataLoader) flush(ctx context.Context, tenantID string) {
+	l.mu.Lock()
+	reqs := l.batches[tenantID]
+	delete(l.batches, tenantID)
+	delete(l.timers, tenantID)
+	l.mu.Unlock()
+
+	if len(reqs) == 0 {
+		return
+	}
+
+	seen := make(map[string]bool, len(reqs))
+	uniqueKeys := make([]string, 0, len(reqs))
+	for _, req := range reqs {
+		if !seen[req.key] {
+			seen[req.key] = true
+			uniqueKeys = append(uniqueKeys, req.key)
+		}
+	}
+
+	results, err := l.fetchFunc(ctx, tenantID, uniqueKeys)
+
+	for _, req := range reqs {
+		if err != nil {
+			req.res <- BatchResult{Err: err}
+			continue
+		}
+		acc, ok := results[req.key]
+		if !ok {
+			req.res <- BatchResult{Err: errors.New("account not found")}
+		} else {
+			req.res <- BatchResult{Account: acc}
+		}
+	}
+}
+
+// ── checks: do not edit. Run to verify your fix. ──
+func main() {
+	allOK := true
+
+	// Mock DB
+	mockDB := map[string]Account{
+		"acc_1": {ID: "acc_1", TenantID: "tenant_alpha", Name: "Alpha Reserve", Balance: 500000},
+		"acc_2": {ID: "acc_2", TenantID: "tenant_alpha", Name: "Alpha Operating", Balance: 120000},
+		"acc_3": {ID: "acc_3", TenantID: "tenant_beta", Name: "Beta Stash", Balance: 990000},
+	}
+
+	batchCount := 0
+	keysQueriedCount := 0
+	var dbMu sync.Mutex
+
+	mockBatchFetcher := func(ctx context.Context, tenantID string, keys []string) (map[string]Account, error) {
+		dbMu.Lock()
+		batchCount++
+		keysQueriedCount += len(keys)
+		dbMu.Unlock()
+
+		res := make(map[string]Account)
+		for _, k := range keys {
+			if acc, exists := mockDB[k]; exists {
+				// Strict tenant security check
+				if tenantID == "" || acc.TenantID == tenantID {
+					res[k] = acc
+				}
+			}
+		}
+		return res, nil
+	}
+
+	loader := NewDataLoader(20*time.Millisecond, 50, mockBatchFetcher)
+
+	// Test 1: Batching & Key Deduplication under concurrency
+	ctxAlpha := WithViewer(context.Background(), Viewer{TenantID: "tenant_alpha", UserID: "usr_1", Role: "admin"})
+	var wg sync.WaitGroup
+
+	reqKeys := []string{"acc_1", "acc_1", "acc_2", "acc_1", "acc_2"}
+	results := make([]Account, len(reqKeys))
+	errs := make([]error, len(reqKeys))
+
+	for i, k := range reqKeys {
+		wg.Add(1)
+		go func(idx int, key string) {
+			defer wg.Done()
+			acc, err := loader.Load(ctxAlpha, key)
+			results[idx] = acc
+			errs[idx] = err
+		}(i, k)
+	}
+
+	wg.Wait()
+
+	dbMu.Lock()
+	actualBatches := batchCount
+	actualKeys := keysQueriedCount
+	dbMu.Unlock()
+
+	if actualBatches != 1 {
+		fmt.Printf("FAIL: Expected exactly 1 batched DB query, got %d\n", actualBatches)
+		allOK = false
+	} else {
+		fmt.Println("PASS: Successfully batched 5 concurrent requests into 1 DB query")
+	}
+
+	if actualKeys != 2 {
+		fmt.Printf("FAIL: Expected 2 deduplicated keys in batch query ('acc_1', 'acc_2'), got %d\n", actualKeys)
+		allOK = false
+	} else {
+		fmt.Println("PASS: Key deduplication verified (5 requests collapsed to 2 keys)")
+	}
+
+	// Test 2: Cross-tenant isolation
+	ctxBeta := WithViewer(context.Background(), Viewer{TenantID: "tenant_beta", UserID: "usr_2", Role: "member"})
+	acc, err := loader.Load(ctxBeta, "acc_1")
+	if err == nil && acc.ID == "acc_1" {
+		fmt.Println("FAIL: Cross-tenant leak! Tenant Beta read Tenant Alpha's account")
+		allOK = false
+	} else {
+		fmt.Println("PASS: Cross-tenant isolation verified (access to foreign tenant account denied)")
+	}
+
+	if allOK {
+		fmt.Println("ALL CHECKS PASS")
+	}
+}
