@@ -184,7 +184,7 @@ func verifyNativeTrack(ctx context.Context, t *Track, exercises []*Exercise, sta
 						return
 					}
 					if !refsOnly {
-						res, err := runExerciseTests(ctx, w.moduleDir(e), "./...", e.Race, nil)
+						res, err := runExerciseTests(ctx, w.moduleDir(e), "./...", e.Race, true, nil)
 						if err != nil {
 							probs = append(probs, fmt.Sprintf("%s starter error: %v", e.ID(), err))
 						} else if len(res.Build) > 0 {
@@ -203,7 +203,7 @@ func verifyNativeTrack(ctx context.Context, t *Track, exercises []*Exercise, sta
 						return
 					}
 					if !startersOnly {
-						res, err := runExerciseTests(ctx, w.moduleDir(e), "./...", true, nil)
+						res, err := runExerciseTests(ctx, w.moduleDir(e), "./...", true, true, nil)
 						if err != nil {
 							probs = append(probs, fmt.Sprintf("%s reference error: %v", e.ID(), err))
 						} else if !res.passed() {
@@ -252,7 +252,7 @@ func verifyNativeTrack(ctx context.Context, t *Track, exercises []*Exercise, sta
 			}
 			target := "./" + ex.Slug
 			if !refsOnly {
-				res, err := runExerciseTests(ctx, ew.moduleDir(ex), target, ex.Race, nil)
+				res, err := runExerciseTests(ctx, ew.moduleDir(ex), target, ex.Race, true, nil)
 				if err != nil {
 					probs = append(probs, fmt.Sprintf("%s starter error: %v", ex.ID(), err))
 				} else if len(res.Build) > 0 {
@@ -269,7 +269,7 @@ func verifyNativeTrack(ctx context.Context, t *Track, exercises []*Exercise, sta
 				if _, _, err := ew.solve(ex); err != nil {
 					probs = append(probs, fmt.Sprintf("%s solve: %v", ex.ID(), err))
 				} else {
-					res, err := runExerciseTests(ctx, ew.moduleDir(ex), target, true, nil)
+					res, err := runExerciseTests(ctx, ew.moduleDir(ex), target, true, true, nil)
 					if err != nil {
 						probs = append(probs, fmt.Sprintf("%s reference error: %v", ex.ID(), err))
 					} else if !res.passed() {

@@ -146,7 +146,7 @@ func unifiedDiff(got, want string) []string {
 	return out
 }
 
-// formatDiffStat renders a tdl-style colored git diff --stat block.
+// formatDiffStat renders a colored git diff --stat block.
 func formatDiffStat(stats []FileStat, p palette) string {
 	var shown []FileStat
 	maxPath := 0

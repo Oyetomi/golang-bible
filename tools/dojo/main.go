@@ -16,6 +16,7 @@ import (
 	"os/signal"
 	"path/filepath"
 	"runtime"
+	"strings"
 )
 
 // sourceBook is the book that this dojo was built from: its code is in
@@ -41,18 +42,23 @@ Usage:
   dojo tracks                    show every track with progress bars
   dojo list [track]              list exercises inside a track
   dojo progress                  overall progress dashboard
+  dojo run -v                    the same, with every failing case and every check
+  dojo watch                     run the checks by themselves whenever you save
+  dojo lesson                    open the lesson in your browser
+  dojo pair [assistant]          work with Claude Code, Codex, Antigravity or Gemini CLI: it asks, you decide
+  dojo pair --files              only write the brief, for the assistant in your editor
   dojo hint                      reveal the next hint
   dojo diff                      diff your code against the reference (or starter)
   dojo solution                  sync the reference solution (backs up yours first)
   dojo reset                     restore current exercise to starter
   dojo next                      advance to the next exercise
-  dojo open                      open the editable .go file in your editor
+  dojo open                      open the exercise in your editor
   dojo doctor                    verify Go, -race, Postgres, and workspace setup
   dojo verify [track...]         verify starters fail and reference solutions pass
 
 In-session keys (single keypress, no need to type commands):
-  ENTER run checks (or next exercise after SUCCESS) · o open · h hint · b brief
-  d diff · s sync reference · x reset · r re-run · p path · t switch track · ? help · q quit
+  ENTER run checks (or next exercise after SUCCESS) · w watch · l lesson · o editor · h hint · a pair with your AI · b brief
+  v every detail · d diff · s sync reference · x reset · r re-run · p path · t switch track · ? help · q quit
 
 Quick starts:
   dojo start disputes            the big Domain-Driven Go & Event-Driven project
@@ -63,7 +69,9 @@ Environment:
   DOJO_BIBLE   path to golang-bible repo (auto-detected)
   DOJO_WORK    editable workspace dir (default ~/Desktop/go-dojo-workspace,
                or ~/go-dojo-workspace without a Desktop folder)
-  DOJO_EDITOR  editor command for 'o' / 'dojo open' (default $VISUAL / $EDITOR)
+  DOJO_AGENT   command that starts another assistant; its first message is added at the end
+  DOJO_EDITOR  editor command for 'o' / 'dojo open' (default $VISUAL, $EDITOR, then Zed or VS Code)
+  DOJO_SITE    address of the book in your browser (default: looks on this computer)
 `
 
 var errNotPassing = errors.New("checks did not pass")
@@ -72,6 +80,9 @@ type App struct {
 	catalog     *Catalog
 	work        Workspace
 	state       *State
+	verbose     bool   // print every failing case and every check
+	watching    bool   // run the checks on every save
+	siteURL     string // where the book runs, once it was looked up
 	inFile      *os.File
 	inBuf       *bufio.Reader
 	out         io.Writer
@@ -143,6 +154,9 @@ func execute(ctx context.Context, args []string, in *os.File, out *os.File) erro
 }
 
 func (a *App) dispatch(ctx context.Context, cmd string, args []string) error {
+	if err := refuseInPair(cmd); err != nil {
+		return err
+	}
 	switch cmd {
 	case "tracks", "progress":
 		return a.listTracks("")
@@ -182,7 +196,21 @@ func (a *App) dispatch(ctx context.Context, cmd string, args []string) error {
 	}
 	switch cmd {
 	case "run", "test", "check":
+		a.verbose = len(args) > 0 && args[0] == "-v"
 		return a.interactiveLoop(ctx, e, true)
+	case "watch":
+		a.watching = true
+		a.printReady(e, nil, "")
+		return a.interactiveLoop(ctx, e, false)
+	case "lesson", "book":
+		a.openLesson(e)
+		return nil
+	case "pair", "ai":
+		solved, err := a.pair(ctx, e, strings.Join(args, " "))
+		if err != nil || !a.interactive {
+			return err
+		}
+		return a.loop(ctx, e, solved)
 	case "hint":
 		return a.showHint(e)
 	case "diff":
@@ -278,6 +306,11 @@ func (a *App) openExercise(e *Exercise, catchUp bool) error {
 	a.state.Current = e.ID()
 	if err := a.work.saveState(a.state); err != nil {
 		return err
+	}
+	if a.state.Pairing {
+		if err := a.writePairFiles(e); err != nil {
+			return err
+		}
 	}
 	a.printReady(e, stats, backup)
 	return nil

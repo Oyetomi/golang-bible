@@ -50,10 +50,10 @@
 
 ## Practise with dojo
 
-The book explains, and **dojo** lets you try it. It runs in your terminal, gives you a small Go program with a gap or a mistake in it, and checks your fix. You write the code in your own editor, and nothing leaves your computer.
+The book explains, and **dojo** lets you try it. It runs in your terminal, gives you a small Go program with a gap or a mistake in it, and checks your fix. You write the code in your own editor, and nothing leaves your computer unless you ask an AI assistant to join you.
 
 <p align="center">
-  <img src=".github/assets/dojo-terminal.png" width="760" alt="A dojo session: the task, the file to edit, and two failed checks that show what the function returned and what was expected">
+  <img src=".github/assets/dojo-session.png" width="760" alt="A dojo session: the task, the file to edit, and two failed checks that show what the function returned and what was expected">
 </p>
 
 ### Start
@@ -79,8 +79,8 @@ dojo auto
 
 1. dojo copies an exercise into its workspace, shows the task and names the file to edit. The workspace is `go-dojo-workspace`, on your Desktop or in your home folder.
 2. Change the file in your editor and save it.
-3. Press <kbd>Enter</kbd>. Each ✗ line shows what your code returned and what was expected.
-4. If you're stuck, press <kbd>h</kbd> for a hint, <kbd>d</kbd> to compare your code with the solution, or <kbd>s</kbd> to put the solution in place. Your own version is saved first.
+3. Press <kbd>Enter</kbd>, or <kbd>w</kbd> once to run the checks on every save. Each ✗ line shows what your code returned and what was expected.
+4. If you're stuck, press <kbd>h</kbd> for a hint, <kbd>a</kbd> to work on it with an AI assistant, <kbd>d</kbd> to compare your code with the solution, or <kbd>s</kbd> to put the solution in place. Your own version is saved first.
 5. When every check passes, <kbd>Enter</kbd> takes you to the next exercise. You can quit at any time, and `dojo` carries on where you stopped.
 
 | Command | What it does |
@@ -91,7 +91,43 @@ dojo auto
 | `dojo tracks` | Lists every track with your progress |
 | `dojo start disputes` | Starts a track, or goes to one exercise by its name |
 | `dojo hint`, `diff`, `solution`, `reset` | Help with the current exercise |
+| `dojo watch` | Runs the checks whenever you save |
+| `dojo lesson`, `open` | Opens the chapter in your browser, or the exercise in your editor |
+| `dojo pair` | Works on it with your AI assistant |
+| `dojo run -v` | Runs the checks and shows every failing case |
 | `dojo help` | Shows everything else |
+
+### Set up your screen
+
+You need three things next to each other, and dojo connects them:
+
+| Where | What it's for |
+| :--- | :--- |
+| Your browser | The chapter: why it works that way |
+| Your editor, such as Zed or VS Code | The one file that you change |
+| dojo, in the editor's terminal | The task and the checks |
+
+1. In a terminal, start the book and leave it running: `pnpm build && pnpm start`.
+2. In a second terminal, run `dojo auto` and press <kbd>o</kbd>. Your editor opens with the exercise. In Zed, it opens the whole workspace, so you can jump to definitions.
+3. Open the terminal inside the editor and run `dojo watch`. You can close the second terminal now.
+4. Press <kbd>l</kbd> to read the lesson in your browser. Then change the file and save it. The checks run by themselves, and you never leave the editor.
+
+If port 3000 is taken, start the book with `pnpm start -p 3001`. dojo looks for it on ports 3000 to 3005.
+
+### Work with an AI, and still learn it
+
+<p align="center">
+  <img src=".github/assets/dojo-pair.png" width="760" alt="Part of a real session: the assistant asks what the exercise needs, then shows two ways to lock a store with their costs and asks which one to use">
+</p>
+
+Press <kbd>a</kbd>, or run `dojo pair`, to bring in the assistant you already use: Claude Code, Codex, Antigravity or Gemini CLI. dojo gives it the exercise, the chapter and one job: to be your pair and not to solve it for you.
+
+- It asks what the exercise needs, in your own words, before any code.
+- For each decision it shows two ways that could both work and what each one costs. Then it waits for your choice and your reason.
+- It writes only what you decided, and it runs the same checks as you.
+- It's told to leave the solutions alone, and dojo refuses its commands for them.
+
+For an assistant inside your editor, run `dojo pair --files`. dojo then writes the task into an `AGENTS.md` in the exercise's folder and keeps it up to date. For another assistant in the terminal, put its command in `DOJO_AGENT`. The assistant sends the exercise and your code to the company behind it.
 
 ### What you can train
 
