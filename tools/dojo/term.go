@@ -63,6 +63,10 @@ const (
 	keyTracks
 	keyPath
 	keyHelp
+	keyPair
+	keyVerbose
+	keyWatch
+	keyLesson
 )
 
 // readKey reads a single keypress without requiring ENTER on a real TTY.
@@ -94,8 +98,13 @@ func readKey(in *os.File, reader *bufio.Reader, raw bool) (keyEvent, string, err
 	}
 	defer restore()
 
-	var buf [3]byte
-	n, err := in.Read(buf[:1])
+	return readRawKey(in)
+}
+
+// readRawKey waits for one key on a terminal that is already in raw mode.
+func readRawKey(in *os.File) (keyEvent, string, error) {
+	var buf [1]byte
+	n, err := in.Read(buf[:])
 	if err != nil || n == 0 {
 		return keyQuit, "", io.EOF
 	}
@@ -132,6 +141,14 @@ func mapTokenToKey(tok string) keyEvent {
 		return keyBrief
 	case "o", "open":
 		return keyOpen
+	case "a", "ai", "pair":
+		return keyPair
+	case "v", "verbose":
+		return keyVerbose
+	case "w", "watch":
+		return keyWatch
+	case "l", "lesson", "book":
+		return keyLesson
 	case "n", "next":
 		return keyNext
 	case "t", "tracks":

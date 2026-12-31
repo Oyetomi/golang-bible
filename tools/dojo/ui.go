@@ -10,7 +10,6 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
-	"runtime"
 	"slices"
 	"strconv"
 	"strings"
@@ -18,9 +17,8 @@ import (
 )
 
 const (
-	defaultSite = "http://localhost:3000"
-	minGoVer    = "go1.27"
-	wrapWidth   = 84
+	minGoVer  = "go1.27"
+	wrapWidth = 84
 )
 
 func (a *App) printf(format string, args ...any) {
@@ -90,7 +88,7 @@ func (a *App) printReady(e *Exercise, stats []FileStat, backup string) {
 		a.printf("  %s  %s\n", a.p.dim("Edit  "), a.p.bold(a.relPath(full)))
 	}
 	if e.Lesson != "" {
-		a.printf("  %s  %s%s\n", a.p.dim("Lesson"), a.p.cyan(defaultSite), a.p.cyan(e.Lesson))
+		a.printf("  %s  %s\n", a.p.dim("Lesson"), a.p.cyan(a.site()+e.Lesson))
 	}
 	if e.Race {
 		a.printf("  %s  %s\n", a.p.dim("Checks"), a.p.dim("race detector enabled (-race)"))
@@ -98,8 +96,9 @@ func (a *App) printReady(e *Exercise, stats []FileStat, backup string) {
 	a.printf("\n%s\n", a.p.green("Exercise ready."))
 }
 
-// runCheck executes the exercise checks with live streaming output and tdl-style framing.
-func (a *App) runCheck(ctx context.Context, e *Exercise) (bool, error) {
+// runCheck runs the checks of an exercise and prints each result as it comes in.
+// With fresh, unchanged packages run again as well.
+func (a *App) runCheck(ctx context.Context, e *Exercise, fresh bool) (bool, error) {
 	if !exists(a.work.dir(e)) {
 		if _, _, err := a.work.prepare(e); err != nil {
 			return false, err
@@ -121,7 +120,24 @@ func (a *App) runCheck(ctx context.Context, e *Exercise) (bool, error) {
 	}
 	sp := startSpinner(ctx, a.out, a.interactive && a.p.color, a.p, spinLabel)
 
+	own, err := ownTests(e)
+	if err != nil {
+		return false, err
+	}
+	var ownHeld, ownTotal, earlierHeld, hidden int
 	onRule := func(r Rule) {
+		mine := len(own) == 0 || own[r.Test]
+		if mine {
+			ownTotal++
+			if r.OK {
+				ownHeld++
+			}
+		} else if r.OK {
+			earlierHeld++
+			if !a.verbose {
+				return
+			}
+		}
 		if r.OK {
 			dur := ""
 			if r.Elapsed >= 0.01 {
@@ -130,9 +146,21 @@ func (a *App) runCheck(ctx context.Context, e *Exercise) (bool, error) {
 			sp.Printf(" %s %s%s\n", a.p.green("✓"), r.Name, dur)
 			return
 		}
-		sp.Printf(" %s %s\n", a.p.red("✗"), r.Name)
-		for _, d := range r.Details {
-			sp.Printf("     %s\n", a.p.dim(d))
+		from := ""
+		if !mine {
+			from = a.p.dim(" (from an earlier step)")
+		}
+		sp.Printf(" %s %s%s\n", a.p.red("✗"), r.Name, from)
+		details, more := r.Details, 0
+		if !a.verbose {
+			details, more = firstCase(r.Details)
+		}
+		for _, d := range details {
+			sp.Printf("     %s\n", d)
+		}
+		if more > 0 {
+			hidden += more
+			sp.Printf("     %s\n", a.p.dim(fmt.Sprintf("+%d more", more)))
 		}
 	}
 
@@ -144,7 +172,7 @@ func (a *App) runCheck(ctx context.Context, e *Exercise) (bool, error) {
 		if e.Track.Kind == kindExercises {
 			target = "./" + e.Slug
 		}
-		res, err = runExerciseTests(ctx, a.work.moduleDir(e), target, e.Race, onRule)
+		res, err = runExerciseTests(ctx, a.work.moduleDir(e), target, e.Race, fresh, onRule)
 	}
 	sp.Stop()
 	if err != nil {
@@ -161,6 +189,9 @@ func (a *App) runCheck(ctx context.Context, e *Exercise) (bool, error) {
 		return false, nil
 	}
 
+	if earlierHeld > 0 && !a.verbose {
+		a.printf(" %s %s\n", a.p.green("✓"), a.p.dim(fmt.Sprintf("%d checks from earlier steps still hold", earlierHeld)))
+	}
 	if len(res.ExtraLog) > 0 {
 		for _, line := range res.ExtraLog[:min(len(res.ExtraLog), 4)] {
 			a.printf(" %s\n", a.p.dim(line))
@@ -173,11 +204,14 @@ func (a *App) runCheck(ctx context.Context, e *Exercise) (bool, error) {
 	if !res.passed() {
 		a.printf("%s  %s  %s\n",
 			a.p.red("NOT YET"),
-			fmt.Sprintf("%d of %d checks passed", res.held(), len(res.Rules)),
+			fmt.Sprintf("%d of %d checks passed", ownHeld, ownTotal),
 			a.p.dim("("+elapsedStr+")"),
 		)
 		if res.Panicked {
 			a.printf("%s\n", a.p.dim("Your code panicked before later rules could run."))
+		}
+		if os.Getenv(pairEnv) == "" {
+			a.printStuck(e, hidden)
 		}
 		return false, nil
 	}
@@ -214,12 +248,28 @@ func (a *App) runCheck(ctx context.Context, e *Exercise) (bool, error) {
 	return true, nil
 }
 
-// interactiveLoop runs the tdl-style single-keypress session for the active exercise.
+// printStuck says what helps, right where the reader needs it.
+func (a *App) printStuck(e *Exercise, hidden int) {
+	var help []string
+	if hidden > 0 {
+		help = append(help, "v shows every failing case")
+	}
+	if len(e.Hints) > 0 {
+		help = append(help, fmt.Sprintf("h gives hint %d of %d", min(a.state.Hints[e.ID()]+1, len(e.Hints)), len(e.Hints)))
+	}
+	help = append(help, "a talks it through with your AI")
+	a.printf("\n%s\n", a.p.dim("Stuck? "+strings.Join(help, " · ")))
+	if e.Lesson != "" {
+		a.printf("%s %s\n", a.p.dim("The idea behind it:"), a.p.cyan(a.site()+e.Lesson))
+	}
+}
+
+// interactiveLoop is the session for one exercise: a single key for each action.
 func (a *App) interactiveLoop(ctx context.Context, e *Exercise, runImmediately bool) error {
 	passed := false
 	if runImmediately {
 		var err error
-		passed, err = a.runCheck(ctx, e)
+		passed, err = a.runCheck(ctx, e, false)
 		if err != nil {
 			return err
 		}
@@ -230,7 +280,10 @@ func (a *App) interactiveLoop(ctx context.Context, e *Exercise, runImmediately b
 			return nil
 		}
 	}
+	return a.loop(ctx, e, passed)
+}
 
+func (a *App) loop(ctx context.Context, e *Exercise, passed bool) error {
 	for {
 		if passed {
 			opts := []string{
@@ -241,21 +294,26 @@ func (a *App) interactiveLoop(ctx context.Context, e *Exercise, runImmediately b
 			}
 			opts = append(opts, a.p.bold("r")+" re-run", a.p.bold("t")+" tracks", a.p.bold("?")+" help", a.p.bold("q")+" quit")
 			a.printf("\n%s ", a.p.dim("Press ")+strings.Join(opts, a.p.dim(" · ")))
-		} else {
+		} else if !a.watching || !a.interactive {
 			opts := []string{
 				a.p.bold("ENTER") + " run solution",
+				a.p.bold("w") + " watch",
+				a.p.bold("l") + " lesson",
+				a.p.bold("o") + " editor",
 				a.p.bold("h") + " hint",
-				a.p.bold("b") + " brief",
-				a.p.bold("o") + " open",
+				a.p.bold("a") + " AI pair",
 			}
-			if e.hasReference() {
-				opts = append(opts, a.p.bold("d")+" diff", a.p.bold("s")+" sync")
-			}
-			opts = append(opts, a.p.bold("x")+" reset", a.p.bold("t")+" tracks", a.p.bold("?")+" help", a.p.bold("q")+" quit")
+			opts = append(opts, a.p.bold("?")+" all keys", a.p.bold("q")+" quit")
 			a.printf("\n%s ", a.p.dim("Press ")+strings.Join(opts, a.p.dim(" · ")))
 		}
 
-		key, _, err := readKey(a.inFile, a.inBuf, a.interactive)
+		var key keyEvent
+		var err error
+		if a.watching && a.interactive && !passed {
+			key, passed, err = a.watch(ctx, e)
+		} else {
+			key, _, err = readKey(a.inFile, a.inBuf, a.interactive)
+		}
 		a.printf("\n")
 		if err != nil {
 			if errors.Is(err, io.EOF) {
@@ -286,14 +344,35 @@ func (a *App) interactiveLoop(ctx context.Context, e *Exercise, runImmediately b
 				passed = false
 				continue
 			}
-			passed, err = a.runCheck(ctx, e)
+			passed, err = a.runCheck(ctx, e, false)
 			if err != nil {
 				return err
 			}
 		case keyRerun:
-			passed, err = a.runCheck(ctx, e)
+			passed, err = a.runCheck(ctx, e, true)
 			if err != nil {
 				return err
+			}
+		case keyWatch:
+			a.watching = !a.watching
+			if !a.watching {
+				a.printf("%s\n", a.p.dim("Checks run when you press ENTER again."))
+			}
+		case keyLesson:
+			a.openLesson(e)
+		case keyVerbose:
+			a.verbose = true
+			passed, err = a.runCheck(ctx, e, false)
+			a.verbose = false
+			if err != nil {
+				return err
+			}
+		case keyPair:
+			if passed, err = a.pair(ctx, e, ""); err != nil {
+				a.printf("%s\n", a.p.yellow(err.Error()))
+			}
+			if ctx.Err() != nil {
+				return nil
 			}
 		case keyHint:
 			if err := a.showHint(e); err != nil {
@@ -352,13 +431,17 @@ func (a *App) printShortcutCheatSheet() {
 	a.printf("\n%s  %s\n%s\n", a.p.brightCyan("GO DOJO"), a.p.bold("In-Session Shortcuts"), a.p.longRule())
 	rows := [][2]string{
 		{"ENTER", "Run your checks (or advance to the next step after SUCCESS)"},
-		{"o", "Open the current editable .go file in your editor"},
+		{"w", "Watch: run the checks by themselves whenever you save"},
+		{"l", "Open the lesson in your browser"},
+		{"o", "Open the exercise in your editor"},
 		{"h", "Reveal the next progressive hint"},
+		{"a", "Work on it with your own AI assistant: it asks, and you decide"},
+		{"v", "Run the checks and show every failing case"},
 		{"b", "Re-print the exercise brief, example, and file path"},
 		{"d", "Diff your code against the reference solution (or starter)"},
 		{"s", "Sync the reference solution into your file (backs up yours first)"},
 		{"x", "Reset the exercise back to starter (backs up yours first)"},
-		{"r", "Re-run checks right now"},
+		{"r", "Run every check again, also for code that didn't change"},
 		{"p", "Show your 5-stage Guided Path progress"},
 		{"t", "Switch to another track"},
 		{"q", "Quit cleanly (progress is saved automatically)"},
@@ -567,29 +650,6 @@ func (a *App) resetExercise(e *Exercise) error {
 	}
 	a.printf("\n")
 	return nil
-}
-
-func (a *App) openInEditor(e *Exercise) {
-	if len(e.Edit) == 0 {
-		return
-	}
-	target := filepath.Join(a.work.dir(e), filepath.FromSlash(e.Edit[0]))
-	editor := cmp.Or(os.Getenv("DOJO_EDITOR"), os.Getenv("VISUAL"), os.Getenv("EDITOR"))
-	if editor != "" {
-		parts := strings.Fields(editor)
-		cmd := exec.Command(parts[0], append(parts[1:], target)...)
-		if err := cmd.Start(); err == nil {
-			a.printf("Opened %s in %s\n", a.p.bold(a.relPath(target)), editor)
-			return
-		}
-	}
-	if runtime.GOOS == "darwin" {
-		if err := exec.Command("open", "-t", target).Start(); err == nil {
-			a.printf("Opened %s\n", a.p.bold(a.relPath(target)))
-			return
-		}
-	}
-	a.printf("Open in your editor: %s\n", a.p.bold(target))
 }
 
 func (a *App) listTracks(filterTrack string) error {

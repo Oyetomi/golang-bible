@@ -115,7 +115,7 @@ func TestDisputesLifecycleAndCatchUp(t *testing.T) {
 		t.Fatalf("expected Exercise ready output, got:\n%s", out.String())
 	}
 
-	passed, err := app.runCheck(context.Background(), step1)
+	passed, err := app.runCheck(context.Background(), step1, false)
 	if err != nil {
 		t.Fatalf("runCheck starter: %v", err)
 	}
@@ -128,7 +128,7 @@ func TestDisputesLifecycleAndCatchUp(t *testing.T) {
 	if err := app.syncSolution(step1); err != nil {
 		t.Fatalf("syncSolution: %v", err)
 	}
-	passed, err = app.runCheck(context.Background(), step1)
+	passed, err = app.runCheck(context.Background(), step1, false)
 	if err != nil {
 		t.Fatalf("runCheck reference: %v", err)
 	}
@@ -182,7 +182,7 @@ func TestInterviewCoreLabRunAndFix(t *testing.T) {
 	}
 
 	// Starter must fail (negative amount + race).
-	passed, err := app.runCheck(context.Background(), ex)
+	passed, err := app.runCheck(context.Background(), ex, false)
 	if err != nil {
 		t.Fatalf("runCheck lab starter: %v", err)
 	}
@@ -222,7 +222,7 @@ func TestInterviewCoreLabRunAndFix(t *testing.T) {
 	}
 
 	out.Reset()
-	passed, err = app.runCheck(context.Background(), ex)
+	passed, err = app.runCheck(context.Background(), ex, false)
 	if err != nil {
 		t.Fatalf("runCheck lab fixed: %v", err)
 	}
@@ -324,7 +324,7 @@ func TestAppendix46StarterDiffAndSyncReference(t *testing.T) {
 	if err := app.openExercise(ex, false); err != nil {
 		t.Fatalf("openExercise: %v", err)
 	}
-	passed, err := app.runCheck(context.Background(), ex)
+	passed, err := app.runCheck(context.Background(), ex, false)
 	if err != nil {
 		t.Fatalf("runCheck starter: %v", err)
 	}
@@ -344,7 +344,7 @@ func TestAppendix46StarterDiffAndSyncReference(t *testing.T) {
 	if err := app.syncSolution(ex); err != nil {
 		t.Fatalf("syncSolution: %v", err)
 	}
-	passed, err = app.runCheck(context.Background(), ex)
+	passed, err = app.runCheck(context.Background(), ex, false)
 	if err != nil {
 		t.Fatalf("runCheck reference: %v", err)
 	}

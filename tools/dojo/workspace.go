@@ -20,6 +20,8 @@ type State struct {
 	Filled  map[string]bool      `json:"filled,omitempty"`
 	Hints   map[string]int       `json:"hints,omitempty"`
 	Flags   map[string]string    `json:"flags,omitempty"`
+	Pairing bool                 `json:"pairing,omitempty"` // keep the assistant's brief up to date
+	Agent   string               `json:"agent,omitempty"`   // the assistant used last
 }
 
 func (s *State) done(e *Exercise) bool    { return !s.Done[e.ID()].IsZero() }
@@ -92,7 +94,7 @@ func (w Workspace) saveState(st *State) error {
 	return writeFile(w.meta("state.json"), append(data, '\n'))
 }
 
-// prepare scaffolds an exercise into the workspace and returns tdl-style FileStats
+// prepare scaffolds an exercise into the workspace and returns FileStats
 // for all newly created/updated editable files plus any backup path if user code was replaced.
 func (w Workspace) prepare(e *Exercise) (stats []FileStat, backupPath string, err error) {
 	if e.Track.Kind == kindLab {
@@ -160,7 +162,7 @@ func (w Workspace) prepare(e *Exercise) (stats []FileStat, backupPath string, er
 		return nil, backupPath, err
 	}
 
-	// Compute tdl-style diff stats for user-facing files (exclude *_test.go and go.sum noise unless nothing else changed).
+	// Compute diff stats for user-facing files (exclude *_test.go and go.sum noise unless nothing else changed).
 	var touched []string
 	seen := map[string]bool{}
 	for k := range before {
@@ -455,7 +457,7 @@ func listFiles(dir string) ([]string, error) {
 		if d.IsDir() {
 			return nil
 		}
-		if d.Name() == ".DS_Store" {
+		if d.Name() == ".DS_Store" || slices.Contains(pairFiles, d.Name()) {
 			return nil
 		}
 		rel, err := filepath.Rel(dir, path)

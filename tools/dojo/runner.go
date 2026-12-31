@@ -19,6 +19,7 @@ import (
 // Rule is one plain-English check row displayed with ✓ or ✗.
 type Rule struct {
 	Name    string
+	Test    string // the Go test behind it, without subtests; empty in a lab
 	OK      bool
 	Elapsed float64
 	Details []string
@@ -28,7 +29,7 @@ type Rule struct {
 type CheckResult struct {
 	Rules    []Rule
 	Build    []string
-	ExtraLog []string // notable runtime output lines (like tdl's document UUID line)
+	ExtraLog []string // notable runtime output lines
 	Panicked bool
 	Raced    bool
 	Took     time.Duration
@@ -75,9 +76,13 @@ func runExerciseTests(
 	modDir string,
 	target string,
 	race bool,
+	fresh bool, // run every package again, even one whose code didn't change
 	onRule func(Rule),
 ) (*CheckResult, error) {
-	args := []string{"test", "-json", "-count=1", "-timeout=90s"}
+	args := []string{"test", "-json", "-timeout=90s"}
+	if fresh {
+		args = append(args, "-count=1")
+	}
 	if race {
 		args = append(args, "-race")
 	}
@@ -169,6 +174,7 @@ func runExerciseTests(
 			if ev.Action == "pass" && !ts.parent && onRule != nil {
 				rule := Rule{
 					Name:    humanTestName(ts.name, ts.group),
+					Test:    topTest(ts.name),
 					OK:      true,
 					Elapsed: ts.elapsed,
 				}
@@ -217,6 +223,7 @@ func runExerciseTests(
 			}
 			rule := Rule{
 				Name:    humanTestName(ts.name, ts.group),
+				Test:    topTest(ts.name),
 				OK:      ok,
 				Elapsed: ts.elapsed,
 				Details: details,
@@ -230,8 +237,14 @@ func runExerciseTests(
 	return res, nil
 }
 
-// runLabProgram executes `go run [-race] .` on a chapter <Lab> directory and parses
-// PASS/FAIL check lines + expect sentinel into the exact same live Rule checklist.
+// labLimit is how long the program of a lab may run. The slowest needs a few seconds.
+var labLimit = 30 * time.Second
+
+// runLabProgram builds a chapter <Lab> directory, runs it, and parses its
+// PASS/FAIL lines and the expected last line into the same Rule checklist.
+//
+// It doesn't use `go run`. Stopping that would leave the program itself running,
+// and dojo would wait for it forever.
 func runLabProgram(
 	ctx context.Context,
 	labDir string,
@@ -239,29 +252,51 @@ func runLabProgram(
 	race bool,
 	onRule func(Rule),
 ) (*CheckResult, error) {
-	ctx, cancel := context.WithTimeout(ctx, 45*time.Second)
-	defer cancel()
+	binDir, err := os.MkdirTemp("", "dojo-lab-")
+	if err != nil {
+		return nil, err
+	}
+	defer os.RemoveAll(binDir)
+	bin := filepath.Join(binDir, "lab.exe") // the name that works on every system
 
-	args := []string{"run"}
+	args := []string{"build", "-o", bin}
 	if race {
 		args = append(args, "-race")
 	}
-	args = append(args, ".")
-
-	cmd := exec.CommandContext(ctx, "go", args...)
-	cmd.Dir = labDir
-	cmd.Env = append(os.Environ(), "GOWORK=off")
-
 	started := time.Now()
+	build := exec.CommandContext(ctx, "go", append(args, ".")...)
+	build.Dir = labDir
+	build.Env = append(os.Environ(), "GOWORK=off")
+	if out, err := build.CombinedOutput(); err != nil {
+		if ctx.Err() != nil {
+			return nil, ctx.Err()
+		}
+		res := &CheckResult{Took: time.Since(started)}
+		for _, line := range strings.Split(strings.TrimRight(string(out), "\n"), "\n") {
+			if !strings.HasPrefix(line, "#") && strings.TrimSpace(line) != "" {
+				res.Build = append(res.Build, line)
+			}
+		}
+		if len(res.Build) == 0 {
+			return nil, fmt.Errorf("could not build the lab: %w", err)
+		}
+		return res, nil
+	}
+
+	runCtx, cancel := context.WithTimeout(ctx, labLimit)
+	defer cancel()
+	cmd := exec.CommandContext(runCtx, bin)
+	cmd.Dir = labDir
+	cmd.WaitDelay = 2 * time.Second // for programs that the lab itself started
 	var stdout, stderr bytes.Buffer
 	cmd.Stdout = &stdout
 	cmd.Stderr = &stderr
-	err := cmd.Run()
+	err = cmd.Run()
 	took := time.Since(started)
-
 	if ctx.Err() != nil {
-		return nil, fmt.Errorf("lab timed out or canceled after %s", took.Round(10*time.Millisecond))
+		return nil, ctx.Err()
 	}
+	stuck := runCtx.Err() != nil
 
 	res := &CheckResult{Took: took}
 	outText := stdout.String()
@@ -272,19 +307,6 @@ func runLabProgram(
 	}
 	if strings.Contains(errText, "panic: ") || strings.Contains(errText, "fatal error:") || strings.Contains(errText, "runtime error:") {
 		res.Panicked = true
-	}
-
-	// Detect compile failure (go run writes compiler errors to stderr and leaves stdout empty).
-	if err != nil && strings.TrimSpace(outText) == "" && strings.TrimSpace(errText) != "" && !res.Raced && !res.Panicked {
-		for _, line := range strings.Split(strings.TrimRight(errText, "\n"), "\n") {
-			if strings.HasPrefix(line, "#") || strings.TrimSpace(line) == "" {
-				continue
-			}
-			res.Build = append(res.Build, line)
-		}
-		if len(res.Build) > 0 {
-			return res, nil
-		}
 	}
 
 	// Parse self-check lines from stdout into clean checklist rules.
@@ -314,6 +336,17 @@ func runLabProgram(
 			}
 		default:
 			res.ExtraLog = append(res.ExtraLog, line)
+		}
+	}
+
+	if stuck {
+		rule := Rule{Name: "The program comes to an end", OK: false, Details: []string{
+			fmt.Sprintf("it was still running after %s, so something in it waits forever", labLimit),
+			"look for a channel that nobody sends to or closes, a lock that stays locked, or a WaitGroup that never gets to zero",
+		}}
+		res.Rules = append(res.Rules, rule)
+		if onRule != nil {
+			onRule(rule)
 		}
 	}
 
@@ -438,9 +471,62 @@ func formatFailureDetails(lines []string, realDir string) ([]string, bool) {
 			line = strings.ReplaceAll(line, realDir+string(filepath.Separator), "")
 		}
 		out = append(out, line)
-		if len(out) >= 10 {
+		if len(out) >= 200 {
 			break
 		}
 	}
 	return out, panicked
+}
+
+func topTest(name string) string {
+	top, _, _ := strings.Cut(name, "/")
+	return top
+}
+
+var testFuncRe = regexp.MustCompile(`(?m)^func (Test\w+)\(`)
+
+// ownTests names the tests that a step brings along. The step's project also
+// runs the tests of every step before it.
+func ownTests(e *Exercise) (map[string]bool, error) {
+	own := map[string]bool{}
+	if e.Track.Kind != kindProject {
+		return own, nil
+	}
+	names, err := listFiles(e.testsDir())
+	if err != nil {
+		return nil, err
+	}
+	for _, name := range names {
+		data, err := os.ReadFile(filepath.Join(e.testsDir(), name))
+		if err != nil {
+			return nil, err
+		}
+		for _, m := range testFuncRe.FindAllSubmatch(data, -1) {
+			own[string(m[1])] = true
+		}
+	}
+	return own, nil
+}
+
+var testLineRe = regexp.MustCompile(`^\S+_test\.go:\d+: `)
+
+// firstCase keeps the first failing case of a rule and counts the others. It
+// also drops the name of the test file, which says nothing about the rule.
+func firstCase(details []string) (first []string, more int) {
+	for _, line := range details {
+		at := testLineRe.FindString(line)
+		if at != "" && len(first) > 0 {
+			more++
+			continue
+		}
+		if more == 0 {
+			first = append(first, strings.TrimPrefix(line, at))
+		}
+	}
+	const most = 6
+	if len(first) > most {
+		more += 1
+		first = first[:most]
+	}
+	return first, more
 }
