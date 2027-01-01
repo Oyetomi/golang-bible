@@ -45,7 +45,7 @@ versions() {
 }
 
 # ONLY="books price" takes just those.
-for name in ${ONLY:-life compiler map graph books price gap}; do
+for name in ${ONLY:-life compiler map graph books price gap pools}; do
   case $name in
     life | compiler | map) save "$name.txt" go run ./measure/show "$name" ;;
     graph)

@@ -33,6 +33,7 @@ own summary. The code and the drawings are ours. The chapter says that it gives 
 | 200 numbers missing with a sequence, 7,822 collisions with max(n) + 1, 0 and 0 with a locked row | gaps.txt. Eight programs, one failure in fifty. The collisions depend on the timing; the 200 and the zeros don't |
 | Documents in a second, and with 5 ms of other work | speed.txt |
 | Two fees of 19.35: 7.35, -3.68, 3.67 and 3.68 | worked out by hand: 38.70 * 0.19 = 7.353, 19.35 * 0.19 = 3.6765 |
+| Tax inside a price: one sixth at 20%, and rounding both parts misses 1,667 of 10,000 prices | The program in the chapter was run. HMRC VAT Notice 700, section 7.3.1 "VAT fractions" ("the same as one-sixth"), read 2027-01-01. Why 7% and 19% never miss: half a cent in both parts needs 200 x price = 107 or 119 x an odd number, and even is never odd |
 
 ## Not checked
 How auditors in any one country react to a missing number. How long documents have to be kept: it isn't in the chapter.
