@@ -7,6 +7,8 @@ import (
 	"time"
 
 	"github.com/jackc/pgx/v5"
+
+	"meridian/internal/disputes"
 )
 
 // A Recorded event has its place in the list, and says who caused it and when.
@@ -19,7 +21,7 @@ type Recorded struct {
 
 // Load rebuilds a dispute from its events. Its Version is 0 when nobody has opened
 // a dispute with this id.
-func (s *Store) Load(ctx context.Context, id ID) (Dispute, error) {
+func (s *Store) Load(ctx context.Context, id disputes.ID) (Dispute, error) {
 	d, err := s.snapshot(ctx, id)
 	if err != nil {
 		return Dispute{}, err
@@ -40,12 +42,12 @@ func (s *Store) Load(ctx context.Context, id ID) (Dispute, error) {
 }
 
 // History returns everything that has happened to a dispute.
-func (s *Store) History(ctx context.Context, id ID) ([]Recorded, error) {
+func (s *Store) History(ctx context.Context, id disputes.ID) ([]Recorded, error) {
 	return s.after(ctx, id, 0)
 }
 
 // after returns the events that come later than version.
-func (s *Store) after(ctx context.Context, id ID, version int) ([]Recorded, error) {
+func (s *Store) after(ctx context.Context, id disputes.ID, version int) ([]Recorded, error) {
 	rows, _ := s.pool.Query(ctx, `
 		SELECT version, at, who, name, form, data FROM dispute_events
 		WHERE dispute_id = $1 AND version > $2

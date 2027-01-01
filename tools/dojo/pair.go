@@ -131,14 +131,15 @@ func (a *App) lessonFile(e *Exercise) string {
 	return ""
 }
 
-// selfCommand is how the assistant starts dojo. The program that `go run` built
-// is gone when dojo ends, so it isn't a command to write down.
+// selfCommand is how the assistant starts dojo, as one line for a shell.
 func (a *App) selfCommand() string {
-	exe, err := os.Executable()
-	if err != nil || strings.Contains(exe, "go-build") || strings.HasSuffix(exe, ".test") {
-		return fmt.Sprintf("go run -C %q .", filepath.Join(a.catalog.BibleRoot, "tools", "dojo"))
+	words := a.selfArgs()
+	for i, word := range words {
+		if strings.ContainsAny(word, " /\\") {
+			words[i] = strconv.Quote(word)
+		}
 	}
-	return fmt.Sprintf("%q", exe)
+	return strings.Join(words, " ")
 }
 
 // writePairFiles puts the brief where assistants look for it. A file that the

@@ -16,7 +16,7 @@ var claims = map[string]string{
 func mail(news network.News) string {
 	switch n := news.(type) {
 	case network.Opened:
-		return fmt.Sprintf("a cardholder says that %s (%s %s)", claims[n.Reason], money(n.AmountCents), n.Currency)
+		return fmt.Sprintf("a cardholder says that %s (%s %s)", claims[n.Reason], money(n.Amount.Minor()), n.Amount.Currency())
 	case network.Confirmed:
 		return "your evidence has arrived"
 	case network.Decided:

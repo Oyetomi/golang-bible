@@ -57,24 +57,24 @@ func findSite(ports []string) string {
 	return cmp.Or(found...)
 }
 
-func (a *App) openLesson(e *Exercise) {
+// openLesson says whether the page could be opened.
+func (a *App) openLesson(e *Exercise) bool {
 	if os.Getenv("DOJO_SITE") == "" {
 		a.siteURL = findSite(sitePorts) // it may have been started a moment ago
 		if a.siteURL == "" {
-			a.printf("\n%s\n\n  cd %s\n  pnpm build && pnpm start -p %s\n\n%s\n",
+			a.printf("\n%s\n\n  dojo book\n\n%s\n",
 				a.p.bold("The book isn't running on this computer. Start it in a second terminal and leave it open:"),
-				a.relPath(a.catalog.BibleRoot),
-				freePort(sitePorts),
-				a.p.dim("It needs `pnpm install` once. Then press l again."))
-			return
+				a.p.dim("Then press l again."))
+			return false
 		}
 	}
 	url := a.site() + e.Lesson
 	if err := openURL(url); err != nil {
 		a.printf("Open in your browser: %s\n", a.p.cyan(url))
-		return
+		return true
 	}
 	a.printf("Opened %s\n", a.p.cyan(url))
+	return true
 }
 
 // freePort is the first port that no other program uses.
@@ -129,6 +129,11 @@ func (a *App) openInEditor(e *Exercise) {
 	target := filepath.Join(a.work.dir(e), filepath.FromSlash(e.Edit[0]))
 	cmd, folders := editorCommand()
 	if len(cmd) > 0 {
+		if usesZed() {
+			if err := a.writeZedTasks(); err != nil {
+				a.printf("%s\n", a.p.dim("Zed's task menu couldn't be written: "+err.Error()))
+			}
+		}
 		args := cmd[1:]
 		// In a terminal inside the editor, the folder is open already.
 		inside := os.Getenv("ZED_TERM") != "" || os.Getenv("TERM_PROGRAM") == "vscode"

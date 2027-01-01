@@ -14,6 +14,7 @@ type Stored struct {
 	ID            ID
 	MerchantID    MerchantID
 	PaymentID     PaymentID
+	CaseRef       string // empty when opened without a card network notice
 	AmountMinor   int64
 	Currency      string
 	Reason        string
@@ -46,6 +47,7 @@ func (d Dispute) Stored() Stored {
 		ID:            d.id,
 		MerchantID:    d.merchantID,
 		PaymentID:     d.paymentID,
+		CaseRef:       d.caseRef,
 		AmountMinor:   d.amount.Minor(),
 		Currency:      d.amount.Currency(),
 		Reason:        d.reason,
@@ -97,10 +99,13 @@ func Restore(s Stored) (Dispute, error) {
 		"its first round and its second one don't fit together")
 
 	status, known := statusNamed(s.Status)
-	answered := status == EvidenceSent || status == Won || status == Lost
-	over := status == Accepted || status == Won || status == Lost
+	// A withdrawn dispute is won without evidence, so Won allows empty evidence;
+	// EvidenceSent and Lost still require evidence, and the other three forbid it.
+	needsEvidence := status == EvidenceSent || status == Lost
+	forbidsEvidence := status == NeedsEvidence || status == Accepted || status == Expired
+	over := status == Accepted || status == Won || status == Lost || status == Expired
 	must(known, "this program doesn't know that status")
-	must(!known || answered == (s.Evidence != ""), "that status doesn't fit its evidence")
+	must(!known || (!needsEvidence || s.Evidence != "") && (!forbidsEvidence || s.Evidence == ""), "that status doesn't fit its evidence")
 	must(!known || over == !s.ClosedAt.IsZero(), "that status doesn't fit the time when it ended")
 	credits, trouble := restoreCredits(s.EarlyCredits, amount)
 	must(trouble == "", trouble)
@@ -111,6 +116,7 @@ func Restore(s Stored) (Dispute, error) {
 		id:            s.ID,
 		merchantID:    s.MerchantID,
 		paymentID:     s.PaymentID,
+		caseRef:       s.CaseRef,
 		amount:        amount,
 		reason:        s.Reason,
 		status:        status,

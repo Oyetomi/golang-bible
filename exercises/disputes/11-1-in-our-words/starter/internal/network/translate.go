@@ -24,15 +24,15 @@ func Read(raw []byte) (News, error) {
 	if n.St == "CHARGEBACK" {
 		thousandths, _ := strconv.ParseInt(n.TxnAmt, 10, 64)
 		lastDay, _ := when("rsp_by", "060102", n.RspBy)
+		amt, _ := NewAmount(thousandths/10, currencies[n.Ccy])
 		return Opened{
-			Ref:         ref,
-			MerchantID:  n.Acceptor,
-			PaymentID:   n.AcqRef,
-			AmountCents: thousandths / 10,
-			Currency:    currencies[n.Ccy],
-			Reason:      reasons[n.RsnCd],
-			At:          at,
-			AnswerBy:    lastDay.AddDate(0, 0, 1), // the day counts to its end
+			Ref:        ref,
+			MerchantID: MerchantID(n.Acceptor),
+			PaymentID:  PaymentID(n.AcqRef),
+			Amount:     amt,
+			Reason:     reasons[n.RsnCd],
+			At:         at,
+			AnswerBy:   lastDay.AddDate(0, 0, 1), // the day counts to its end
 		}, nil
 	}
 	return Decided{Ref: ref, Won: n.Decision == "ACQ", At: at}, nil

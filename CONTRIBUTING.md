@@ -10,9 +10,9 @@ Thank you for your interest in contributing to **The Go Bible**.
    git clone https://github.com/Oyetomi/golang-bible.git
    cd golang-bible
    pnpm install
-   pnpm dev
+   pnpm run dev
    ```
-3. Open `http://localhost:3000` in your browser.
+3. The book opens in your browser. The terminal shows the address.
 
 ## Quality Checks & Verification
 

@@ -44,12 +44,12 @@ SELECT o.data->>'reason' AS reason, count(*)
 FROM (
     SELECT DISTINCT ON (data->>'dispute_id') data->>'dispute_id' AS id, subject
     FROM events
-    WHERE subject IN ('event.disputes.dispute_won', 'event.disputes.second_round_opened')
+    WHERE ((subject = 'event.disputes.dispute_decided' AND (data->>'won')::bool) OR subject = 'event.disputes.second_round_opened')
       AND time >= $1 AND time < $2
     ORDER BY data->>'dispute_id', time DESC
 ) AS last
 JOIN events o ON o.data->>'dispute_id' = last.id
              AND o.subject = 'event.disputes.dispute_opened'
              AND o.time >= $1 - interval '120 days' AND o.time < $2
-WHERE last.subject = 'event.disputes.dispute_won'
+WHERE last.subject = 'event.disputes.dispute_decided'
 GROUP BY reason ORDER BY reason`

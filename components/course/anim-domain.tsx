@@ -1870,3 +1870,187 @@ export function TraceAnim({
     </Stage>
   );
 }
+
+/* ════════════════════════════════════════════════════════════════════
+   KilledAnim — one piece of work on its way through five places, while
+   the places die one after the other. What lies on a disk is still there
+   after a kill; what a program only had in its head is gone.
+   ════════════════════════════════════════════════════════════════════ */
+export type KillPlace = { id: string; label: string; sub: string };
+
+export type KillThing = {
+  id: string;
+  label: string;
+  sub?: string;
+  in: string;
+  /** wait: not finished yet. done: finished. twice: there once more than needed */
+  tone?: "wait" | "done" | "twice" | "doubt";
+};
+
+export type KillFrame = FrameBase & {
+  things: KillThing[];
+  /** the place that has just been killed */
+  down?: string;
+  /** the place that has just started again */
+  back?: string;
+  /** what the checker finds, at the very end */
+  verdict?: string[];
+};
+
+export const DEFAULT_KILL_PLACES: KillPlace[] = [
+  { id: "ana", label: "Ana", sub: "writes a diary" },
+  { id: "program", label: "our program", sub: "keeps nothing" },
+  { id: "database", label: "database", sub: "keeps files" },
+  { id: "broker", label: "broker", sub: "keeps files" },
+  { id: "mail", label: "Acme's mailbox", sub: "isn't ours" },
+];
+
+const row: KillThing = { id: "row", label: "D-17: won", in: "database", tone: "done" };
+const doubt: KillThing = { id: "diary", label: "D-17 won?", sub: "don't know", in: "ana", tone: "doubt" };
+
+export const DEFAULT_KILL_FRAMES: KillFrame[] = [
+  {
+    things: [
+      { id: "diary", label: "D-17 won?", sub: "asked, no answer yet", in: "ana", tone: "wait" },
+      { id: "req", label: "D-17 is won", sub: "a request", in: "program", tone: "wait" },
+    ],
+    note: "Ana records that Acme has won D-17. Her request has just reached our program.",
+  },
+  {
+    things: [
+      { id: "diary", label: "D-17 won?", sub: "asked, no answer yet", in: "ana", tone: "wait" },
+      row,
+      { id: "news", label: "the news", sub: "in the outbox, waits", in: "database", tone: "wait" },
+    ],
+    note: "One transaction keeps both: the new status, and the news about it. Ana doesn't know that yet.",
+  },
+  {
+    things: [doubt, row, { id: "news", label: "the news", sub: "in the outbox, waits", in: "database", tone: "wait" }],
+    down: "program",
+    beat: "problem",
+    note: "The program is killed before it can answer. Ana reads “connection reset”. It was done, and she can't know that. So her diary says: don't know.",
+  },
+  {
+    things: [
+      doubt,
+      row,
+      { id: "news", label: "the news", sub: "in the outbox, waits", in: "database", tone: "wait" },
+      { id: "fw", label: "the forwarder", sub: "found it in the outbox", in: "program" },
+      { id: "msg", label: "the news", sub: "a copy", in: "broker", tone: "wait" },
+    ],
+    back: "program",
+    note: "A new program starts, and it has never heard of Ana. But the outbox has. The forwarder finds the news there and sends it to the broker.",
+  },
+  {
+    things: [
+      doubt,
+      row,
+      { id: "news", label: "the news", sub: "no receipt, so it waits", in: "database", tone: "wait" },
+      { id: "fw", label: "the forwarder", sub: "waits for the receipt", in: "program" },
+      { id: "msg", label: "the news", sub: "in a file", in: "broker", tone: "wait" },
+    ],
+    down: "broker",
+    beat: "problem",
+    note: "The broker writes it into its file and is killed before it can give a receipt. As far as the outbox knows, the news never left.",
+  },
+  {
+    things: [
+      doubt,
+      row,
+      { id: "news", label: "the news", sub: "has a receipt", in: "database", tone: "done" },
+      { id: "fw", label: "the forwarder", sub: "has sent it again", in: "program" },
+      { id: "msg", label: "the news", sub: "still only one", in: "broker", tone: "wait" },
+    ],
+    back: "broker",
+    beat: "solution",
+    note: "The broker comes back with its file. The forwarder sends the news again, with the same ID. The broker recognizes it, keeps only one, and gives the receipt.",
+  },
+  {
+    things: [
+      doubt,
+      row,
+      { id: "news", label: "the news", sub: "has a receipt", in: "database", tone: "done" },
+      { id: "li", label: "a listener", sub: "has sent the letter", in: "program" },
+      { id: "msg", label: "the news", sub: "handed out, no word yet", in: "broker", tone: "wait" },
+      { id: "letter", label: "You've won D\u201117", in: "mail", tone: "done" },
+    ],
+    down: "database",
+    beat: "problem",
+    note: "A listener sends the letter. It wants to write into the inbox that this message is done, and at that moment the database is killed. The letter is out, and nobody has written it down.",
+  },
+  {
+    things: [
+      doubt,
+      row,
+      { id: "news", label: "the news", sub: "has a receipt", in: "database", tone: "done" },
+      { id: "li", label: "a listener", sub: "knows nothing of the first letter", in: "program" },
+      { id: "inbox", label: "the inbox", sub: "this news is done", in: "database", tone: "done" },
+      { id: "letter", label: "You've won D\u201117", in: "mail", tone: "done" },
+      { id: "letter2", label: "You've won D\u201117", sub: "the same letter again", in: "mail", tone: "twice" },
+    ],
+    back: "database",
+    note: "The database reads its log and is as before. The broker has had no word, so it hands the news out again, and Acme gets the same letter twice. That's the price of “at least once”.",
+  },
+  {
+    things: [
+      doubt,
+      row,
+      { id: "news", label: "the news", sub: "has a receipt", in: "database", tone: "done" },
+      { id: "inbox", label: "the inbox", sub: "this news is done", in: "database", tone: "done" },
+      { id: "letter", label: "You've won D\u201117", in: "mail", tone: "done" },
+      { id: "letter2", label: "You've won D\u201117", sub: "the same letter again", in: "mail", tone: "twice" },
+    ],
+    verdict: ["Ana doesn't know, and it was done: that fits", "the news has left, and it was handled", "Acme has been told, at least once"],
+    beat: "solution",
+    note: "Nothing moves any more, so the checker reads the end. Three parts have died on the way, and every promise is kept.",
+  },
+];
+
+export function KilledAnim({
+  title = "Three kills on the way of one dispute",
+  places = DEFAULT_KILL_PLACES,
+  frames = DEFAULT_KILL_FRAMES,
+  caption = "What lies in a file is still there after a kill. What a program only had in its head is gone, and nothing here depends on it.",
+}: {
+  title?: string;
+  places?: KillPlace[];
+  frames?: KillFrame[];
+  caption?: string;
+}) {
+  return (
+    <Stage title={title} kicker="kill -9" frames={frames} ms={4600} caption={caption}>
+      {(f) => (
+        <div className="dm-kill">
+          {places.map((p) => {
+            const things = f.things.filter((t) => t.in === p.id);
+            const down = f.down === p.id;
+            return (
+              <div key={p.id} className={cx("dm-kp", down && "down", f.back === p.id && "back")}>
+                <b>{p.label}</b>
+                <span className="dm-kp-sub">{p.sub}</span>
+                <div className="dm-kp-things">
+                  {things.map((t) => (
+                    <span key={t.id} data-glide={t.id} data-from={t.id === "msg" ? "news" : t.id === "letter2" ? "msg" : undefined} className={cx("dm-kt", t.tone)}>
+                      {t.label}
+                      {t.sub && <i>{t.sub}</i>}
+                    </span>
+                  ))}
+                </div>
+                <span className="dm-kp-state">{down ? "killed" : f.back === p.id ? "started again" : ""}</span>
+              </div>
+            );
+          })}
+          {f.verdict && (
+            <ul className="dm-kv">
+              {f.verdict.map((v) => (
+                <li key={v}>
+                  <Mark sign="✓" says="kept" /> {v}
+                </li>
+              ))}
+            </ul>
+          )}
+        </div>
+      )}
+    </Stage>
+  );
+}

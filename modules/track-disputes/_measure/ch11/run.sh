@@ -35,5 +35,6 @@ save() {
 save demo.txt go run ./measure/demo
 save today.txt go run ./measure/with measure/changes/data/0-today/notices.json
 save changes.txt go run ./measure/changes
+save finished.txt go run ./measure/finished
 save size.txt go run ./measure/size
 save twice.txt sh -c 'for i in 1 2 3 4 5; do echo "run $i"; go run ./measure/twice; done'

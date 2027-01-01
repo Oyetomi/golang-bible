@@ -26,7 +26,7 @@ func main() {
 	hear := func(_ context.Context, news network.News) error {
 		switch n := news.(type) {
 		case network.Opened:
-			fmt.Printf("  heard: %s opened, $%d.%02d\n    %s\n", n.Case, n.AmountCents/100, n.AmountCents%100, n.Reason)
+			fmt.Printf("  heard: %s opened, $%d.%02d\n    %s\n", n.Case, n.Amount.Minor()/100, n.Amount.Minor()%100, n.Reason)
 		case network.Confirmed:
 			fmt.Printf("  heard: %s, they have our evidence\n", n.Case)
 		case network.Decided:

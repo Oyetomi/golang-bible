@@ -4,6 +4,9 @@ import (
 	"encoding/json"
 	"fmt"
 	"time"
+
+	"meridian/internal/disputes"
+	"meridian/internal/money"
 )
 
 // These are the shapes of the events in the table. They're apart from the Go types,
@@ -44,7 +47,7 @@ func encode(e Event) (form int, data []byte, err error) {
 	switch e := e.(type) {
 	case DisputeOpened:
 		form = 2
-		v = openedData{string(e.Merchant), e.Payment, e.Amount.Minor(), e.Amount.Currency(), e.Reason, e.EvidenceDueAt}
+		v = openedData{string(e.Merchant), string(e.Payment), e.Amount.Minor(), e.Amount.Currency(), e.Reason, e.EvidenceDueAt}
 	case EvidenceSent:
 		v = evidenceData{e.Text}
 	case EarlyCreditGiven:
@@ -67,8 +70,8 @@ func decode(name string, form int, data []byte, at time.Time) (Event, error) {
 		if form == 1 {
 			v = openedFrom1(v, at)
 		}
-		amount, err := NewMoney(v.AmountCents, v.Currency)
-		return DisputeOpened{MerchantID(v.MerchantID), v.PaymentID, amount, v.Reason, v.EvidenceDueAt}, err
+		amount, err := money.New(v.AmountCents, v.Currency)
+		return DisputeOpened{disputes.MerchantID(v.MerchantID), disputes.PaymentID(v.PaymentID), amount, v.Reason, v.EvidenceDueAt}, err
 	case "evidence_sent":
 		var v evidenceData
 		err := json.Unmarshal(data, &v)
@@ -78,7 +81,7 @@ func decode(name string, form int, data []byte, at time.Time) (Event, error) {
 		if err := json.Unmarshal(data, &v); err != nil {
 			return nil, err
 		}
-		amount, err := NewMoney(v.AmountCents, v.Currency)
+		amount, err := money.New(v.AmountCents, v.Currency)
 		return EarlyCreditGiven{amount}, err
 	case "second_round_opened":
 		var v roundData

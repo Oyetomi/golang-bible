@@ -5,6 +5,8 @@ import (
 	"errors"
 	"net/http"
 
+	"go.opentelemetry.io/otel/trace"
+
 	"meridian/api"
 	"meridian/internal/disputes"
 )
@@ -30,14 +32,21 @@ var statuses = map[disputes.Kind]int{
 }
 
 // refuse answers a request that failed. Every failure comes through here, whatever
-// it was, so this is also the one place that logs them.
+// it was, so this is also the one place that logs and counts them.
 func (s server) refuse(w http.ResponseWriter, r *http.Request, err error) {
 	kind, call := disputes.KindOf(err), r.Method+" "+r.URL.Path
 	status, known := statuses[kind]
 	if !known {
+		if s.onRefuse != nil {
+			s.onRefuse(disputes.KindBroken, "internal")
+		}
 		// The error can hold table names or addresses, so it stays with us. The caller
-		// gets a number to quote, and the same number is in our log.
+		// gets the active trace ID when traced (or a short random token) and the same
+		// value is in our log.
 		number := rand.Text()[:8]
+		if sc := trace.SpanContextFromContext(r.Context()); sc.IsValid() {
+			number = sc.TraceID().String()
+		}
 		s.log.Error("a request failed", "number", number, "call", call, "err", err)
 		writeJSON(w, http.StatusInternalServerError, api.Error{
 			Code: "internal", Message: "something went wrong on our side; if you ask us about it, name the number " + number,
@@ -55,5 +64,8 @@ func (s server) refuse(w http.ResponseWriter, r *http.Request, err error) {
 	// Code, Text and Fields were written for callers. err.Error() was not: it also has
 	// the cause, and whatever our own layers added on the way.
 	e, _ := errors.AsType[*disputes.Error](err)
+	if s.onRefuse != nil {
+		s.onRefuse(kind, e.Code)
+	}
 	writeJSON(w, status, api.Error{Code: e.Code, Message: e.Text, Fields: fieldsToAPI(e.Fields)})
 }

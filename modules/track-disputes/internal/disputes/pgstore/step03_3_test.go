@@ -25,7 +25,7 @@ func TestQueries(t *testing.T) {
 		"merchant_id": "M-4", "payment_id": "P-88", "amount_cents": int64(4250), "currency": "USD", "reason": "goods_not_received",
 		"status": "needs_evidence", "opened_at": opened, "evidence_due_at": opened.AddDate(0, 0, 7), "evidence": nil, "closed_at": nil,
 		"case_opened_at": opened.Add(-time.Hour), "rules_from": day(2026, time.January, 1), "answer_by": opened.AddDate(0, 0, 24),
-		"second_opened_at": nil, "first_due_at": nil, "first_evidence": nil, "first_closed_at": nil,
+		"second_opened_at": nil, "first_due_at": nil, "first_evidence": nil, "first_closed_at": nil, "case_ref": nil,
 	}
 	other := maps.Clone(d17)
 	other["payment_id"] = "P-89"
@@ -87,6 +87,7 @@ func TestQueries(t *testing.T) {
 			"closed_at":      opened.AddDate(0, 0, 4),
 			"case_opened_at": opened.Add(-2 * time.Hour), "rules_from": day(2027, time.April, 1), "answer_by": opened.AddDate(0, 0, 20),
 			"second_opened_at": opened.AddDate(0, 0, 3), "first_due_at": opened.AddDate(0, 0, 1), "first_evidence": "courier record", "first_closed_at": opened.AddDate(0, 0, 2),
+			"case_ref": "88-1042",
 		}
 		args := maps.Clone(changed)
 		args["id"] = "D-1"

@@ -1,0 +1,270 @@
+// Disputesd serves Meridian's disputes over HTTP and runs the notify and network
+// message listeners through a messaging.Router.
+//
+//	disputesd token staff
+//	disputesd token M-4
+//
+// makes a token for our staff or for a merchant. It also prints an entry for the
+// list DISPUTES_TOKENS, in which the entries are separated by commas. Then
+//
+//	DISPUTES_TOKENS=staff=9f86... DATABASE_URL=postgres://localhost/disputes NATS_URL=nats://127.0.0.1:4222 disputesd
+//
+// serves on localhost:8080, or on ADDR. Without DATABASE_URL it keeps disputes in
+// memory. Without NATS_URL events travel on an in-memory bus and are lost on restart.
+// When NETWORK_URL is set, it also polls the card network's mailbox and passes
+// merchant evidence on through the network listener.
+package main
+
+import (
+	"cmp"
+	"context"
+	"errors"
+	"fmt"
+	"log"
+	"log/slog"
+	"net"
+	"net/http"
+	"os"
+	"os/signal"
+	"sync"
+	"syscall"
+	"time"
+
+	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgxpool"
+
+	"meridian/internal/disputes"
+	"meridian/internal/disputes/httpapi"
+	"meridian/internal/disputes/memstore"
+	"meridian/internal/disputes/pgstore"
+	"meridian/internal/ledger"
+	"meridian/internal/messaging"
+	"meridian/internal/network"
+	"meridian/internal/network/pgrecords"
+	"meridian/internal/notify"
+)
+
+func main() {
+	if len(os.Args) == 3 && os.Args[1] == "token" {
+		token, entry := httpapi.NewToken(os.Args[2])
+		fmt.Printf("give this to the caller, and keep no copy:\n  %s\nadd this to DISPUTES_TOKENS:\n  %s\n", token, entry)
+		return
+	}
+	tokens, err := httpapi.ParseTokens(os.Getenv("DISPUTES_TOKENS"))
+	if err != nil {
+		log.Fatal("DISPUTES_TOKENS: ", err)
+	}
+	// Ctrl-C sends Interrupt. A platform such as Kubernetes sends SIGTERM.
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer stop()
+	ln, err := net.Listen("tcp", cmp.Or(os.Getenv("ADDR"), "localhost:8080"))
+	if err != nil {
+		log.Fatal(err)
+	}
+	if err := run(ctx, ln, settings{
+		databaseURL: os.Getenv("DATABASE_URL"),
+		natsURL:     os.Getenv("NATS_URL"),
+		tokens:      tokens,
+		now:         time.Now,
+		log:         slog.Default(),
+		networkURL:  os.Getenv("NETWORK_URL"),
+		networkKey:  os.Getenv("NETWORK_KEY"),
+	}); err != nil {
+		log.Fatal(err)
+	}
+	log.Print("stopped")
+}
+
+// stopTimeout is how long running requests and handlers get after the stop signal.
+const stopTimeout = 15 * time.Second
+
+// settings are everything that can differ between two runs of this program. main
+// gets them from the environment and from the computer. A test makes them up.
+type settings struct {
+	databaseURL  string              // empty: disputes are kept in memory
+	natsURL      string              // empty: events stay on a local bus
+	brokerOpts   messaging.Options   // optional broker timings for tests
+	pub          messaging.Publisher // optional publisher override for tests
+	routerCount  func(listener string, m messaging.Message, took time.Duration, err error)
+	tokens       httpapi.Tokens   // who may call
+	now          func() time.Time // the clock
+	log          *slog.Logger
+	mail         notify.Sender // nil: letters are only written into the log
+	networkURL   string        // empty: the card network layer stays off
+	networkKey   string        // Bearer key sent to the card network
+	networkEvery time.Duration // how often to poll /notices; 0 means 5 seconds
+	networkPace  time.Duration // optional minimum spacing between outbound network calls
+	networkHTTP  *http.Client  // nil: http.DefaultClient
+	observe      func(name string, took time.Duration, err error)
+}
+
+// run serves disputes on ln until ctx ends. main calls it once. Tests call it many
+// times, also at the same moment, so it uses its settings and nothing global.
+func run(ctx context.Context, ln net.Listener, s settings) error {
+	mem := memstore.New()
+	var (
+		store    disputes.Store          = mem
+		worklist disputes.WorklistReader = mem
+		records  network.Records         = network.NewMemoryRecords()
+		pool     *pgxpool.Pool
+	)
+	ping := func(context.Context) error { return nil } // memory always answers
+	if s.databaseURL == "" {
+		s.log.Warn("DATABASE_URL isn't set: disputes are kept in memory, and a restart loses them")
+	} else {
+		var err error
+		pool, err = openDatabase(ctx, s.databaseURL)
+		if err != nil {
+			return err // and don't fall back to memory, which would look like it works
+		}
+		defer pool.Close() // after HTTP and router stop, because running handlers still need it
+		pg := pgstore.New(pool, book)
+		store, worklist, records, ping = pg, pg, pgrecords.New(pool), pool.Ping
+		at := pool.Config().ConnConfig
+		s.log.Info("disputes are kept in Postgres", "database", at.Database, "host", at.Host)
+	}
+
+	var (
+		pub     messaging.Publisher = s.pub
+		carrier messaging.Carrier
+	)
+	if s.natsURL == "" {
+		s.log.Warn("NATS_URL isn't set: events stay on the local bus, and a restart loses them")
+		bus := messaging.NewBus(64)
+		carrier = bus
+		if pub == nil {
+			pub = bus
+		}
+	} else {
+		opts := s.brokerOpts
+		if opts.Log == nil {
+			opts.Log = s.log
+		}
+		broker, err := messaging.Connect(ctx, s.natsURL, opts)
+		if err != nil {
+			return fmt.Errorf("the broker isn't ready: %w", err)
+		}
+		carrier = broker
+		if pub == nil {
+			pub = broker
+		}
+		s.log.Info("events go through NATS", "url", s.natsURL)
+	}
+
+	if s.mail == nil {
+		s.mail = notify.Log{To: s.log}
+	}
+
+	var bridge *networkBridge
+	if s.networkURL != "" {
+		bridge = &networkBridge{records: records, now: s.now, log: s.log}
+		if pool != nil {
+			bridge.onMeridianFault = func(ctx context.Context, d disputes.Dispute) error {
+				return pgx.BeginFunc(ctx, pool, func(tx pgx.Tx) error {
+					return ledger.MeridianPays(ctx, tx, ledger.Round{
+						Dispute: string(d.ID()), Number: d.Round(), Merchant: string(d.MerchantID()),
+					})
+				})
+			}
+		}
+	}
+
+	store = publishing{Store: store, pub: pub, now: s.now, log: s.log}
+	svc := disputes.NewService(store, s.now)
+	app := disputes.NewApp(svc, disputes.AppOptions{
+		Observe:    s.observe,
+		RetryTries: 3,
+		RetryPause: 20 * time.Millisecond,
+		Worklist:   worklist,
+	})
+
+	if bridge != nil {
+		client := network.NewClient(s.networkURL, s.networkKey, cmp.Or(s.networkHTTP, http.DefaultClient))
+		bridge.svc = svc
+		bridge.layer = network.NewLayer(client, bridge.hear, records)
+	}
+
+	router := messaging.NewRouter(carrier, s.log)
+	router.Count = s.routerCount
+	registerListeners(router, notify.New(s.mail), bridge, s.networkPace)
+	if err := router.Start(ctx); err != nil {
+		_ = router.Stop(context.Background())
+		return fmt.Errorf("listeners could not start: %w", err)
+	}
+
+	var wg sync.WaitGroup
+	if bridge != nil {
+		every := cmp.Or(s.networkEvery, 5*time.Second)
+		s.log.Info("polling the card network", "url", s.networkURL, "every", every)
+		wg.Go(func() { bridge.collectLoop(ctx, every) })
+	}
+
+	mux := http.NewServeMux()
+	mux.Handle("/", httpapi.NewApp(app, s.tokens, s.log))
+	// /readyz checks Postgres, not NATS: a brief broker restart shouldn't block merchants
+	// from submitting evidence before their deadline while the database is healthy.
+	mux.Handle("GET /readyz", ready(ping, s.log))
+	srv := &http.Server{
+		Handler:     messaging.Correlate(mux),
+		ReadTimeout: 10 * time.Second, // or a client that stalls holds its connection forever
+	}
+	s.log.Info("disputes are on http://" + ln.Addr().String())
+	served := make(chan error, 1)
+	go func() { served <- srv.Serve(ln) }()
+	select {
+	case err := <-served:
+		wg.Wait()
+		stopCtx, cancel := context.WithTimeout(context.Background(), stopTimeout)
+		defer cancel()
+		return errors.Join(err, router.Stop(stopCtx))
+	case <-ctx.Done():
+	}
+	// Stop HTTP and polling first so no new messages are published, then drain the
+	// router before defer pool.Close() closes the database.
+	grace, cancel := context.WithTimeout(context.WithoutCancel(ctx), stopTimeout)
+	defer cancel()
+	httpErr := srv.Shutdown(grace)
+	wg.Wait()
+	routerErr := router.Stop(grace)
+	return errors.Join(httpErr, srv.Close(), routerErr)
+}
+
+// openDatabase connects to Postgres and brings its tables up to date.
+func openDatabase(ctx context.Context, url string) (*pgxpool.Pool, error) {
+	cfg, err := pgxpool.ParseConfig(url)
+	if err != nil {
+		return nil, err
+	}
+	cfg.MaxConns = 10
+	cfg.MaxConnLifetimeJitter = 10 * time.Minute
+	cfg.ConnConfig.ConnectTimeout = 5 * time.Second
+	cfg.ConnConfig.RuntimeParams["idle_in_transaction_session_timeout"] = "10s"
+	if cfg.ConnConfig.RuntimeParams["lock_timeout"] == "" {
+		cfg.ConnConfig.RuntimeParams["lock_timeout"] = "3s"
+	}
+
+	pool, err := pgxpool.NewWithConfig(ctx, cfg) // this connects to nothing yet
+	if err != nil {
+		return nil, err
+	}
+	if err := errors.Join(pgstore.Migrate(ctx, pool), pgrecords.Migrate(ctx, pool), ledger.Migrate(ctx, pool)); err != nil {
+		pool.Close()
+		return nil, fmt.Errorf("the database isn't ready: %w", err)
+	}
+	return pool, nil
+}
+
+// ready says whether this program can serve HTTP work: 200, or 503 when the database
+// doesn't answer.
+func ready(ping func(context.Context) error, log *slog.Logger) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		ctx, cancel := context.WithTimeout(r.Context(), 2*time.Second)
+		defer cancel()
+		if err := ping(ctx); err != nil {
+			log.Warn("not ready", "err", err)
+			http.Error(w, "the database doesn't answer", http.StatusServiceUnavailable)
+			return
+		}
+		w.WriteHeader(http.StatusOK)
+	}
+}

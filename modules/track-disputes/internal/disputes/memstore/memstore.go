@@ -17,30 +17,58 @@ import (
 // has a way to what it keeps, and a dispute comes back through Restore, as it does
 // from Postgres.
 type Store struct {
-	mu   sync.Mutex // guards the fields below
-	rows map[disputes.ID]disputes.Stored
-	last int // the number in the newest id
+	mu     sync.Mutex // guards the fields below
+	rows   map[disputes.ID]disputes.Stored
+	byCase map[string]disputes.ID
+	last   int // the number in the newest id
 }
 
 // New returns an empty store.
 func New() *Store {
-	return &Store{rows: map[disputes.ID]disputes.Stored{}}
+	return &Store{rows: map[disputes.ID]disputes.Stored{}, byCase: map[string]disputes.ID{}}
 }
 
 // Add gives d the next id, D-1, D-2 and so on, and keeps it.
 func (s *Store) Add(_ context.Context, d disputes.Dispute) (disputes.Dispute, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	s.last++
 	row := d.Stored()
+	if row.CaseRef != "" {
+		if _, exists := s.byCase[row.CaseRef]; exists {
+			return disputes.Dispute{}, disputes.ErrCaseExists
+		}
+	}
+	s.last++
 	row.ID, row.Version = disputes.ID("D-"+strconv.Itoa(s.last)), 1
-	return s.keep(row)
+	kept, err := s.keep(row)
+	if err != nil {
+		s.last--
+		return disputes.Dispute{}, err
+	}
+	if row.CaseRef != "" {
+		s.byCase[row.CaseRef] = row.ID
+	}
+	return kept, nil
 }
 
 // Get returns a dispute of the caller's own, so they can do with it what they like.
 func (s *Store) Get(_ context.Context, caller disputes.Caller, id disputes.ID) (disputes.Dispute, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	return s.find(caller, id)
+}
+
+// GetByCaseRef returns the dispute opened for this card network case number.
+func (s *Store) GetByCaseRef(_ context.Context, caller disputes.Caller, caseRef string) (disputes.Dispute, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if caseRef == "" {
+		return disputes.Dispute{}, disputes.ErrNotFound
+	}
+	id, ok := s.byCase[caseRef]
+	if !ok {
+		return disputes.Dispute{}, disputes.ErrNotFound
+	}
 	return s.find(caller, id)
 }
 

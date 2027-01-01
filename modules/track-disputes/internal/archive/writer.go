@@ -19,6 +19,10 @@ type Writer struct {
 	pause time.Duration // and doesn't wait longer than this for more
 	now   func() time.Time
 
+	// OnKept is called for each event after its file is synced to disk, with kept_at
+	// minus the event's own time. Leave nil when nobody measures archive delay.
+	OnKept func(delay time.Duration)
+
 	mu   sync.Mutex // guards open
 	open *batch     // takes events, or nil
 }
@@ -89,6 +93,16 @@ func (w *Writer) write(b *batch) {
 	for folder, records := range byFolder(b.records) {
 		if err := saveRecords(w.disk, folder, records); err != nil {
 			b.failed[folder] = fmt.Errorf("the archive can't write: %w", err)
+			continue
+		}
+		if w.OnKept != nil {
+			for _, r := range records {
+				delay := r.KeptAt.Sub(r.Time)
+				if delay < 0 {
+					delay = 0
+				}
+				w.OnKept(delay)
+			}
 		}
 	}
 	close(b.written)

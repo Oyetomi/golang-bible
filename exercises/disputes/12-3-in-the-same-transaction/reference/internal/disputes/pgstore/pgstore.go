@@ -79,6 +79,7 @@ func (s *Store) Add(ctx context.Context, d disputes.Dispute) (disputes.Dispute, 
 			FirstDueAt:     timeOrNull(fresh.First.EvidenceDueAt),
 			FirstEvidence:  textOrNull(fresh.First.Evidence),
 			FirstClosedAt:  timeOrNull(fresh.First.ClosedAt),
+			CaseRef:        textOrNull(fresh.CaseRef),
 		})
 		if err != nil {
 			return trouble("add a dispute", err)
@@ -102,7 +103,7 @@ func (s *Store) Add(ctx context.Context, d disputes.Dispute) (disputes.Dispute, 
 // has none.
 func (s *Store) Get(ctx context.Context, caller disputes.Caller, id disputes.ID) (disputes.Dispute, error) {
 	rows, err := s.queries.GetDispute(ctx, db.GetDisputeParams{
-		ID: string(id), MerchantID: string(caller.MerchantID), Staff: caller.Staff,
+		ID: string(id), MerchantID: string(caller.MerchantID), Staff: caller.Staff || caller.Network,
 	})
 	if err != nil {
 		return disputes.Dispute{}, trouble("get dispute "+string(id), err)
@@ -121,6 +122,32 @@ func (s *Store) Get(ctx context.Context, caller disputes.Caller, id disputes.ID)
 	return fromRows(rows[0].Dispute, credits)
 }
 
+// GetByCaseRef returns the dispute for this card network case number, or
+// disputes.ErrNotFound when this caller has none.
+func (s *Store) GetByCaseRef(ctx context.Context, caller disputes.Caller, caseRef string) (disputes.Dispute, error) {
+	if caseRef == "" {
+		return disputes.Dispute{}, disputes.ErrNotFound
+	}
+	rows, err := s.queries.GetDisputeByCaseRef(ctx, db.GetDisputeByCaseRefParams{
+		CaseRef: textOrNull(caseRef), MerchantID: string(caller.MerchantID), Staff: caller.Staff || caller.Network,
+	})
+	if err != nil {
+		return disputes.Dispute{}, trouble("get dispute for case "+caseRef, err)
+	}
+	if len(rows) == 0 {
+		return disputes.Dispute{}, disputes.ErrNotFound
+	}
+	var credits []db.EarlyCredit
+	for _, r := range rows {
+		if r.CreditID.Valid {
+			credits = append(credits, db.EarlyCredit{
+				ID: r.CreditID.String, AmountCents: r.CreditAmountCents.Int64, Currency: r.CreditCurrency.String, GivenAt: r.CreditGivenAt.Time,
+			})
+		}
+	}
+	return fromRows(rows[0].Dispute, credits)
+}
+
 // Update runs change while the row of the dispute is locked. Nobody touches an early
 // credit without that lock, so it protects them all. It belongs to the transaction:
 // commit and rollback both open it, and so does a crash.
@@ -129,7 +156,7 @@ func (s *Store) Update(ctx context.Context, caller disputes.Caller, id disputes.
 	err := pgx.BeginFunc(ctx, s.pool, func(tx pgx.Tx) error {
 		queries := s.queries.WithTx(tx)
 		row, err := queries.LockDispute(ctx, db.LockDisputeParams{ // whoever comes second waits here
-			ID: string(id), MerchantID: string(caller.MerchantID), Staff: caller.Staff,
+			ID: string(id), MerchantID: string(caller.MerchantID), Staff: caller.Staff || caller.Network,
 		})
 		if errors.Is(err, pgx.ErrNoRows) {
 			return disputes.ErrNotFound
@@ -177,6 +204,7 @@ func (s *Store) Update(ctx context.Context, caller disputes.Caller, id disputes.
 			FirstDueAt:     timeOrNull(changed.First.EvidenceDueAt),
 			FirstEvidence:  textOrNull(changed.First.Evidence),
 			FirstClosedAt:  timeOrNull(changed.First.ClosedAt),
+			CaseRef:        textOrNull(changed.CaseRef),
 		})
 		if err != nil {
 			return trouble("change dispute "+string(id), err)
@@ -228,6 +256,10 @@ func trouble(doing string, err error) error {
 	err = fmt.Errorf("%s: %w", doing, err)
 	if pg, ok := errors.AsType[*pgconn.PgError](err); ok {
 		switch pg.Code {
+		case "23505":
+			if pg.ConstraintName == "disputes_case_ref_unique" {
+				return disputes.ErrCaseExists.Because(err)
+			}
 		case "55P03", // waited longer than lock_timeout for the row
 			"40P01", // two transactions waited for each other, and this one had to go
 			"40001": // another transaction changed what this one had read
@@ -244,6 +276,7 @@ func fromRows(r db.Dispute, credits []db.EarlyCredit) (disputes.Dispute, error) 
 		ID:            disputes.ID(r.ID),
 		MerchantID:    disputes.MerchantID(r.MerchantID),
 		PaymentID:     disputes.PaymentID(r.PaymentID),
+		CaseRef:       r.CaseRef.String,
 		AmountMinor:   r.AmountCents,
 		Currency:      r.Currency,
 		Reason:        r.Reason,

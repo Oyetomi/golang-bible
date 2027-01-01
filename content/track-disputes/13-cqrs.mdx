@@ -1,0 +1,1570 @@
+---
+title: "CQRS: Commands, Queries and a First Read Model"
+part: "disputes"
+order: 13
+type: "course"
+description: "Separate commands that change a dispute from queries that read a list, wrap both with generic Go decorators for logging, timing and safe retries, and build a keyset-paged worklist backed by partial PostgreSQL indexes."
+prerequisites: ["module-boundaries"]
+---
+
+<HeroCard label="Disputes Track · Chapter 13" title="CQRS: Commands, Queries and a First Read Model">
+
+At nine on Monday morning, Ana opens the disputes screen to see which fifty cases have evidence due soonest. Meridian now has 200,000 disputes in PostgreSQL. **Every page load allocates 15.6 MiB, drags megabytes of delivery records out of the database, reconstructs ten thousand aggregates, and throws away 9,950 of them.**
+
+Everything we built in chapters 8 to 12 made *changing* one dispute safe. None of that shape helps when somebody asks for a list. In this chapter you split the write side from the read side, stay on the same PostgreSQL database, wrap every command and query with generic decorators, and cut that worklist query from 25.41 ms down to 0.29 ms.
+
+Six stops. If you get lost, come back here:
+
+1. **Why the Aggregate Breaks on a List.** Building ten thousand disputes to show fifty, what most teams try first, and where both fail.
+2. **Commands, Queries and Events.** Three kinds of message, what breaks when one is dressed up as another, and what happens when a command crosses a broker.
+3. **Generic Handlers and Decorators.** One typed `Handler[In, Out]` interface, `Chain`, `Logging`, `Metrics`, and `Retry` that refuses to retry permanent conflicts.
+4. **A Worklist Read Model in PostgreSQL.** Partial indexes on open rows, `COLLATE "C"` keyset cursors, and a lateral credit summary for only the fifty rows on the page.
+5. **Wiring the Contract and CLI.** Version 4.1.0 of our API, JSON errors for bad query parameters, `disputesd` wiring, and `disputesctl worklist`.
+6. **What It Costs, and When Not to Split.** Real measurements on 200,000 rows, decorator overhead in nanoseconds, and the cases where plain CRUD wins.
+
+</HeroCard>
+
+<Narrator>
+My bookshelf is sorted by thickness, because that keeps the shelf from sagging. Yesterday a friend asked for every mystery novel published in March. I carried all two hundred books to the table, opened every cover, read the copyright page, made a pile of fifty, and put the rest back. My arms hurt. Next time I'm keeping a card index by the door.
+</Narrator>
+
+<ChapterTabs tabs={["Why the Aggregate Breaks", "Commands, Queries and Events", "Generic Decorators", "The Worklist Read Model", "Wiring Contract and CLI", "What It Costs"]} />
+
+<Callout kind="note" title="Before you start">
+
+You need the program from [chapter 12](/track-disputes/module-boundaries), with PostgreSQL 15 or later and the module map test `TestMeridian` passing. Part 1 covered [SQL indexing and `EXPLAIN`](/part-1/sql-databases) and [pagination](/part-1/auth-api-design); stop 4 shows how both apply to our disputes table.
+
+**Build along.** Chapter 13 has four steps in the practice download (`13-1` to `13-4`). Continue with `go run . start disputes`.
+
+</Callout>
+
+## Why the Aggregate Breaks
+
+*Stop 1 of 6.*
+
+### Step 1: 200,000 disputes on Monday morning
+
+By the end of [chapter 12](/track-disputes/module-boundaries), Meridian handles one dispute cleanly. `Service.Get` loads one dispute by ID. `Service.SendEvidence`, `Accept`, `RecordOutcome`, `Withdraw`, `OpenSecondRound` and `GiveEarlyCredit` each lock one row, load its early credits, check every business rule on the aggregate, write the change, and book the ledger entry inside the same transaction.
+
+Nothing in the program can answer the first question Ana asks every morning: **"Show me the fifty open disputes whose evidence is due soonest."** Nor can Acme Coffee open its portal and ask: **"Show me my newest open disputes."**
+
+Suppose we reuse the tools we already have. We write a query that loads the open rows from `disputes`, joins `early_credits`, calls `disputes.Restore` to build a valid `Dispute` aggregate for every row, sorts the slice in Go, and returns the first fifty:
+
+```go
+// measure/worklist/main.go
+// worklistViaAggregates represents the anti-pattern of reusing the write-side entity:
+// loading full rows (including evidence blobs and early credits), restoring Dispute
+// aggregates, filtering open ones, sorting in Go, and taking the first page.
+func worklistViaAggregates(ctx context.Context, pool *pgxpool.Pool, merchant string, limit int) ([]disputes.Dispute, error) {
+	sql := `SELECT d.id, d.merchant_id, d.payment_id, d.amount_cents, d.currency, d.reason, d.status,
+	               d.opened_at, d.evidence_due_at, COALESCE(d.evidence, ''), d.closed_at, d.version,
+	               c.id, c.amount_cents, c.currency, c.given_at
+	        FROM disputes d
+	        LEFT JOIN early_credits c ON c.dispute_id = d.id`
+	// ...
+	open := make([]disputes.Dispute, 0, len(byID))
+	for _, s := range byID {
+		d, err := disputes.Restore(*s)
+		if err != nil {
+			return nil, err
+		}
+		if d.ClosedAt().IsZero() {
+			open = append(open, d)
+		}
+	}
+	// ...
+	if len(open) > limit {
+		open = open[:limit]
+	}
+	return open, nil
+}
+```
+
+We seeded a real PostgreSQL instance with 200,000 disputes across 200 merchants (10,000 open, 190,000 closed — a realistic 95% closed history for a processor that has been running for a couple of years), with realistic 480-byte courier evidence text and early credits on one in five disputes. Here is what came out when we ran it seven times on this Mac:
+
+```text
+seeded 200000 disputes (10000 open, 190000 closed) across 200 merchants in 1.977s
+
+Staff worklist (200,000 rows, 10,000 open, page of 50/50):
+  via aggregates (load + Restore): median   25.41 ms (range 24.15–28.70 ms), alloc 15.6 MiB
+
+Merchant M-4 worklist (1,000 M-4 rows, 50 open, page of 50/50):
+  via aggregates (load + Restore): median   13.23 ms (range 12.27–15.54 ms), alloc 1.70 MiB
+```
+
+Look closely at those two lines. Asking for **fifty rows** on the staff screen cost **25.41 ms** and allocated **15.6 MiB** of memory, for one request. When forty people refresh the page at nine o'clock, the server allocates over 600 MiB and throws nearly all of it away, and PostgreSQL joins thousands of `early_credits` rows that the screen never shows.
+
+Even Acme Coffee, with only 1,000 disputes in total and 50 open, paid **13.23 ms** and **1.70 MiB** because PostgreSQL scanned all 1,000 of M-4's rows (950 of them closed history with evidence text blobs), joined their credits, restored 1,000 aggregates, and kept 50.
+
+### Step 2: what most teams try first — and where it still breaks
+
+Before reaching for a new pattern, most teams try two obvious fixes on the existing code. Both help a little, and both hit a wall:
+
+1. **Add `ListOpen(ctx, caller, limit)` to `disputes.Store` returning `[]Dispute`, with `LIMIT 50 OFFSET ...` and a full index on `(merchant_id, opened_at)`.**
+   Three problems remain right away:
+   - **Wrong shape.** A `Dispute` aggregate owns full `evidence` text and individual `EarlyCredit` structs so rule 5 can sum them during writes. A list screen only wants a credit count and total — loading `[]Dispute` drags blobs nobody shows and invites callers to mutate list items.
+   - **A full index carries dead history.** Adding a full index `disputes_full_merchant_opened_idx` on `(merchant_id, opened_at)` took **6,184 kB** (over 6 MB) on our 200,000-row table. Ninety-five percent of those entries are closed rows the daily worklist never reads.
+   - **`OFFSET` slows down and drops rows under live writes.** On page 100 (`OFFSET 5000`), PostgreSQL walks and discards 5,000 rows every time — **0.81 ms** (range 0.77–0.85 ms) versus **0.30 ms** for a keyset cursor. Worse, if a dispute opens while Ana reads page 1, row 50 repeats on page 2; if one closes, row 51 shifts up and **Ana never sees it**.
+
+2. **Add a SQL helper query while leaving every write method directly on `*Service`.**
+   `Service` now has seven write operations plus `Get` and `Worklist`. Every operation needs structured logging without leaking evidence text, latency and error metrics, and safe retries on row-lock timeouts (`ErrBusy`). Copy-pasting that into nine methods buries business rules under plumbing.
+
+### Step 3: two shapes, one database
+
+In 2011, [Martin Fowler wrote up](https://martinfowler.com/bliki/CQRS.html) a pattern he first heard from Greg Young: **Command Query Responsibility Segregation (CQRS)**. As Fowler puts it, "At its heart is the notion that you can use a different model to update information than the model you use to read information."
+
+<Define term="CQRS">
+Command Query Responsibility Segregation: separating the code and data shapes that change state (commands) from the code and data shapes that read state (queries), so each side stays clean and fast for its own job.
+</Define>
+
+Notice what that definition does **not** say. CQRS does **not** require two databases, a message broker, eventual consistency, or event sourcing. Fowler explicitly notes that the two models "may share the same database, in which case the database acts as the communication between the two models."
+
+That is where we start in this chapter: **one PostgreSQL database, two Go models.**
+
+- **The write model** is `Dispute`, `Service`, `pgstore.Update`, and `pgstore`'s transaction hooks. Its job is correctness: lock one dispute, enforce rules 1 to 5, advance the version, commit the ledger hold.
+- **The read model** is `WorklistItem`, `GetWorklistQuery`, and `pgstore.ListWorklist`. Its job is speed and clarity: read only the columns the screen shows, skip closed rows through a partial index, paginate with a keyset cursor, and summarize credits only for the fifty rows on the page.
+
+Watch D-17 travel through both sides on the same PostgreSQL database: a command through its decorators to the locked row, and a worklist query past all of that:
+
+<RuntimeStage
+  title="One dispute through both sides of CQRS"
+  kicker="command decorators vs thin query"
+  width={500}
+  height={300}
+  zones={[
+    { id: "dec", label: "Command decorators", sub: "Log -> Metrics -> Retry", x: 10, y: 10, w: 235, h: 135, kind: "cpu" },
+    { id: "row", label: "Write path (disputes)", sub: "row lock + rules + hooks", x: 255, y: 10, w: 235, h: 135, kind: "wait" },
+    { id: "qry", label: "Query side", sub: "GetWorklistQuery", x: 10, y: 155, w: 235, h: 135, kind: "chan" },
+    { id: "idx", label: "Partial index", sub: "416 kB · open only", x: 255, y: 155, w: 235, h: 135, kind: "exit" }
+  ]}
+  actors={[
+    { id: "cmd", label: "Send D-17", kind: "g", tag: "W" },
+    { id: "saved", label: "D-17 v2", kind: "value" },
+    { id: "q", label: "Worklist", kind: "g", tag: "R" },
+    { id: "out", label: "50 rows", kind: "value" }
+  ]}
+  events={[
+    { at: 0, id: "cmd", to: "dec", state: "running", hot: ["dec"], note: "Acme sends evidence for D-17. SendEvidenceCmd enters Logging, Metrics, and Retry (retrying only ErrBusy)." },
+    { at: 0, id: "saved", to: "" },
+    { at: 0, id: "q", to: "" },
+    { at: 0, id: "out", to: "" },
+    { at: 2.6, id: "cmd", to: "row", state: "parked", hot: ["row"], note: "The write path locks D-17 FOR UPDATE, loads credits, enforces rules 1 to 5 on Dispute, and runs ledger hooks." },
+    { at: 5.2, id: "cmd", to: "", hot: ["row", "dec"], beat: "solution", note: "One commit saves D-17 at version 2. Logging and Metrics record the finished command on the way back out." },
+    { at: 5.2, id: "saved", to: "row" },
+    { at: 7.8, id: "q", to: "qry", state: "running", hot: ["qry"], note: "Now Ana opens her worklist. Her query skips Service, row locks, Dispute.Restore, and every write hook." },
+    { at: 10.2, id: "q", to: "idx", state: "running", hot: ["idx"], note: "ListWorklist walks 50 open IDs straight off the 416 kB partial index and sums early credits for those 50 alone." },
+    { at: 10.2, id: "out", to: "idx" },
+    { at: 12.6, id: "q", to: "", hot: ["qry"], beat: "solution", note: "Fifty thin WorklistItem rows return in 0.29 ms and 0.051 MiB — showing D-17's new state with zero evidence blobs loaded." },
+    { at: 12.6, id: "out", to: "qry" }
+  ]}
+  caption="Both paths share one PostgreSQL database. Only commands pay for decorators, row locks, Restore, and hooks; queries go straight to the partial index."
+/>
+
+When somebody wants to see the ledger's holds and the card network's side next to each dispute, as in [chapter 20](/track-disputes/event-read-models), SQL joins across module tables would violate [chapter 12](/track-disputes/module-boundaries)'s module boundaries. *That* is when the read model moves onto events and a table of its own. Today, every column Ana needs already lives inside `disputes` and `early_credits`, so staying on one database gives us an 88× speedup with zero eventual consistency.
+
+<QuickCheck
+  question="Why does CQRS in chapter 13 share the same PostgreSQL database instead of keeping a second read database synced over a broker?"
+  options={[
+    "PostgreSQL cannot replicate data to a second database",
+    "CQRS only works when both models share one database",
+    "All columns the worklist needs live inside the disputes module today, so a dedicated SQL read model gets the 88x speedup without adding eventual consistency or broker complexity before we need it",
+    "Generic decorators do not work with two databases"
+  ]}
+  answer={2}
+  explain="Split only as far as the problem demands. While every column belongs to the disputes module, one database gives instant consistency and tiny partial indexes. Separate event-fed read tables earn their complexity in chapter 20, when one screen needs three modules."
+/>
+
+## Commands, Queries and Events
+
+*Stop 2 of 6.*
+
+### Step 1: three kinds of message, three different contracts
+
+Before writing a single generic handler, pause and look at the three words that show up in every domain-driven and event-driven codebase: **command**, **query**, and **event**. Beginners mix them up constantly, and mixing them up causes real production bugs.
+
+<Define term="Command">
+An instruction asking the system to make a change, named as an imperative verb (`OpenDisputeCmd`, `SendEvidenceCmd`). A command has **one** handler, which checks the business rules and **may refuse**.
+</Define>
+
+<Define term="Query">
+A question asking for information (`GetDisputeQuery`, `GetWorklistQuery`). A query changes nothing, takes no write locks, and returns a view shaped for the caller.
+</Define>
+
+<Define term="Event">
+A record of a fact that already happened, named in the past tense (`DisputeOpened`, `EvidenceSent`). An event has **zero, one, or many** listeners, and **cannot be refused** — history has already occurred.
+</Define>
+
+Keep those three contracts side by side:
+
+| Kind | Grammar | Who handles it | Can it be refused? | Example at Meridian |
+|---|---|---|---|---|
+| **Command** | Imperative ("do this") | Exactly one handler | Yes (`409 too_late`, `422 validation_failed`) | `SendEvidenceCmd`, `GiveEarlyCreditCmd` |
+| **Query** | Question ("show me") | One read handler | Only on bad input or auth (`400`, `401`, `422`) | `GetDisputeQuery`, `GetWorklistQuery` |
+| **Event** | Past tense ("this happened") | Zero, one, or many listeners | Never (a listener may fail and retry, not undo the fact) | `DisputeOpened`, `EvidenceSent` (chapter 15) |
+
+### Step 2: what goes wrong when one is dressed up as the other
+
+Look at the two ways teams accidentally disguise one as the other:
+
+1. **Dressing a command up as an event.**
+   Suppose someone publishes an event called `EvidenceSubmittedRequested` onto a pub/sub topic instead of calling a command handler. Two bad things happen at once:
+   - **Nobody owns the refusal.** If Acme Coffee clicks "Send" ten seconds after the deadline, who tells Acme `409 too_late`? A pub/sub publisher returns as soon as the broker accepts the bytes; the caller never hears the refusal.
+   - **Two listeners can both act on it.** Events allow any number of subscribers. If a refactor accidentally leaves two consumers subscribed to `EvidenceSubmittedRequested`, both race to mutate D-17. A command must have **one** owner.
+
+2. **Dressing an event up as a command.**
+   Now flip the mistake. Inside `disputes.Service.Open`, somebody calls `notify.SendRoundOpenedCmd` and `analytics.RecordNewDisputeCmd` directly — or emits command messages addressed to `notify` and `ledger` by name.
+   Now the disputes module has to know **who cares** whenever a dispute opens. Every time a new team wants to react to an opened dispute (say, chapter 21's archive or a fraud monitor), you have to open `disputes` and add another command call. That breaks [chapter 12](/track-disputes/module-boundaries)'s module boundaries. When something has already happened, publish an **event** ("D-17 opened") and let listeners decide what commands of their own to run.
+
+### Step 3: commands over a broker — and why the caller loses the answer
+
+Wait: can you ever send a **command** over a message broker? Yes! Many Go systems — including [Part 3 chapter 8 on Watermill](/part-3/watermill), which builds both command and event processors over a broker — send commands through a queue when the work is slow, spiky, or calls a flaky third-party partner. Chapter 16 will do this for passing evidence to the card network (`network.pass_evidence_on`): a queue smooths bursts and retries when the network is down, with one dedicated handler reading from that queue.
+
+**But putting a command on a broker changes the contract with the caller completely.** Watch what happens when Acme sends evidence through a synchronous command handler versus through a brokered command queue:
+
+<RuntimeStage
+  title="Sync command, event fan-out, and brokered command"
+  kicker="commands vs events"
+  width={500}
+  height={300}
+  zones={[
+    { id: "caller", label: "Caller (HTTP)", sub: "Acme or staff", x: 10, y: 10, w: 235, h: 135, kind: "cpu" },
+    { id: "broker", label: "Broker queue", sub: "async hand-off", x: 255, y: 10, w: 235, h: 135, kind: "queue" },
+    { id: "handler", label: "Command handler", sub: "checks rules", x: 10, y: 155, w: 235, h: 135, kind: "wait" },
+    { id: "subs", label: "Event listeners", sub: "notify, archive", x: 255, y: 155, w: 235, h: 135, kind: "plain" }
+  ]}
+  actors={[
+    { id: "c1", label: "sync cmd", kind: "g", tag: "1" },
+    { id: "ev", label: "event", kind: "value" },
+    { id: "c2", label: "async cmd", kind: "g", tag: "2" }
+  ]}
+  events={[
+    { at: 0, id: "c1", to: "caller", state: "running", hot: ["caller", "handler"], note: "1) Sync command: Acme sends SendEvidenceCmd directly to App.SendEvidence. HTTP waits for the single handler." },
+    { at: 0, id: "ev", to: "" },
+    { at: 0, id: "c2", to: "" },
+    { at: 2.4, id: "c1", to: "handler", state: "running", hot: ["handler"], beat: "solution", note: "Handler checks the deadline immediately. If late, HTTP returns 409 too_late right now. If valid, it commits and returns 200." },
+    { at: 4.8, id: "c1", to: "caller", state: "done", hot: ["subs"], note: "2) Event: after commit, EvidenceSent fans out to any number of listeners (notify, archive). None of them can refuse the fact." },
+    { at: 4.8, id: "ev", to: "subs" },
+    { at: 7.2, id: "c2", to: "caller", state: "running", hot: ["caller", "broker"], note: "3) Brokered command: HTTP drops SendEvidenceCmd onto a queue and returns 202 Accepted at once. The HTTP connection closes." },
+    { at: 9.2, id: "c2", to: "broker", state: "runnable", hot: ["broker"], note: "Seconds later, the worker pulls the command from the queue and runs the rules." },
+    { at: 11.4, id: "c2", to: "handler", state: "parked", hot: ["handler"], beat: "problem", note: "Deadline passed! The handler refuses with too_late — but the HTTP caller already got 202 and hung up. Nobody is there to hear the refusal." }
+  ]}
+  caption="A brokered command decouples timing at the cost of the synchronous answer: HTTP returns 202 Accepted before the business rules even run."
+/>
+
+Look at that last beat. When a command goes over a broker:
+1. The HTTP handler can only return **`202 Accepted`** ("your message reached the queue"), never `200 OK` with the updated `Dispute` or `409 too_late`.
+2. If a business rule refuses the command two seconds later, the original caller is already gone. You now have to build a second mechanism — polling a job-status endpoint, a Server-Sent Events stream, or a callback webhook — to deliver the bad news.
+3. For a user clicking "Submit evidence" or Farah clicking "Give $20.00 early credit", losing immediate feedback makes the product worse for zero benefit.
+
+**Rule of thumb:** keep commands that enforce user-facing business rules **synchronous** (in-process through `App`, returning a real success or refusal over HTTP). Put commands on a **broker** only when the caller genuinely wants fire-and-forget queueing (background jobs, partner retries, rate-limited outbound calls) and can live with `202 Accepted`.
+
+<QuickCheck
+  question="A teammate proposes putting POST /disputes/{id}/evidence onto NATS so the API responds in 1 ms, then checking the 7-day evidence deadline in a background worker. What does the merchant lose?"
+  options={[
+    "PostgreSQL cannot run inside a background worker",
+    "The HTTP caller gets 202 Accepted before the deadline rule runs, so a late submission is no longer refused on the HTTP response — the merchant needs a separate status poll or notification to learn it failed",
+    "Events cannot have more than one listener",
+    "The worker loses access to the dispute ID"
+  ]}
+  answer={1}
+  explain="Brokered commands trade immediate feedback for decoupling. Once HTTP returns 202 Accepted, the connection is gone; any business refusal discovered later by the worker has no caller waiting for it."
+/>
+
+## Generic Decorators
+
+*Stop 3 of 6. In the practice download, these are steps 1 and 2.*
+
+### Step 1: one interface for every command and query
+
+To wrap logging, metrics, and retries around all nine operations without repeating ourselves, every command and query needs the same Go shape. With Go generics, that shape is twenty-three lines in `internal/disputes/cqrs/cqrs.go`:
+
+```go
+// internal/disputes/cqrs/cqrs.go
+// Package cqrs separates commands (requests to change state) from queries
+// (questions that only read state), and wraps both with generic decorators.
+package cqrs
+
+import "context"
+
+// A Handler runs one command or one query. Commands return the new state or a
+// refusal; queries read without changing anything.
+type Handler[In, Out any] interface {
+	Handle(ctx context.Context, in In) (Out, error)
+}
+
+// HandlerFunc adapts a plain function to a Handler.
+type HandlerFunc[In, Out any] func(ctx context.Context, in In) (Out, error)
+
+// Handle implements Handler.
+func (f HandlerFunc[In, Out]) Handle(ctx context.Context, in In) (Out, error) {
+	return f(ctx, in)
+}
+
+// A Decorator wraps a Handler with cross-cutting work such as logging, timing
+// or retries, without touching the rules inside.
+type Decorator[In, Out any] func(Handler[In, Out]) Handler[In, Out]
+```
+
+Notice where this package lives: `internal/disputes/cqrs`, **inside** the disputes module rather than as a new top-level `internal/cqrs`. Remember [chapter 12](/track-disputes/module-boundaries)'s context map in `internal/contextmap/map.go`: `disputes` is allowed to import `failure`, `money`, `rulebook`, and its own subpackages. Keeping `cqrs` inside `internal/disputes` means `TestMeridian` stays green without weakening the module map or creating a dumping-ground `internal/common` package.
+
+Notice also how `Handler[In, Out]` mirrors `http.Handler` and `http.HandlerFunc` from the standard library — except the input type `In` and output type `Out` are checked by the compiler. You cannot accidentally pass a `GetWorklistQuery` to `app.SendEvidence`, and you never need a type assertion or a string-keyed command bus map (`map[string]any`).
+
+### Step 2: `Chain`, `Logging`, and `Metrics` (Step 13-1)
+
+A decorator takes a `Handler[In, Out]` and returns a new `Handler[In, Out]` that does something before or after calling `next.Handle`. `Chain` stacks any number of them in readable, outermost-first order:
+
+<CodeWalk title="Stacking decorators without leaking secrets" steps={[
+  { lines: "2-12", note: "Chain loops backwards from the end of decorators so the first decorator you pass runs outermost. A nil decorator is skipped cleanly." },
+  { lines: "16-20", note: "When log is nil, Logging returns next untouched — zero extra wrapper allocation in tests that don't configure a logger." },
+  { lines: "21-28", note: "Logging measures took and logs only op and duration on success. Notice what it never prints: in! Merchant evidence text and caller tokens never hit log files." },
+  { lines: "29-39", note: "Errors are split using chapter 5's failure.KindOf: conflicts log at Warn with their code, business refusals (not_found, validation_failed, too_late) log at Info, and unexpected broken errors log at Error." },
+  { lines: "46-58", note: "Metrics wraps next and always calls observe(name, took, err), whether the handler succeeded or returned an error, so error-rate dashboards see failures too." }
+]}>
+
+```go
+// internal/disputes/cqrs/chain.go
+// Chain wraps base with decorators, outermost first: Chain(base, first, second)
+// runs first before second, and second before base.
+func Chain[In, Out any](base Handler[In, Out], decorators ...Decorator[In, Out]) Handler[In, Out] {
+	h := base
+	for i := len(decorators) - 1; i >= 0; i-- {
+		if decorators[i] != nil {
+			h = decorators[i](h)
+		}
+	}
+	return h
+}
+
+// Logging records each call's name, duration and error kind/code. It never prints
+// the command or query struct itself, so merchant evidence and tokens stay out of logs.
+func Logging[In, Out any](log *slog.Logger, name string) Decorator[In, Out] {
+	return func(next Handler[In, Out]) Handler[In, Out] {
+		if log == nil {
+			return next
+		}
+		return HandlerFunc[In, Out](func(ctx context.Context, in In) (Out, error) {
+			start := time.Now()
+			out, err := next.Handle(ctx, in)
+			took := time.Since(start)
+			if err == nil {
+				log.Info("handled", "op", name, "took", took)
+				return out, nil
+			}
+			kind := failure.KindOf(err)
+			if e, ok := errors.AsType[*failure.Error](err); ok && kind != failure.KindBroken {
+				if kind == failure.KindConflict {
+					log.Warn("conflict", "op", name, "code", e.Code, "took", took, "err", err)
+				} else {
+					log.Info("refused", "op", name, "kind", kind, "code", e.Code, "took", took)
+				}
+				return out, err
+			}
+			log.Error("failed", "op", name, "took", took, "err", err)
+			return out, err
+		})
+	}
+}
+
+// Metrics measures how long each call took and passes the name, duration and error
+// to observe, whether the call succeeded or failed.
+func Metrics[In, Out any](name string, observe func(name string, took time.Duration, err error)) Decorator[In, Out] {
+	return func(next Handler[In, Out]) Handler[In, Out] {
+		if observe == nil {
+			return next
+		}
+		return HandlerFunc[In, Out](func(ctx context.Context, in In) (Out, error) {
+			start := time.Now()
+			out, err := next.Handle(ctx, in)
+			observe(name, time.Since(start), err)
+			return out, err
+		})
+	}
+}
+```
+
+</CodeWalk>
+
+Why did we refuse to log `in`? Because in Go it is tempting to write `log.Info("handled", "op", name, "cmd", in)`. The day you do that, every courier delivery record containing a customer's home address (`SendEvidenceCmd.Text`) lands in plaintext inside your log aggregator. Logging only the operation name, error kind/code, and duration gives operators everything they need for dashboards without leaking merchant data.
+
+### Step 3: retry only what can pass (Step 13-2)
+
+When two writers touch D-17 in the same millisecond, one waits on `SELECT ... FOR UPDATE`. If the lock takes longer than `lock_timeout` (3 seconds in `cmd/disputesd/main.go`), PostgreSQL cancels the waiting statement and `pgstore` translates it into `disputes.ErrBusy`. Trying that exact same command again 20 milliseconds later will probably succeed.
+
+So a retry decorator sounds obvious — until you look closely at **which errors must never be retried**.
+
+Here is the generic `Retry` decorator in `internal/disputes/cqrs/retry.go`:
+
+```go
+// internal/disputes/cqrs/retry.go
+// Retry runs next up to tries times when shouldRetry(err) is true, waiting pause
+// between attempts. It stops right away if ctx is cancelled.
+func Retry[In, Out any](tries int, pause time.Duration, shouldRetry func(error) bool) Decorator[In, Out] {
+	if tries < 1 {
+		tries = 1
+	}
+	return func(next Handler[In, Out]) Handler[In, Out] {
+		if tries == 1 || shouldRetry == nil {
+			return next
+		}
+		return HandlerFunc[In, Out](func(ctx context.Context, in In) (Out, error) {
+			var zero Out
+			for attempt := 1; ; attempt++ {
+				out, err := next.Handle(ctx, in)
+				if err == nil || attempt >= tries || !shouldRetry(err) {
+					return out, err
+				}
+				if pause <= 0 {
+					if ctx.Err() != nil {
+						return zero, ctx.Err()
+					}
+					continue
+				}
+				timer := time.NewTimer(pause)
+				select {
+				case <-ctx.Done():
+					timer.Stop()
+					return zero, ctx.Err()
+				case <-timer.C:
+				}
+			}
+		})
+	}
+}
+```
+
+Notice two defensive details in `Retry`:
+- It never uses `time.Sleep(pause)`. If the HTTP client hangs up or the server receives `SIGTERM`, `select` on `<-ctx.Done()` stops the timer and returns `ctx.Err()` right away instead of sleeping through shutdown.
+- It does not decide which errors are retryable itself. The domain passes `shouldRetry`.
+
+Now look at `disputes.IsRetryable` in `internal/disputes/retryable.go` — the single most important five-line decision in stop 3:
+
+```go
+// internal/disputes/retryable.go
+// IsRetryable reports whether running the exact same command again a moment later
+// could succeed. Only transient lock/serialization contention (ErrBusy) qualifies.
+//
+// ErrOutdated shares KindConflict with ErrBusy, yet is permanent: the dispute's
+// version only goes up, so re-sending the same command can never match seen_version.
+// Business refusals such as ErrTooMuch and ErrNotWon are likewise permanent.
+func IsRetryable(err error) bool {
+	return errors.Is(err, ErrBusy)
+}
+```
+
+Two traps are hidden in that one line:
+
+- **Trap 1: retrying by `failure.KindConflict`.** Both `ErrBusy` and `ErrOutdated` (from [chapter 9](/track-disputes/aggregates)) have `KindConflict`, because both map to HTTP `409 Conflict`. Yet `ErrOutdated` means Farah inspected version 2 of D-17, and someone else already moved D-17 to version 3. Versions only go up. Retrying `GiveEarlyCreditCmd{SeenVersion: 2}` three times cannot ever match version 3 — it wastes three database transactions and adds 40 ms.
+- **Trap 2: retrying business refusals.** `ErrTooMuch` (rule 5 exceeded), `ErrNotWon` (round 2 requested before the outcome arrived, [chapter 10](/track-disputes/rules-as-data)), `ErrTooLate`, `ErrAlreadySent`, `ErrNotFound`, and `*ValidationError` are all permanent answers from the rules. Never retry them automatically in an HTTP request decorator.
+- **What about `ErrGivenBefore` and `ErrRoundOpened`?** As [chapter 9](/track-disputes/aggregates) and [chapter 10](/track-disputes/rules-as-data) established, `Service` already converts those idempotent repeats into `nil` before returning, so decorators never even see them.
+
+<UnderTheHood title="Why Retry sits inside Logging and Metrics, and outside pgstore hooks">
+
+Look at the decorator stack in `internal/disputes/commands.go`:
+
+```go
+// internal/disputes/commands.go
+func wrapCmd[In, Out any](name string, opts AppOptions, fn func(context.Context, In) (Out, error)) cqrs.Handler[In, Out] {
+	return cqrs.Chain(
+		cqrs.HandlerFunc[In, Out](fn),
+		cqrs.Logging[In, Out](opts.Log, name),
+		cqrs.Metrics[In, Out](name, opts.Observe),
+		cqrs.Retry[In, Out](opts.RetryTries, opts.RetryPause, IsRetryable),
+	)
+}
+
+func wrapQuery[In, Out any](name string, opts AppOptions, fn func(context.Context, In) (Out, error)) cqrs.Handler[In, Out] {
+	return cqrs.Chain(
+		cqrs.HandlerFunc[In, Out](fn),
+		cqrs.Logging[In, Out](opts.Log, name),
+		cqrs.Metrics[In, Out](name, opts.Observe),
+	)
+}
+```
+
+Two boundaries matter here:
+
+1. **Order of decorators.** `Logging` and `Metrics` sit *outside* `Retry`. If attempt 1 hits `ErrBusy` and attempt 2 succeeds 20 ms later, the caller experienced one successful call that took 21 ms — so `Logging` writes one `handled` line and `Metrics` records one success. If you put `Retry` outside `Logging`, every transient hiccup logs a spurious `Warn conflict` and counts as two requests in your metrics!
+2. **Boundary with `pgstore` hooks.** A decorator wraps `Service` from the outside. It never sees `pgstore`'s transaction hooks (`book` from [chapter 12](/track-disputes/module-boundaries), or the outbox hook in chapter 17). That is intentional: when `Retry` re-runs `Service.GiveEarlyCredit` after `ErrBusy`, the failed transaction already rolled back cleanly, including any hooks inside it, so the retry runs a brand-new transaction from scratch.
+
+Notice also that `wrapQuery` does not wrap queries in `Retry`: reads never take row locks, so they cannot hit `ErrBusy` lock timeouts, and keeping them off the retry wrapper makes the write-vs-read difference explicit in the types.
+
+</UnderTheHood>
+
+### Step 4: `App` puts every command and query in one typed struct
+
+Here is how `internal/disputes/commands.go` groups all seven commands and two queries into `App`:
+
+```go
+// internal/disputes/commands.go
+// AppOptions configures the decorators and read models for App.
+type AppOptions struct {
+	Log        *slog.Logger
+	Observe    func(name string, took time.Duration, err error)
+	RetryTries int           // <= 1 disables automatic retries on commands
+	RetryPause time.Duration // pause between transient retries
+	Worklist   WorklistReader
+}
+
+// App groups every dispute command and query as typed CQRS handlers wrapped with
+// logging, metrics and selective retry decorators. A decorator around the service
+// sees none of pgstore's transaction hooks.
+type App struct {
+	Open            cqrs.Handler[OpenDisputeCmd, Dispute]
+	SendEvidence    cqrs.Handler[SendEvidenceCmd, Dispute]
+	Accept          cqrs.Handler[AcceptDisputeCmd, Dispute]
+	RecordOutcome   cqrs.Handler[RecordOutcomeCmd, Dispute]
+	Withdraw        cqrs.Handler[WithdrawDisputeCmd, Dispute]
+	OpenSecondRound cqrs.Handler[OpenSecondRoundCmd, Dispute]
+	GiveEarlyCredit cqrs.Handler[GiveEarlyCreditCmd, Dispute]
+
+	Get      cqrs.Handler[GetDisputeQuery, Dispute]
+	Worklist cqrs.Handler[GetWorklistQuery, WorklistPage]
+}
+```
+
+And a practical testing tip from step 13-2: the tests for `Retry` use Go's `testing/synctest` so a 20 ms retry pause runs in microseconds instead of sleeping on wall time. Remember from [chapter 10](/track-disputes/rules-as-data) that `synctest.Test` starts its fake clock on **1 January 2000** — twenty-six years before our oldest rulebook edition (`2026-01-01`). Whenever a `synctest` test constructs a `disputes.Service`, pass a 2027 clock function (`func() time.Time { return time.Date(2027, time.March, 1, 9, 0, 0, 0, time.UTC) }`) so `Open` finds the right rules!
+
+<QuickCheck
+  question="A developer simplifies IsRetryable to return failure.KindOf(err) == failure.KindConflict. What goes wrong during a finance early-credit check?"
+  options={[
+    "ErrOutdated also has KindConflict, so Retry re-runs GiveEarlyCreditCmd three times with the same stale seen_version, even though a dispute's version only goes up and it can never succeed",
+    "ErrBusy is no longer retried",
+    "Logging stops recording conflicts",
+    "The database transaction stays open across retries"
+  ]}
+  answer={0}
+  explain="ErrOutdated is a conflict with a human's stale screen, not a momentary lock. Retrying the exact same command with the same seen_version can never match the newer version in PostgreSQL."
+/>
+
+## The Worklist Read Model
+
+*Stop 4 of 6. In the practice download, this is step 3.*
+
+### Step 1: design the read shape for the screen, not the aggregate
+
+Now we build the read model that replaces `worklistViaAggregates`. Ask first: what does Ana's worklist table actually show?
+
+- Dispute ID, merchant ID, payment ID, amount (cents + currency), reason, status, round (`1` or `2`), version
+- `opened_at` and `evidence_due_at`
+- Two tiny numbers about early credits: **how many** (`EarlyCreditCount`) and **how much in total** (`EarlyCreditMinor`)
+
+Notice what is **not** on that list: `evidence` (480 bytes to several kilobytes of courier text), `first_evidence`, `first_due_at`, `case_ref`, `answer_by`, and the slice of individual `EarlyCredit` rows.
+
+Here are the types in `internal/disputes/worklist.go`:
+
+```go
+// internal/disputes/worklist.go
+// WorklistItem is one row of the disputes worklist read model. It carries only the
+// fields a list screen needs — never evidence text blobs or full credit histories.
+type WorklistItem struct {
+	ID               ID
+	MerchantID       MerchantID
+	PaymentID        PaymentID
+	Amount           money.Money
+	Reason           string
+	Status           Status
+	OpenedAt         time.Time
+	EvidenceDueAt    time.Time
+	Round            int
+	EarlyCreditCount int
+	EarlyCreditMinor int64
+	Version          int64
+}
+
+// GetWorklistQuery asks for one page of the disputes worklist.
+type GetWorklistQuery struct {
+	Caller     Caller
+	MerchantID MerchantID // staff filter only; merchants always see only Caller.MerchantID
+	Status     string     // "", "open", "all", or one status name
+	Sort       string     // "", "due", or "opened"
+	Limit      int        // 0 means DefaultWorklistLimit (50); valid range 1..MaxWorklistLimit (200)
+	Cursor     string     // opaque keyset token from the previous page's NextCursor
+}
+
+// WorklistPage is one keyset-paginated slice of the worklist.
+type WorklistPage struct {
+	Items      []WorklistItem
+	NextCursor string
+}
+
+// WorklistReader reads the worklist directly from storage without loading aggregates.
+type WorklistReader interface {
+	ListWorklist(ctx context.Context, q GetWorklistQuery) (WorklistPage, error)
+}
+```
+
+Before any SQL runs, `NormalizeWorklist` validates the query parameters and enforces [chapter 4](/track-disputes/repositories-transactions)'s merchant isolation rule in one place, shared by both `memstore` and `pgstore`:
+
+```go
+// internal/disputes/worklist.go
+	// Empty caller sees nothing.
+	if !q.Caller.Staff && !q.Caller.Network && q.Caller.MerchantID == "" {
+		return NormalizedWorklist{Empty: true}, nil
+	}
+
+	out := NormalizedWorklist{
+		Status: status,
+		Sort:   sortBy,
+		Limit:  limit,
+		Cursor: cur,
+	}
+	if q.Caller.Staff || q.Caller.Network {
+		if q.MerchantID != "" {
+			out.MerchantID = q.MerchantID
+		} else {
+			out.AllowAllMerchants = true
+		}
+	} else {
+		// Merchants always see only their own disputes, ignoring any MerchantID query filter.
+		out.MerchantID = q.Caller.MerchantID
+	}
+	return out, nil
+```
+
+If Acme Coffee (`M-4`) calls `GET /disputes?merchant_id=M-9`, `NormalizeWorklist` ignores `M-9` and pins `out.MerchantID` to `M-4`. Then `pgstore.ListWorklist` puts `d.merchant_id = $1` straight into the SQL `WHERE` clause. As in [chapter 4](/track-disputes/repositories-transactions), another merchant's disputes never even cross the database wire.
+
+### Step 2: partial indexes that ignore 190,000 closed rows
+
+In Meridian's table, 95% of all rows are closed history (`closed_at IS NOT NULL`), while 95% of worklist traffic asks for **open** disputes (`closed_at IS NULL`).
+
+PostgreSQL supports **partial indexes** — an index built over only the rows that match a `WHERE` predicate. As the [PostgreSQL documentation (section 11.8)](https://www.postgresql.org/docs/current/indexes-partial.html) explains, excluding common or uninteresting rows "reduces the size of the index, which will speed up those queries that do use the index" and "will also speed up many table update operations because the index does not need to be updated in all cases."
+
+Migration `0013_worklist_index.sql` creates two tiny partial indexes for our two worklist access patterns:
+
+```sql
+-- internal/disputes/pgstore/migrations/0013_worklist_index.sql
+-- Partial indexes for the disputes worklist. Only open disputes (closed_at IS NULL)
+-- enter these indexes, so closed history never slows down the daily worklist.
+CREATE INDEX disputes_worklist_open_idx
+    ON disputes (merchant_id, opened_at)
+    WHERE closed_at IS NULL;
+
+CREATE INDEX disputes_worklist_due_idx
+    ON disputes (evidence_due_at, id COLLATE "C")
+    WHERE closed_at IS NULL;
+```
+
+Look at what each index does on our 200,000-row table:
+
+- **`disputes_worklist_open_idx` (`448 kB`):** indexes `(merchant_id, opened_at)` only for open rows. Compare that with the full index on `(merchant_id, opened_at)` we measured earlier: **6,184 kB** — **13.8× larger**! When a dispute closes (`closed_at` gets a value), its new row version gets no entry in this index. The old entry is dead, and PostgreSQL's `VACUUM` removes it later.
+- **`disputes_worklist_due_idx` (`416 kB`):** indexes `(evidence_due_at, id COLLATE "C")` only for open rows, matching the exact sort order of Ana's default staff screen (`ORDER BY evidence_due_at ASC, id COLLATE "C" ASC`).
+
+**One rule of PostgreSQL partial indexes trips people up every week:** the planner will only use a partial index if the query's `WHERE` clause **logically implies** the index predicate. Suppose Ana filters by `status = 'needs_evidence'`. We know from our `CHECK` constraints that every `needs_evidence` row has `closed_at IS NULL`, yet PostgreSQL's planner does **not** deduce `closed_at IS NULL` from `status = 'needs_evidence'` alone! If you omit `d.closed_at IS NULL`, PostgreSQL falls back to scanning the 91 MB table. So `pgstore/worklist.go` explicitly adds `d.closed_at IS NULL` for `open`, `needs_evidence`, and `evidence_sent`.
+
+### Step 3: keyset pagination, `COLLATE "C"`, and `LEFT JOIN LATERAL`
+
+Watch what happens to page 2 when a brand-new dispute arrives at the top while Ana is reading page 1:
+
+<RuntimeStage
+  title="Pages by number against pages by a cursor"
+  kicker="new row arrives at the top"
+  width={500}
+  height={300}
+  zones={[
+    { id: "list", label: "Worklist (newest first)", sub: "live rows", x: 10, y: 10, w: 235, h: 135, kind: "queue" },
+    { id: "p1", label: "Page 1 seen", sub: "2 rows", x: 255, y: 10, w: 235, h: 135, kind: "exit" },
+    { id: "p2", label: "Page 2 query", sub: "OFFSET vs cursor", x: 10, y: 155, w: 235, h: 135, kind: "cpu" },
+    { id: "got", label: "What Ana sees", sub: "on page 2", x: 255, y: 155, w: 235, h: 135, kind: "wait" }
+  ]}
+  actors={[
+    { id: "d20", label: "D-20", kind: "value" },
+    { id: "d19", label: "D-19", kind: "value" },
+    { id: "d18", label: "D-18", kind: "value" },
+    { id: "d21", label: "D-21 new", kind: "value" },
+    { id: "dup", label: "D-19 x2!", kind: "value" },
+    { id: "ok", label: "D-18,D-17", kind: "value" }
+  ]}
+  events={[
+    { at: 0, id: "d20", to: "p1", hot: ["p1"], note: "Ana loads page 1 (2 per page). She sees D-20 and D-19 while D-18 waits next in the worklist." },
+    { at: 0, id: "d19", to: "p1" },
+    { at: 0, id: "d18", to: "list" },
+    { at: 0, id: "d21", to: "" },
+    { at: 0, id: "dup", to: "" },
+    { at: 0, id: "ok", to: "" },
+    { at: 2.5, id: "d21", to: "list", hot: ["list"], beat: "problem", note: "Before Ana clicks Next, a brand-new dispute D-21 opens at the top of the worklist." },
+    { at: 5.0, id: "dup", to: "p2", hot: ["p2"], beat: "problem", note: "Page by number (OFFSET 2): PostgreSQL counts past D-21 and D-20, then returns D-19 a second time." },
+    { at: 7.4, id: "dup", to: "got", hot: ["got"], beat: "problem", note: "Ana sees D-19 twice because row numbers shifted when D-21 arrived at the top." },
+    { at: 9.8, id: "dup", to: "", hot: ["p2"], note: "Now page by cursor: page 1 ended at (opened_at, id) of D-19, so page 2 asks for rows strictly older than D-19." },
+    { at: 9.8, id: "ok", to: "p2" },
+    { at: 12.2, id: "ok", to: "got", hot: ["got"], beat: "solution", note: "D-21 sits above D-19, so the index skips it and returns D-18 and D-17 — zero duplicates and 0.30 ms at page 100." }
+  ]}
+  caption="OFFSET counts from the top of a moving list. A keyset cursor anchors to the last row Ana actually saw."
+/>
+
+Now read `pgstore.ListWorklist` carefully. Four SQL techniques work together inside one query:
+
+<CodeWalk title="Reading fifty worklist rows out of 200,000" steps={[
+  { lines: "20-24", note: "Merchant isolation stays inside SQL: AllowAllMerchants is true only for staff/network without a merchant filter." },
+  { lines: "26-36", note: "For open, needs_evidence, and evidence_sent, we include d.closed_at IS NULL so PostgreSQL matches the partial indexes." },
+  { lines: "38-43", note: "Both ORDER BY clauses include a tie-breaker on id COLLATE \"C\", so two disputes due at the exact same second still have a deterministic order that matches Go's strings.Compare on every OS locale." },
+  { lines: "45-53", note: "Keyset cursor comparison uses SQL tuple inequality: (evidence_due_at, id) > ($at, $id) for ASC, or (opened_at, id) < ($at, $id) for DESC. No OFFSET scanning, and no skipped or repeated rows when new disputes arrive." },
+  { lines: "59", note: "Fetch Limit + 1 rows (51 for a page of 50). Seeing row 51 tells us there is a next page without running an expensive SELECT count(*)." },
+  { lines: "63-84", note: "The CTE page selects at most 51 dispute rows first, without touching the evidence column. Only for those 51 rows does LEFT JOIN LATERAL aggregate early_credits. Then the outer ORDER BY guarantees final row order after the join." },
+  { lines: "94-104", note: "If 51 rows came back, trim to 50 and encode the 50th item's sort timestamp and ID into NextCursor." }
+]}>
+
+```go
+// internal/disputes/pgstore/worklist.go
+func (s *Store) ListWorklist(ctx context.Context, q disputes.GetWorklistQuery) (disputes.WorklistPage, error) {
+	norm, err := disputes.NormalizeWorklist(q)
+	if err != nil {
+		return disputes.WorklistPage{}, err
+	}
+	if norm.Empty {
+		return disputes.WorklistPage{}, nil
+	}
+
+	var (
+		where []string
+		args  []any
+	)
+	arg := func(v any) string {
+		args = append(args, v)
+		return fmt.Sprintf("$%d", len(args))
+	}
+
+	// Merchant scoping always lives in SQL. When AllowAllMerchants is false,
+	// norm.MerchantID is either the merchant's own token or staff's explicit filter.
+	if !norm.AllowAllMerchants {
+		where = append(where, "d.merchant_id = "+arg(string(norm.MerchantID)))
+	}
+
+	switch norm.Status {
+	case "open":
+		where = append(where, "d.closed_at IS NULL")
+	case "all":
+		// no status filter
+	case "needs_evidence", "evidence_sent":
+		// Adding closed_at IS NULL lets Postgres use the partial open indexes.
+		where = append(where, "d.closed_at IS NULL", "d.status = "+arg(norm.Status))
+	default:
+		where = append(where, "d.status = "+arg(norm.Status))
+	}
+
+	orderBy := `d.evidence_due_at ASC, d.id COLLATE "C" ASC`
+	outerOrder := `p.evidence_due_at ASC, p.id COLLATE "C" ASC`
+	if norm.Sort == disputes.SortByOpened {
+		orderBy = `d.opened_at DESC, d.id COLLATE "C" DESC`
+		outerOrder = `p.opened_at DESC, p.id COLLATE "C" DESC`
+	}
+
+	if norm.Cursor != nil {
+		atArg := arg(norm.Cursor.At)
+		idArg := arg(string(norm.Cursor.ID))
+		if norm.Sort == disputes.SortByOpened {
+			where = append(where, fmt.Sprintf(`(d.opened_at, d.id COLLATE "C") < (%s, %s COLLATE "C")`, atArg, idArg))
+		} else {
+			where = append(where, fmt.Sprintf(`(d.evidence_due_at, d.id COLLATE "C") > (%s, %s COLLATE "C")`, atArg, idArg))
+		}
+	}
+
+	whereSQL := ""
+	if len(where) > 0 {
+		whereSQL = "WHERE " + strings.Join(where, " AND ")
+	}
+	limitArg := arg(norm.Limit + 1)
+
+	// Select only the page first inside the CTE so the LATERAL sum over early_credits
+	// runs for at most Limit+1 rows, never for the entire table.
+	query := fmt.Sprintf(`
+		WITH page AS (
+			SELECT d.id, d.merchant_id, d.payment_id, d.amount_cents, d.currency,
+			       d.reason, d.status, d.opened_at, d.evidence_due_at,
+			       d.second_opened_at, d.version
+			FROM disputes d
+			%s
+			ORDER BY %s
+			LIMIT %s
+		)
+		SELECT p.id, p.merchant_id, p.payment_id, p.amount_cents, p.currency,
+		       p.reason, p.status, p.opened_at, p.evidence_due_at,
+		       p.second_opened_at, p.version,
+		       COALESCE(c.cnt, 0)::int       AS early_credit_count,
+		       COALESCE(c.total, 0)::bigint  AS early_credit_cents
+		FROM page p
+		LEFT JOIN LATERAL (
+			SELECT count(*) AS cnt, sum(ec.amount_cents) AS total
+			FROM early_credits ec
+			WHERE ec.dispute_id = p.id
+		) c ON true
+		ORDER BY %s`, whereSQL, orderBy, limitArg, outerOrder)
+
+	rows, err := s.pool.Query(ctx, query, args...)
+	if err != nil {
+		return disputes.WorklistPage{}, trouble("list worklist", err)
+	}
+	defer rows.Close()
+
+	// ...
+
+	var next string
+	if len(items) > norm.Limit {
+		items = items[:norm.Limit]
+		last := items[len(items)-1]
+		at := last.EvidenceDueAt
+		if norm.Sort == disputes.SortByOpened {
+			at = last.OpenedAt
+		}
+		next = disputes.EncodeCursor(norm.Sort, at, last.ID)
+	}
+	return disputes.WorklistPage{Items: items, NextCursor: next}, nil
+}
+```
+
+</CodeWalk>
+
+Let's verify with `EXPLAIN` on our 200,000-row PostgreSQL database that the planner really chooses our partial indexes:
+
+```text
+EXPLAIN staff open by due:
+  Limit  (cost=0.29..66.30 rows=51 width=118)
+    ->  Index Scan using disputes_worklist_due_idx on disputes  (cost=0.29..12856.91 rows=9933 width=118)
+
+EXPLAIN merchant M-4 open by opened:
+  Limit  (cost=193.10..193.22 rows=49 width=118)
+    ->  Sort  (cost=193.10..193.22 rows=49 width=118)
+          Sort Key: opened_at DESC, id COLLATE "C" DESC
+          ->  Bitmap Heap Scan on disputes  (cost=4.66..191.72 rows=49 width=118)
+                Recheck Cond: ((merchant_id = 'M-4'::text) AND (closed_at IS NULL))
+                ->  Bitmap Index Scan on disputes_worklist_open_idx  (cost=0.00..4.65 rows=49 width=0)
+                      Index Cond: (merchant_id = 'M-4'::text)
+```
+
+Both plans hit the partial indexes immediately: the staff worklist walks 51 entries straight off `disputes_worklist_due_idx` with **no sort step at all**, and Acme Coffee's worklist reads M-4's 49 open pointers from `disputes_worklist_open_idx` instead of scanning 950 closed disputes.
+
+And because step 13-3 also adds `storetest.RunWorklist`, the exact same contract test suite runs against both `memstore` and `pgstore` — proving tenant isolation, status filters, tie-broken sorting, keyset pagination without gaps or duplicates during live inserts, early-credit totals, and rejection of cursors from the wrong sort order.
+
+<QuickCheck
+  question="Why does pgstore.ListWorklist wrap the disputes query inside WITH page AS (... LIMIT $N+1) before joining early_credits with LEFT JOIN LATERAL?"
+  options={[
+    "PostgreSQL forbids LEFT JOIN without a CTE",
+    "To lock the early_credits table while reading",
+    "Because sqlc requires a CTE for every query",
+    "So PostgreSQL computes early_credits counts and sums for at most Limit+1 rows on the current page, rather than aggregating credits for all 200,000 disputes before cutting to 50"
+  ]}
+  answer={3}
+  explain="Paging first shrinks the join input from 200,000 disputes to 51. The LATERAL subquery then runs 51 tiny index lookups on early_credits (dispute_id) instead of scanning the entire credits table."
+/>
+
+## Wiring Contract and CLI
+
+*Stop 5 of 6. In the practice download, this is step 4.*
+
+### Step 1: a contract change that only adds
+
+Adding `GET /disputes` takes nothing away from anybody, so the version of our API, written in `api/openapi.yaml`, moves from `4.0.0` to `4.1.0` (`oasdiff breaking` reports zero breaking changes):
+
+```yaml
+# api/openapi.yaml
+  /disputes:
+    get:
+      operationId: listDisputes
+      summary: List disputes on the worklist
+      description: |
+        Returns one page of the disputes worklist, sorted by urgency (`due`, the
+        default) or recency (`opened`). By default only open disputes are shown.
+        A merchant always sees only its own disputes, regardless of `merchant_id`.
+      parameters:
+        - name: merchant_id
+          in: query
+          description: Filter by merchant. Staff only; ignored for merchant tokens.
+          schema:
+            type: string
+          example: M-4
+        # ...
+        - name: limit
+          in: query
+          description: Maximum items on one page (default 50, at most 200).
+          schema:
+            type: integer
+            minimum: 1
+            maximum: 200
+          example: 50
+        - name: cursor
+          in: query
+          description: Opaque keyset token returned as `next_cursor` by the previous page.
+          schema:
+            type: string
+      responses:
+        '200':
+          description: One page of the worklist.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/WorklistPage'
+        '400':
+          $ref: '#/components/responses/BadQuery'
+        # ...
+```
+
+Notice we did **not** add any field to the existing `Dispute` JSON schema, so every existing client and `TestWire` stay untouched.
+
+### Step 2: the non-string query parameter trap in `oapi-codegen`
+
+For the first time in our contract, we added a **non-string query parameter**: `limit` has `type: integer`. Watch what happens by default when a caller sends `GET /disputes?limit=abc`:
+
+`oapi-codegen`'s generated wrapper parses `limit` *before* calling your `ListDisputes` method. When `strconv.Atoi("abc")` fails, the default wrapper calls `http.Error(w, err.Error(), 400)` — returning **plain text** instead of our structured JSON error, and returning `400` even to a caller who never sent a valid Bearer token!
+
+`httpapi.NewApp` fixes both by wiring `ErrorHandlerFunc: s.badParam`:
+
+```go
+// internal/disputes/httpapi/api.go
+// New returns the whole API as one handler backed directly by service.
+func New(service *disputes.Service, tokens Tokens, log *slog.Logger) http.Handler {
+	return NewApp(disputes.NewApp(service, disputes.AppOptions{}), tokens, log)
+}
+
+// NewApp returns the whole API backed by a decorated CQRS App.
+func NewApp(app *disputes.App, tokens Tokens, log *slog.Logger) http.Handler {
+	s := server{app: app, tokens: tokens, log: log}
+	return api.HandlerWithOptions(s, api.StdHTTPServerOptions{
+		ErrorHandlerFunc: s.badParam,
+	})
+}
+
+// badParam turns query or path parameter binding errors into our JSON error shape
+// instead of oapi-codegen's plain-text 400. Unauthenticated callers still get 401.
+func (s server) badParam(w http.ResponseWriter, r *http.Request, err error) {
+	if _, aerr := s.tokens.caller(r); aerr != nil {
+		s.refuse(w, r, aerr)
+		return
+	}
+	s.refuse(w, r, &disputes.Error{
+		Kind: kindUnreadable,
+		Code: "bad_query",
+		Text: "a query parameter could not be read: " + err.Error(),
+	})
+}
+```
+
+And notice `httpapi.New` stays intact with `AppOptions{}` so every earlier chapter's tests keep their exact behavior without needing edits.
+
+Now look at `ListDisputes` in `internal/disputes/httpapi/worklist.go`:
+
+```go
+// internal/disputes/httpapi/worklist.go
+// ListDisputes serves GET /disputes from the worklist query handler.
+func (s server) ListDisputes(w http.ResponseWriter, r *http.Request, params api.ListDisputesParams) {
+	caller, err := s.tokens.caller(r)
+	if err != nil {
+		s.refuse(w, r, err)
+		return
+	}
+	q := disputes.GetWorklistQuery{Caller: caller}
+	// ...
+	page, err := s.app.Worklist.Handle(r.Context(), q)
+	if err != nil {
+		s.refuse(w, r, err)
+		return
+	}
+	out := api.WorklistPage{Items: make([]api.WorklistItem, len(page.Items))}
+	for i, it := range page.Items {
+		out.Items[i] = worklistItemToAPI(it)
+	}
+	if page.NextCursor != "" {
+		next := page.NextCursor
+		out.NextCursor = &next
+	}
+	writeJSON(w, http.StatusOK, out)
+}
+```
+
+Look at `make([]api.WorklistItem, len(page.Items))`. In Go, a `nil` slice marshals to JSON `null`, while a non-nil empty slice marshals to `[]`. Allocating with length `len(page.Items)` guarantees an empty worklist always returns `{"items":[]}`, matching the OpenAPI contract (`items` is a required array) so clients never crash iterating over `null`.
+
+### Step 3: wiring `disputesd` and `disputesctl`
+
+In `cmd/disputesd/main.go`, notice **where** we capture `worklist`:
+
+```go
+// cmd/disputesd/main.go
+func run(ctx context.Context, ln net.Listener, s settings) error {
+	mem := memstore.New()
+	var (
+		store    disputes.Store          = mem
+		worklist disputes.WorklistReader = mem
+		records  network.Records         = network.NewMemoryRecords()
+		pool     *pgxpool.Pool
+	)
+	ping := func(context.Context) error { return nil } // memory always answers
+	if s.databaseURL == "" {
+		s.log.Warn("DATABASE_URL isn't set: disputes are kept in memory, and a restart loses them")
+	} else {
+		// ...
+		pg := pgstore.New(pool, book)
+		store, worklist, records, ping = pg, pg, pgrecords.New(pool), pool.Ping
+		// ...
+	}
+
+	if s.mail == nil {
+		s.mail = notify.Log{To: s.log}
+	}
+	store = telling{Store: store, letters: notify.New(s.mail), log: s.log}
+
+	var bridge *networkBridge
+	if s.networkURL != "" {
+		// ...
+		store = passing{Store: store, bridge: bridge, log: s.log}
+	}
+	svc := disputes.NewService(store, s.now)
+	app := disputes.NewApp(svc, disputes.AppOptions{
+		Observe:    s.observe,
+		RetryTries: 3,
+		RetryPause: 20 * time.Millisecond,
+		Worklist:   worklist,
+	})
+	// ...
+	mux := http.NewServeMux()
+	mux.Handle("/", httpapi.NewApp(app, s.tokens, s.log))
+```
+
+Look closely at that wiring order. `store` gets wrapped with `telling` (chapter 12's merchant letters) and `passing` (chapter 11's network pass-on), both of which watch writes. `worklist` is captured straight from `mem` or `pg` **before** those wrappers, so a read query talks straight to the database reader without touching write-side wrappers.
+
+And staff can now inspect the queue from the terminal in `cmd/disputesctl/main.go`:
+
+```go
+// cmd/disputesctl/main.go
+	case command == "worklist" && len(args) <= 3:
+		var params api.ListDisputesParams
+		// ...
+		res, err := client.ListDisputesWithResponse(ctx, &params)
+		if err != nil {
+			return err
+		}
+		if res.JSON200 == nil {
+			return report(out, res, nil)
+		}
+		for _, it := range res.JSON200.Items {
+			fmt.Fprintf(out, "%s  %-14s  %-5s  %s  due %s  credits %d\n",
+				it.ID, it.Status, it.MerchantID, formatAmount(it.AmountCents, it.Currency),
+				it.EvidenceDueAt.UTC().Format(time.RFC3339), it.EarlyCreditCount)
+		}
+		if res.JSON200.NextCursor != nil && *res.JSON200.NextCursor != "" {
+			fmt.Fprintf(out, "next cursor: %s\n", *res.JSON200.NextCursor)
+		}
+		return nil
+```
+
+<QuickCheck
+  question="Why does cmd/disputesd/main.go pass worklist explicitly in AppOptions instead of letting NewApp unwrap store?"
+  options={[
+    "WorklistReader is a private interface",
+    "pgstore cannot implement both Store and WorklistReader",
+    "Because store is wrapped in telling and passing to react to writes, so store no longer implements WorklistReader — passing the underlying memstore or pgstore directly keeps read queries off write wrappers",
+    "AppOptions refuses a nil Worklist field even when store implements it"
+  ]}
+  answer={2}
+  explain="telling and passing embed disputes.Store (not WorklistReader). Capturing worklist from mem or pg before wrapping store makes the write/read separation clean and avoids passing read queries through write hooks."
+/>
+
+## What It Costs
+
+*Stop 6 of 6.*
+
+### Step 1: the numbers on 200,000 real disputes
+
+We ran the measurement program (`sh modules/track-disputes/measure.sh 13`, saved in `modules/track-disputes/out/ch13/worklist.txt`) seven times on 200,000 PostgreSQL disputes (10,000 open, 190,000 closed across 200 merchants):
+
+<MeasuredChart
+  title="Worklist latency on 200,000 disputes"
+  unit="ms"
+  better="lower"
+  xLabel="Query"
+  categories={[
+    "Staff page 1 (50 of 10k open)",
+    "Merchant M-4 page 1 (50 of 1k rows)",
+    "Deep page 100 (after 5,000 open rows)"
+  ]}
+  series={[
+    { name: "Aggregates / OFFSET 5000", values: [25.41, 13.23, 0.81] },
+    { name: "Worklist read model (partial index + cursor)", values: [0.29, 0.32, 0.30] }
+  ]}
+  caption="Medians of 7 runs on 200,000 disputes (10,000 open, 190,000 closed). Staff page 1 drops 88× in time and 306× in Go heap allocation (15.6 MiB to 0.051 MiB); deep page 100 stays flat at 0.30 ms instead of climbing with OFFSET."
+  source="sh modules/track-disputes/measure.sh 13 (out/ch13/worklist.txt), Apple M1 8-core, macOS 26.3.1, go1.27.4, PostgreSQL 17, 2026-12-31, 1-min load 4.33. Ranges: staff 24.15–28.70 vs 0.25–0.42 ms; M-4 12.27–15.54 vs 0.23–0.38 ms; page 100 0.77–0.85 vs 0.26–0.33 ms."
+/>
+
+And look at the storage footprint of the partial indexes next to a full index on the same 91 MB `disputes` table:
+
+<MeasuredChart
+  title="Index size on disk (200,000 disputes, 95% closed)"
+  unit="kB"
+  better="lower"
+  xLabel="PostgreSQL index"
+  categories={[
+    "Full index (merchant_id, opened_at)",
+    "Partial open index (WHERE closed_at IS NULL)",
+    "Partial due index (WHERE closed_at IS NULL)"
+  ]}
+  series={[
+    { name: "Size on disk", values: [6184, 448, 416] }
+  ]}
+  caption="Table disputes itself is 91 MB (94,961,664 bytes). Excluding closed disputes shrinks the worklist index by 13.8×, so the entire hot index stays pinned in PostgreSQL's shared buffers."
+  source="pg_relation_size() in sh modules/track-disputes/measure.sh 13 (out/ch13/worklist.txt), Apple M1 8-core, PostgreSQL 17, 2026-12-31."
+/>
+
+### Step 2: the real costs — measured, not guessed
+
+Every pattern has a bill. Here is what CQRS and decorators actually cost in our program:
+
+1. **Decorator overhead per call.** We timed 10,000 in-memory `Get` calls five times (`out/ch13/worklist.txt`):
+   - Direct `svc.Get`: median **152 ns/op** (range 149–154 ns)
+   - Decorated `app.Get` (`Logging` to `io.Discard` + `Metrics`): median **1,025 ns/op** (range 1,012–1,071 ns)
+   That is about **870 nanoseconds** per request — invisible beside a 290,000-nanosecond (0.29 ms) PostgreSQL round trip, yet noticeable if somebody ever wraps a tight inner loop doing millions of pure in-memory lookups per second. Do not wrap hot inner-loop helpers in `cqrs.Handler`.
+2. **More types and plumbing.** Separating commands and queries added `cqrs.go`, `chain.go`, `retry.go`, `retryable.go`, `commands.go`, `worklist.go`, and three `worklist.go` files across `memstore`, `pgstore`, and `httpapi`. Every new write operation now needs a command struct and a field on `App`.
+3. **Two shapes to keep in sync.** When chapter 22 adds the `expired` status or a future feature adds a summary column to the worklist, you must update both the write aggregate and `WorklistItem` (plus `pgstore/worklist.go` and `memstore/worklist.go`).
+4. **Extra write work for partial indexes.** Every `INSERT` or `UPDATE` of an open dispute maintains both partial indexes in PostgreSQL. Once `closed_at` is set, closed rows drop out and cost zero maintenance forever.
+
+### Step 3: when NOT to split into CQRS
+
+Martin Fowler's [CQRS article](https://martinfowler.com/bliki/CQRS.html) has a warning worth reading twice: "Despite these benefits, you should be very cautious about using CQRS. Many information systems fit well with the notion of an information base that is updated in the same way that it's read, adding CQRS to such a system can add significant complexity."
+
+Do **not** reach for CQRS when:
+
+- **Your screen matches your write struct.** Remember [chapter 7](/track-disputes/core-and-supporting)'s evidence text templates, or an admin settings page: the form you edit is the exact table row you display. Plain CRUD with one struct and one repository is shorter, clearer, and cheaper to maintain.
+- **Your table is tiny and has no blobs or summaries.** On a 500-row table with narrow columns, one `SELECT` and one struct already finishes in 0.2 ms. Measure before splitting.
+- **You are tempted to apply CQRS across an entire company.** Fowler explicitly advises applying CQRS "only on specific portions of a system (a BoundedContext in DDD lingo) and not the system as a whole." Inside Meridian, `disputes` splits its worklist read model; `rulebook` and `notify` do not.
+
+And remember what our chapter 13 worklist still **cannot** show: it reads only `disputes` and `early_credits`. It cannot display ledger balances or the network's pass-on timestamp without breaking [chapter 12](/track-disputes/module-boundaries)'s table boundary. [Chapter 20](/track-disputes/event-read-models) puts a second screen beside it, and feeds that one with events.
+
+<QuickCheck
+  question="Your team is building a small internal tool that stores 300 merchant webhook URLs and displays the same list in an admin table. Should you split it into CQRS command structs, decorators, and a separate read model?"
+  options={[
+    "Yes — every Go service should use CQRS everywhere for consistency",
+    "No — the read shape matches the write shape, the table is tiny, and there are no blobs or cross-entity summaries; plain CRUD is simpler and faster to change",
+    "Yes, because Go generics require CQRS",
+    "Only if you also add a message broker"
+  ]}
+  answer={1}
+  explain="CQRS pays off when write invariants and read shapes pull apart (like our 200,000-row worklist with evidence blobs and credit totals). When they match on a small table, CQRS adds files and indirection for nothing."
+/>
+
+## Exercises
+
+<Exercise n={1} title="Command, query, or event?" level="easy">
+
+Classify each of the five messages below as a **synchronous command**, a **brokered command**, a **query**, or an **event**. For each one, state whether a handler may refuse it and why.
+
+1. `OpenDisputeCmd` sent by `POST /disputes` when staff enter a manual dispute.
+2. `DisputeOpened` published after PostgreSQL commits D-17 so `notify` and `archive` can react.
+3. `PassEvidenceToNetworkCmd` queued after `SendEvidence` commits so a worker retries while the card network is down.
+4. `GetWorklistQuery` sent by `GET /disputes?status=open&sort=due`.
+5. `GiveEarlyCreditCmd` sent by Farah with `SeenVersion: 2`.
+
+<Solution>
+
+1. **Synchronous command.** May refuse (`422 validation_failed`, `403 not_allowed`). The caller needs the new dispute ID or validation errors right away on the HTTP response.
+2. **Event.** Never refused — D-17 is already committed in PostgreSQL. Any number of listeners (`notify`, `archive`, read models) may react independently; if a listener crashes, it retries without undoing D-17.
+3. **Brokered command.** Owned by one network worker handler. The merchant already received `200 OK` when Meridian saved the evidence; passing it to the external partner can wait on a queue and retry across network outages. (If the partner later says `RSP_LATE`, the worker records `lost` and books `MeridianPays` — no HTTP caller is waiting.)
+4. **Query.** Reads state without modifying any dispute or taking locks. Only rejects invalid query parameters (`400`/`422`) or missing auth (`401`).
+5. **Synchronous command.** May refuse (`409 outdated`, `409 too_much`, `422 other_currency`). Farah is looking at a screen and must see immediately whether the $20.00 credit was granted or refused.
+
+</Solution>
+
+</Exercise>
+
+<Exercise n={2} title="Flip the stack, break the dashboard" level="medium">
+
+Suppose a colleague changes `wrapCmd` in `internal/disputes/commands.go` in two ways:
+1. Moves `cqrs.Retry` **before** `cqrs.Logging` and `cqrs.Metrics` in `cqrs.Chain`.
+2. Changes `IsRetryable` to `return failure.KindOf(err) == failure.KindConflict`.
+
+Trace exactly what happens on:
+- **Case A:** `SendEvidenceCmd` hits `ErrBusy` once and succeeds on attempt 2 (20 ms later).
+- **Case B:** `GiveEarlyCreditCmd` fails with `ErrOutdated` (version 2 vs 3).
+
+<Solution>
+
+**Case A (`ErrBusy` then success):**
+Because `Retry` now runs outermost, it calls `Logging` and `Metrics` **twice**:
+- Attempt 1 logs `WARN conflict op=disputes.send_evidence code=busy` and reports an error to `Metrics`.
+- Attempt 2 logs `INFO handled op=disputes.send_evidence` and reports a success to `Metrics`.
+Your request counter double-counts the call, your error-rate graph spikes on a request that succeeded for the caller, and neither duration includes the full 20 ms wait the caller actually experienced.
+
+**Case B (`ErrOutdated`):**
+Because `ErrOutdated` has `KindConflict`, `Retry` runs the exact same `GiveEarlyCreditCmd` with `SeenVersion: 2` **three times**, sleeping 20 ms between each attempt. Every attempt loads the row, sees version 3, and fails again. With `Retry` outermost, you also emit three `WARN conflict` log lines and three failed metrics for one stale click — wasting database load and adding 40 ms of useless latency.
+
+Keeping `Logging` and `Metrics` outside `Retry` and restricting `IsRetryable` to `errors.Is(err, ErrBusy)` prevents both bugs.
+
+</Solution>
+
+</Exercise>
+
+<Exercise n={3} title="Why the partial index vanished" level="medium">
+
+A teammate adds a "waiting on merchant" tab to the UI that calls PostgreSQL directly with:
+
+```sql title="missing the partial predicate" noverify
+SELECT id, merchant_id, amount_cents, currency, evidence_due_at
+FROM disputes
+WHERE status = 'needs_evidence'
+ORDER BY evidence_due_at ASC
+OFFSET 200 LIMIT 50;
+```
+
+Two bugs show up in production on our 200,000-row table:
+1. `EXPLAIN` shows a **Seq Scan** over the entire 91 MB `disputes` table instead of using `disputes_worklist_due_idx`.
+2. While Ana reviews page 4, five disputes receive evidence and leave `needs_evidence`. When Ana clicks page 5, five disputes vanish without ever appearing on either page.
+
+Fix both bugs in one SQL query.
+
+<Solution>
+
+1. **Why the partial index was skipped:** `disputes_worklist_due_idx` is defined with `WHERE closed_at IS NULL`. Even though our `CHECK` constraint guarantees `needs_evidence` rows have `closed_at IS NULL`, PostgreSQL's planner does not infer that from `status = 'needs_evidence'` alone. Adding `AND closed_at IS NULL` matches the predicate and switches the plan to an `Index Scan using disputes_worklist_due_idx`.
+2. **Why five disputes vanished:** `OFFSET 200` counts 200 rows from the start *at the moment page 5 runs*. Removing five earlier rows shifts rows 201–205 up into positions 196–200, so `OFFSET 200` skips straight past them. Replacing `OFFSET` with a keyset cursor on `(evidence_due_at, id COLLATE "C")` anchors page 5 to the last item Ana saw on page 4:
+
+```sql title="partial index + keyset cursor" noverify
+SELECT id, merchant_id, amount_cents, currency, evidence_due_at
+FROM disputes
+WHERE closed_at IS NULL
+  AND status = 'needs_evidence'
+  AND (evidence_due_at, id COLLATE "C") > ($1, $2 COLLATE "C")
+ORDER BY evidence_due_at ASC, id COLLATE "C" ASC
+LIMIT 51;
+```
+
+</Solution>
+
+</Exercise>
+
+<Exercise n={4} title="A clinic waiting room (outside Meridian)" level="hard">
+
+Apply every idea from this chapter to a completely different system: a **city hospital clinic** with 500,000 historical appointments in PostgreSQL (only 120 patients are currently checked in today).
+
+Nurses check patients in, record triage priority (`urgent`, `standard`), update doctor notes (long clinical paragraphs), and mark visits `completed`. A wall screen in each department displays the next 20 waiting patients ordered by priority and check-in time, without showing private doctor notes.
+
+In your own words, design:
+1. Which actions are **synchronous commands**, which are **events**, and whether any command should go over a **broker** (and what the caller loses if it does).
+2. Which errors a generic `Retry` decorator may retry and which it must never retry (give one realistic permanent `KindConflict` error in a clinic).
+3. The **read model struct**, the **partial PostgreSQL index**, and the **keyset cursor** for the department waiting board — plus one case in the clinic where you would **not** use CQRS.
+
+<Solution>
+
+1. **Commands, events, and brokered commands:**
+   - **Synchronous commands:** `CheckInPatientCmd`, `UpdateTriageCmd`, `CompleteVisitCmd`. Each enforces rules (valid appointment, cannot complete an unchecked-in visit, cannot downgrade an already-completed visit) and must tell the nurse's screen immediately if refused.
+   - **Events:** `PatientCheckedIn`, `VisitCompleted`. Published after commit so billing, SMS reminders, and nightly clinic metrics react independently without the check-in handler knowing about them.
+   - **Brokered command (optional):** `GenerateDischargeSummaryPDFCmd` or `SendLabOrderToExternalLabCmd`. Slow external or PDF work fits a queue, because the doctor doesn't need to hold an HTTP request open for five seconds — knowing that HTTP returns `202 Accepted` and any later failure appears on a status badge rather than in the initial response.
+
+2. **Selective retries:**
+   - Retry **only** transient storage lock contention (`ErrBusy` / serialization failure) inside `Logging` and `Metrics`.
+   - Never retry permanent conflicts such as `ErrStaleChartVersion` (two nurses opened the same patient chart at version 4; nurse A saved version 5 with a drug allergy, so nurse B's save carrying `seen_version: 4` must fail immediately and force a refresh), nor business refusals like `ErrAlreadyCompleted` or `ErrUnknownPatient`.
+
+3. **Read model, partial index, keyset cursor, and where NOT to use CQRS:**
+   - **Read model:** `WaitingBoardItem{VisitID, DepartmentID, DisplayTicket, Priority, CheckedInAt, Version}` — omits clinical notes and patient medical history blobs completely.
+   - **Partial index:** `CREATE INDEX visits_waiting_idx ON visits (department_id, priority ASC, checked_in_at ASC, id COLLATE "C" ASC) WHERE status = 'waiting';`. Out of 500,000 rows, only ~120 waiting rows live in the index; completed visits drop out automatically.
+   - **Keyset cursor:** `(priority, checked_in_at, id COLLATE "C") > ($1, $2, $3 COLLATE "C")` with `LIMIT 21` and `department_id = $4` enforced in SQL, so checking in a new urgent patient never causes a waiting patient on page 2 to be skipped.
+   - **Where NOT to use CQRS:** The clinic's list of 18 department names and room numbers. That table has 18 tiny rows, no blobs, and the edit screen matches the display table — plain CRUD is cleaner and faster to maintain.
+
+</Solution>
+
+</Exercise>
+
+---
+
+## The Lab
+
+<Lab
+  title="The Repair Queue"
+  archetype="fix-it"
+  difficulty="guided"
+  points={100}
+  hintCost={10}
+  verify="self-check"
+  expect="ALL CHECKS PASS"
+  objective="A bike repair workshop uses CQRS decorators and a worklist query. Four bugs broke it: Chain stacks decorators backwards, Retry retries a permanent version conflict, ListQueue lets one shop ask for another shop's open tickets, and paging uses OFFSET so live arrivals duplicate rows across pages. Fix Chain, Retry, and ListQueue."
+  starter={`package main
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"slices"
+	"strings"
+)
+
+type Handler[In, Out any] interface {
+	Handle(ctx context.Context, in In) (Out, error)
+}
+
+type HandlerFunc[In, Out any] func(ctx context.Context, in In) (Out, error)
+
+func (f HandlerFunc[In, Out]) Handle(ctx context.Context, in In) (Out, error) {
+	return f(ctx, in)
+}
+
+type Decorator[In, Out any] func(Handler[In, Out]) Handler[In, Out]
+
+var (
+	ErrBusy     = errors.New("busy: row locked")
+	ErrOutdated = errors.New("outdated: version changed")
+	ErrClosed   = errors.New("closed: ticket already done")
+)
+
+// Chain should apply decorators outermost first: Chain(base, first, second)
+// runs first before second, and second before base.
+func Chain[In, Out any](base Handler[In, Out], decs ...Decorator[In, Out]) Handler[In, Out] {
+	h := base
+	for _, d := range decs {
+		if d != nil {
+			h = d(h)
+		}
+	}
+	return h
+}
+
+// Retry should try up to tries times ONLY when shouldRetry(err) is true,
+// and stop right away if ctx is cancelled.
+func Retry[In, Out any](tries int, shouldRetry func(error) bool) Decorator[In, Out] {
+	return func(next Handler[In, Out]) Handler[In, Out] {
+		return HandlerFunc[In, Out](func(ctx context.Context, in In) (Out, error) {
+			var out Out
+			var err error
+			for attempt := 0; attempt < tries; attempt++ {
+				out, err = next.Handle(ctx, in)
+				if err == nil {
+					return out, nil
+				}
+			}
+			return out, err
+		})
+	}
+}
+
+type Ticket struct {
+	ID      string
+	ShopID  string
+	DueHour int
+	Open    bool
+	Notes   string // long mechanic notes — omitted from QueueItem
+}
+
+type QueueItem struct {
+	ID      string
+	ShopID  string
+	DueHour int
+}
+
+type QueueQuery struct {
+	Staff      bool
+	CallerShop string // non-empty for a shop caller
+	FilterShop string // optional filter for staff only
+	Limit      int
+	Offset     int
+	AfterDue   int
+	AfterID    string
+	HasCursor  bool
+}
+
+type QueuePage struct {
+	Items     []QueueItem
+	NextDue   int
+	NextID    string
+	HasMore   bool
+}
+
+type Board struct {
+	tickets []Ticket
+}
+
+// ListQueue returns open tickets sorted by (DueHour ASC, ID ASC).
+// A shop caller must ONLY see tickets for CallerShop (ignoring FilterShop).
+// When HasCursor is true, return only tickets strictly after (AfterDue, AfterID)
+// instead of using Offset, and set HasMore/NextDue/NextID using Limit+1.
+func (b *Board) ListQueue(q QueueQuery) QueuePage {
+	shop := q.FilterShop
+	if !q.Staff && shop == "" {
+		shop = q.CallerShop
+	}
+	var open []QueueItem
+	for _, t := range b.tickets {
+		if !t.Open {
+			continue
+		}
+		if shop != "" && t.ShopID != shop {
+			continue
+		}
+		open = append(open, QueueItem{ID: t.ID, ShopID: t.ShopID, DueHour: t.DueHour})
+	}
+	slices.SortFunc(open, func(a, b QueueItem) int {
+		if a.DueHour != b.DueHour {
+			return a.DueHour - b.DueHour
+		}
+		return strings.Compare(a.ID, b.ID)
+	})
+	if q.Offset >= len(open) {
+		return QueuePage{Items: []QueueItem{}}
+	}
+	end := min(q.Offset+q.Limit, len(open))
+	return QueuePage{
+		Items:   open[q.Offset:end],
+		HasMore: end < len(open),
+	}
+}
+
+// ── checks: do not edit. Run to verify your fix. ──
+
+func main() {
+	failed := false
+	check := func(rule string, good bool) {
+		if !good {
+			fmt.Println("FAIL", rule)
+			failed = true
+		}
+	}
+
+	// 1. Decorator order: Chain(base, log, retry) runs log outside retry.
+	var trace []string
+	rec := func(name string) Decorator[string, string] {
+		return func(next Handler[string, string]) Handler[string, string] {
+			return HandlerFunc[string, string](func(ctx context.Context, in string) (string, error) {
+				trace = append(trace, "before:"+name)
+				out, err := next.Handle(ctx, in)
+				trace = append(trace, "after:"+name)
+				return out, err
+			})
+		}
+	}
+	base := HandlerFunc[string, string](func(ctx context.Context, in string) (string, error) {
+		trace = append(trace, "base")
+		return "ok", nil
+	})
+	h := Chain[string, string](base, rec("log"), rec("metrics"))
+	_, _ = h.Handle(context.Background(), "T-1")
+	check("Chain runs outermost decorator first (log -> metrics -> base)",
+		slices.Equal(trace, []string{"before:log", "before:metrics", "base", "after:metrics", "after:log"}))
+
+	// 2. Retry retries ErrBusy, never ErrOutdated or ErrClosed, and respects context.
+	isRetryable := func(err error) bool { return errors.Is(err, ErrBusy) }
+	busyCalls := 0
+	busyH := Chain[string, string](
+		HandlerFunc[string, string](func(ctx context.Context, in string) (string, error) {
+			busyCalls++
+			if busyCalls < 3 {
+				return "", ErrBusy
+			}
+			return "saved", nil
+		}),
+		Retry[string, string](3, isRetryable),
+	)
+	got, err := busyH.Handle(context.Background(), "T-1")
+	check("Retry succeeds on attempt 3 for transient ErrBusy", err == nil && got == "saved" && busyCalls == 3)
+
+	outdatedCalls := 0
+	outdatedH := Chain[string, string](
+		HandlerFunc[string, string](func(ctx context.Context, in string) (string, error) {
+			outdatedCalls++
+			return "", ErrOutdated
+		}),
+		Retry[string, string](3, isRetryable),
+	)
+	_, err = outdatedH.Handle(context.Background(), "T-1")
+	check("Retry stops after 1 attempt on permanent ErrOutdated", errors.Is(err, ErrOutdated) && outdatedCalls == 1)
+
+	cancelledCtx, cancel := context.WithCancel(context.Background())
+	cancel()
+	cancelCalls := 0
+	cancelH := Chain[string, string](
+		HandlerFunc[string, string](func(ctx context.Context, in string) (string, error) {
+			cancelCalls++
+			return "", ErrBusy
+		}),
+		Retry[string, string](3, isRetryable),
+	)
+	_, err = cancelH.Handle(cancelledCtx, "T-1")
+	check("Retry aborts immediately when context is cancelled", errors.Is(err, context.Canceled) && cancelCalls <= 1)
+
+	// 3. Shop isolation + keyset pagination across live inserts.
+	board := &Board{tickets: []Ticket{
+		{ID: "T-1", ShopID: "S-1", DueHour: 10, Open: true},
+		{ID: "T-2", ShopID: "S-2", DueHour: 11, Open: true},
+		{ID: "T-3", ShopID: "S-1", DueHour: 12, Open: true},
+		{ID: "T-4", ShopID: "S-1", DueHour: 12, Open: true},
+		{ID: "T-5", ShopID: "S-1", DueHour: 15, Open: true},
+		{ID: "T-9", ShopID: "S-1", DueHour: 9, Open: false}, // closed, never shown
+	}}
+
+	// Shop S-1 tries to peek at S-2 via FilterShop: must still see only S-1.
+	leak := board.ListQueue(QueueQuery{CallerShop: "S-1", FilterShop: "S-2", Limit: 10})
+	onlyS1 := len(leak.Items) == 4
+	for _, it := range leak.Items {
+		if it.ShopID != "S-1" {
+			onlyS1 = false
+		}
+	}
+	check("shop caller ignores FilterShop and sees only its own open tickets", onlyS1)
+
+	// Page 1 for staff (limit 2): expects T-1 (10), T-2 (11), HasMore=true, Next=(11, T-2).
+	p1 := board.ListQueue(QueueQuery{Staff: true, Limit: 2})
+	check("page 1 returns first 2 open tickets and sets keyset cursor",
+		len(p1.Items) == 2 && p1.Items[0].ID == "T-1" && p1.Items[1].ID == "T-2" &&
+			p1.HasMore && p1.NextDue == 11 && p1.NextID == "T-2")
+
+	// A new urgent ticket arrives BEFORE page 2 is fetched!
+	board.tickets = append(board.tickets, Ticket{ID: "T-0", ShopID: "S-2", DueHour: 8, Open: true})
+
+	// Page 2 using keyset cursor: must NOT repeat T-2; must return T-3 (12), T-4 (12).
+	p2 := board.ListQueue(QueueQuery{
+		Staff: true, Limit: 2, HasCursor: true, AfterDue: p1.NextDue, AfterID: p1.NextID,
+	})
+	check("keyset page 2 does not duplicate T-2 when T-0 arrives at the top",
+		len(p2.Items) == 2 && p2.Items[0].ID == "T-3" && p2.Items[1].ID == "T-4" &&
+			p2.HasMore && p2.NextDue == 12 && p2.NextID == "T-4")
+
+	// Page 3 using cursor (12, T-4): must return T-5 (15) with HasMore=false.
+	p3 := board.ListQueue(QueueQuery{
+		Staff: true, Limit: 2, HasCursor: true, AfterDue: p2.NextDue, AfterID: p2.NextID,
+	})
+	check("keyset page 3 returns final ticket with HasMore false",
+		len(p3.Items) == 1 && p3.Items[0].ID == "T-5" && !p3.HasMore)
+
+	if !failed {
+		fmt.Println("ALL CHECKS PASS")
+	}
+}`}
+  verifier="Verifies outermost-first decorator chaining, selective retry on ErrBusy (not ErrOutdated) with context cancellation, shop isolation, and keyset pagination under concurrent inserts. Prints ALL CHECKS PASS."
+  hints={[
+    "In Chain, iterate backwards from len(decs)-1 down to 0 so decs[0] wraps decs[1], which wraps base.",
+    "In Retry, check ctx.Err() before retrying, and stop immediately when !shouldRetry(err) or attempt >= tries-1.",
+    "In ListQueue, when !q.Staff always pin shop = q.CallerShop (ignoring FilterShop). Filter out items where t.DueHour < q.AfterDue || (t.DueHour == q.AfterDue && t.ID <= q.AfterID) when q.HasCursor is true, then take up to q.Limit items and set NextDue/NextID from the last returned item when len(open) > q.Limit."
+  ]}
+  flag="GO{read_models_skip_the_blobs}"
+>
+
+Run the starter before changing anything. Every failing line names the exact CQRS invariant that broke — decorator order, selective retry, tenant isolation, and stable keyset paging.
+
+</Lab>
+
+<Recap>
+
+- **Write models enforce rules; read models serve screens.** Restoring all 10,000 open disputes to show 50 of them took 25.41 ms and 15.6 MiB. A thin read model took 0.29 ms and 0.051 MiB on the same PostgreSQL database with 200,000 disputes.
+- **Commands, queries, and events are three different contracts.** A command has one handler and may refuse; a query changes nothing; an event records a past fact for any number of listeners. Putting a command on a broker returns `202 Accepted` before rules run, so the caller loses the immediate answer.
+- **One generic `Handler[In, Out]` wraps every operation cleanly.** Stack `Logging` and `Metrics` *outside* `Retry` so transient hiccups don't pollute logs or double-count metrics, and never log the raw command struct.
+- **Retry only what can pass.** `ErrBusy` is transient; `ErrOutdated` shares `KindConflict` yet is permanent because versions only go up. `ErrTooMuch` and `ErrNotWon` are permanent business refusals.
+- **Partial indexes ignore closed history.** Indexing `WHERE closed_at IS NULL` cut our worklist index from 6,184 kB to 448 kB (13.8× smaller) — and queries must include `closed_at IS NULL` so PostgreSQL's planner uses it.
+- **Keyset cursors with `COLLATE "C"` beat `OFFSET`.** They stay flat at 0.30 ms on page 100 and never skip or duplicate disputes when new ones open.
+- **CQRS has a price — don't pay it for plain CRUD.** Decorators add ~870 ns/op and split types; use CQRS only in bounded contexts where write invariants and read shapes genuinely pull apart.
+
+</Recap>
+
+<Scoreboard
+  streak={13}
+  items={[
+    { label: "Quick check: one database first", kind: "quiz", points: 10, done: false },
+    { label: "Quick check: brokered commands and 202", kind: "quiz", points: 10, done: false },
+    { label: "Quick check: ErrOutdated vs ErrBusy", kind: "quiz", points: 10, done: false },
+    { label: "Quick check: CTE + LEFT JOIN LATERAL", kind: "quiz", points: 10, done: false },
+    { label: "Quick check: wiring WorklistReader", kind: "quiz", points: 10, done: false },
+    { label: "Quick check: when plain CRUD wins", kind: "quiz", points: 10, done: false },
+    { label: "Exercise 1: command, query, or event?", kind: "exercise", points: 10, done: false },
+    { label: "Exercise 2: flip the stack", kind: "exercise", points: 15, done: false },
+    { label: "Exercise 3: vanished partial index", kind: "exercise", points: 15, done: false },
+    { label: "Exercise 4: a clinic waiting room", kind: "exercise", points: 20, done: false }
+  ]}
+  flag={{ label: "Lab: The Repair Queue", captured: false, points: 100 }}
+/>
+
+<Narrator>
+My card index by the door now fits in one coat pocket. Fifty mystery novels from March take half a second to find, and the bookshelf still doesn't sag. Please don't ask me to keep a card index for the three cookbooks on the kitchen counter — I can still count to three.
+</Narrator>
+
+You can now split any busy Go service into typed commands wrapped in safe generic decorators and a thin, partial-indexed, keyset-paged read model — and measure whether the split actually earns its keep before touching a message broker.
+
+Next, [chapter 14](/track-disputes/changing-old-systems) steps aside to modernize an old fee calculator already running in production; then chapter 15 begins replacing direct calls with events on a broker, and chapter 20 turns this worklist into a cross-module read model fed by those events.

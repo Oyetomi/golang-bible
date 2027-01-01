@@ -56,3 +56,12 @@ nats-server v2.15.4, nats.go v1.56.0, pgx v5.13.0, with other programs running. 
 
 "Every fifth kill" and "every third" are 182 and 350 of 1,000. A kill can lose at most one dispute, because each copy
 opens one at a time.
+
+## Second half (2026-12-31)
+
+- The session without a broker: `out/ch17/away.txt` (`measure/away`). 3 ms and 201 with the outbox.
+- The same with the program after chapter 16: 5,009 ms, 201, `message wasn't published ... context deadline exceeded` in the log, and the letter
+  leaves when the broker is back, because nats.go v1.56.0 keeps the publish in its reconnect buffer. Tried by hand on 2026-12-31, without an output file.
+- 400 kills for each version: `out/ch17/finished.txt` (`measure/finished`): 38 never and 10 twice of 11,760, against 0 and 3 of 9,580; 64 unsure.
+  The first run with 40 kills gave 9 and 0. Counts differ from run to run.
+- "fewer disputes in about the same time": both versions ran at the same moment, with the same number of kills and random pauses of 20 to 150 ms.

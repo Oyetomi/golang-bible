@@ -86,12 +86,34 @@ func (w Workspace) loadState() (*State, error) {
 	return st, nil
 }
 
+// saveState keeps what another dojo has finished in the meantime: the reader may
+// have one open in the editor and one in the browser. Nothing in here ever goes
+// from finished back to unfinished, so taking both is safe.
 func (w Workspace) saveState(st *State) error {
+	if disk, err := w.loadState(); err == nil {
+		for id, at := range disk.Done {
+			if st.Done[id].IsZero() {
+				st.Done[id] = at
+			}
+		}
+		for id, n := range disk.Hints {
+			st.Hints[id] = max(st.Hints[id], n)
+		}
+		for id, flag := range disk.Flags {
+			st.Flags[id] = flag
+		}
+	}
 	data, err := json.MarshalIndent(st, "", "  ")
 	if err != nil {
 		return err
 	}
-	return writeFile(w.meta("state.json"), append(data, '\n'))
+	// Written next to it and then renamed, so nobody reads half a file.
+	file := w.meta("state.json")
+	next := fmt.Sprintf("%s.%d", file, os.Getpid())
+	if err := writeFile(next, append(data, '\n')); err != nil {
+		return err
+	}
+	return os.Rename(next, file)
 }
 
 // prepare scaffolds an exercise into the workspace and returns FileStats

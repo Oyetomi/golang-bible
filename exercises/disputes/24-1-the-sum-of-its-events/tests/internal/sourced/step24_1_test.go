@@ -3,6 +3,8 @@ package sourced
 import (
 	"testing"
 	"time"
+
+	"meridian/internal/money"
 )
 
 // D-17, as it happened. Every step of this chapter uses it.
@@ -22,8 +24,8 @@ var (
 	}
 )
 
-func usd(cents int64) Money {
-	m, err := NewMoney(cents, "USD")
+func usd(cents int64) money.Money {
+	m, err := money.New(cents, "USD")
 	if err != nil {
 		panic(err)
 	}

@@ -8,6 +8,7 @@ package api
 import (
 	"bytes"
 	"context"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -55,14 +56,15 @@ type Dispute struct {
 	Reason string `json:"reason"`
 
 	// Status `needs_evidence` means that we wait for the merchant,
-	// `evidence_sent` that the merchant has answered, and `accepted` that
-	// the merchant gave up. With `won` the merchant keeps the money, and
-	// with `lost` the cardholder does. A dispute that was won can go back to
+	// `evidence_sent` that the merchant has answered, `accepted` that the
+	// merchant gave up, and `expired` that the merchant's time ran out.
+	// With `won` the merchant keeps the money, and with `lost` the
+	// cardholder does. A dispute that was won can go back to
 	// `needs_evidence` once, for a second round. There will be more words, so
 	// your program has to cope with one it doesn't know.
 	//
 	//
-	// Examples: needs_evidence, evidence_sent, accepted, won, lost
+	// Examples: needs_evidence, evidence_sent, accepted, expired, won, lost
 	Status string `json:"status"`
 
 	// OpenedAt When Meridian opened the dispute.
@@ -273,11 +275,91 @@ type SecondRound struct {
 	OpenedAt time.Time `json:"opened_at"`
 }
 
+// WorklistItem One dispute row on the worklist screen, without evidence text or credit histories.
+type WorklistItem struct {
+	// ID Our name for this dispute.
+	//
+	// Examples: D-17
+	ID string `json:"id"`
+
+	// MerchantID Who was paid.
+	//
+	// Examples: M-4
+	MerchantID string `json:"merchant_id"`
+
+	// PaymentID The disputed payment.
+	//
+	// Examples: P-88
+	PaymentID string `json:"payment_id"`
+
+	// AmountCents The disputed amount in minor units.
+	//
+	// Examples: 4250
+	AmountCents int64 `json:"amount_cents"`
+
+	// Currency Currency code of the dispute.
+	//
+	// Examples: USD
+	Currency string `json:"currency"`
+
+	// Reason Why the cardholder objected.
+	//
+	// Examples: goods_not_received
+	Reason string `json:"reason"`
+
+	// Status Current status of the dispute.
+	//
+	// Examples: needs_evidence
+	Status string `json:"status"`
+
+	// OpenedAt When Meridian opened the dispute.
+	//
+	// Examples: 2027-03-01T09:00:00Z
+	OpenedAt time.Time `json:"opened_at"`
+
+	// EvidenceDueAt Deadline for merchant evidence in the current round.
+	//
+	// Examples: 2027-03-08T09:00:00Z
+	EvidenceDueAt time.Time `json:"evidence_due_at"`
+
+	// Round Current round number (1 or 2).
+	//
+	// Examples: 1
+	Round int `json:"round"`
+
+	// EarlyCreditCount Number of early credits given on this dispute.
+	//
+	// Examples: 1
+	EarlyCreditCount int `json:"early_credit_count"`
+
+	// EarlyCreditCents Total early credits given on this dispute, in minor units.
+	//
+	// Examples: 2000
+	EarlyCreditCents int64 `json:"early_credit_cents"`
+
+	// Version Current version of the dispute.
+	//
+	// Examples: 2
+	Version int64 `json:"version"`
+}
+
+// WorklistPage One keyset-paginated page of the disputes worklist.
+type WorklistPage struct {
+	// Items Disputes on this page, in the requested order. Empty array when none match.
+	Items []WorklistItem `json:"items"`
+
+	// NextCursor Pass this as `cursor` to fetch the next page. Left out on the last page.
+	NextCursor *string `json:"next_cursor,omitempty"`
+}
+
 // DisputeID defines model for DisputeID.
 type DisputeID = string
 
 // BadJSON Why we refused a request.
 type BadJSON = Error
+
+// BadQuery Why we refused a request.
+type BadQuery = Error
 
 // Internal Why we refused a request.
 type Internal = Error
@@ -293,6 +375,25 @@ type Unauthenticated = Error
 
 // ValidationFailed Why we refused a request.
 type ValidationFailed = Error
+
+// ListDisputesParams defines parameters for ListDisputes.
+type ListDisputesParams struct {
+	// MerchantID Filter by merchant. Staff only; ignored for merchant tokens.
+	MerchantID *string `form:"merchant_id,omitempty" json:"merchant_id,omitempty"`
+
+	// Status `open` (default), `all`, or one status (`needs_evidence`,
+	// `evidence_sent`, `accepted`, `won`, `lost`).
+	Status *string `form:"status,omitempty" json:"status,omitempty"`
+
+	// Sort `due` (evidence due earliest first, default) or `opened` (newest first).
+	Sort *string `form:"sort,omitempty" json:"sort,omitempty"`
+
+	// Limit Maximum items on one page (default 50, at most 200).
+	Limit *int `form:"limit,omitempty" json:"limit,omitempty"`
+
+	// Cursor Opaque keyset token returned as `next_cursor` by the previous page.
+	Cursor *string `form:"cursor,omitempty" json:"cursor,omitempty"`
+}
 
 // OpenDisputeJSONRequestBody defines body for OpenDispute for application/json ContentType.
 type OpenDisputeJSONRequestBody = NewDispute
@@ -382,6 +483,15 @@ func WithRequestEditorFn(fn RequestEditorFn) ClientOption {
 
 // The interface specification for the client above.
 type ClientInterface interface {
+
+	// ListDisputes List disputes on the worklist
+	//
+	// Returns one page of the disputes worklist, sorted by urgency (`due`, the
+	// default) or recency (`opened`). By default only open disputes are shown.
+	// A merchant always sees only its own disputes, regardless of `merchant_id`.
+	//
+	// Corresponds with GET /disputes (the `ListDisputes` operationId).
+	ListDisputes(ctx context.Context, params *ListDisputesParams, reqEditors ...RequestEditorFn) (*http.Response, error)
 
 	// OpenDisputeWithBody Open a dispute
 	//
@@ -531,6 +641,25 @@ type ClientInterface interface {
 	//
 	// Corresponds with GET /healthz (the `Health` operationId).
 	Health(ctx context.Context, reqEditors ...RequestEditorFn) (*http.Response, error)
+}
+
+// ListDisputes List disputes on the worklist
+//
+// Returns one page of the disputes worklist, sorted by urgency (`due`, the
+// default) or recency (`opened`). By default only open disputes are shown.
+// A merchant always sees only its own disputes, regardless of `merchant_id`.
+//
+// Corresponds with GET /disputes (the `ListDisputes` operationId).
+func (c *Client) ListDisputes(ctx context.Context, params *ListDisputesParams, reqEditors ...RequestEditorFn) (*http.Response, error) {
+	req, err := NewListDisputesRequest(c.Server, params)
+	if err != nil {
+		return nil, err
+	}
+	req = req.WithContext(ctx)
+	if err := c.applyEditors(ctx, req, reqEditors); err != nil {
+		return nil, err
+	}
+	return c.Client.Do(req)
 }
 
 // OpenDisputeWithBody Open a dispute
@@ -810,6 +939,108 @@ func (c *Client) Health(ctx context.Context, reqEditors ...RequestEditorFn) (*ht
 		return nil, err
 	}
 	return c.Client.Do(req)
+}
+
+// NewListDisputesRequest constructs an http.Request for the ListDisputes method
+func NewListDisputesRequest(server string, params *ListDisputesParams) (*http.Request, error) {
+	var err error
+
+	serverURL, err := url.Parse(server)
+	if err != nil {
+		return nil, err
+	}
+
+	operationPath := "/disputes"
+	if operationPath[0] == '/' {
+		operationPath = "." + operationPath
+	}
+
+	queryURL, err := serverURL.Parse(operationPath)
+	if err != nil {
+		return nil, err
+	}
+
+	if params != nil {
+		// queryValues collects non-styled parameters (passthrough, JSON)
+		// that are safe to round-trip through url.Values.Encode().
+		queryValues := queryURL.Query()
+		// rawQueryFragments collects pre-encoded query fragments from
+		// styled parameters, preserving literal commas as delimiters
+		// per the OpenAPI spec (e.g. "color=blue,black,brown").
+		var rawQueryFragments []string
+
+		if params.MerchantID != nil {
+
+			if queryFrag, err := runtime.StyleParamWithOptions("form", true, "merchant_id", *params.MerchantID, runtime.StyleParamOptions{ParamLocation: runtime.ParamLocationQuery, Type: "string", Format: ""}); err != nil {
+				return nil, err
+			} else {
+				for _, qp := range strings.Split(queryFrag, "&") {
+					rawQueryFragments = append(rawQueryFragments, qp)
+				}
+			}
+
+		}
+
+		if params.Status != nil {
+
+			if queryFrag, err := runtime.StyleParamWithOptions("form", true, "status", *params.Status, runtime.StyleParamOptions{ParamLocation: runtime.ParamLocationQuery, Type: "string", Format: ""}); err != nil {
+				return nil, err
+			} else {
+				for _, qp := range strings.Split(queryFrag, "&") {
+					rawQueryFragments = append(rawQueryFragments, qp)
+				}
+			}
+
+		}
+
+		if params.Sort != nil {
+
+			if queryFrag, err := runtime.StyleParamWithOptions("form", true, "sort", *params.Sort, runtime.StyleParamOptions{ParamLocation: runtime.ParamLocationQuery, Type: "string", Format: ""}); err != nil {
+				return nil, err
+			} else {
+				for _, qp := range strings.Split(queryFrag, "&") {
+					rawQueryFragments = append(rawQueryFragments, qp)
+				}
+			}
+
+		}
+
+		if params.Limit != nil {
+
+			if queryFrag, err := runtime.StyleParamWithOptions("form", true, "limit", *params.Limit, runtime.StyleParamOptions{ParamLocation: runtime.ParamLocationQuery, Type: "integer", Format: ""}); err != nil {
+				return nil, err
+			} else {
+				for _, qp := range strings.Split(queryFrag, "&") {
+					rawQueryFragments = append(rawQueryFragments, qp)
+				}
+			}
+
+		}
+
+		if params.Cursor != nil {
+
+			if queryFrag, err := runtime.StyleParamWithOptions("form", true, "cursor", *params.Cursor, runtime.StyleParamOptions{ParamLocation: runtime.ParamLocationQuery, Type: "string", Format: ""}); err != nil {
+				return nil, err
+			} else {
+				for _, qp := range strings.Split(queryFrag, "&") {
+					rawQueryFragments = append(rawQueryFragments, qp)
+				}
+			}
+
+		}
+
+		if encoded := queryValues.Encode(); encoded != "" {
+			rawQueryFragments = append(rawQueryFragments, encoded)
+		}
+		queryURL.RawQuery = strings.Join(rawQueryFragments, "&")
+	}
+
+	req, err := http.NewRequest(http.MethodGet, queryURL.String(), nil)
+	if err != nil {
+		return nil, err
+	}
+
+	return req, nil
 }
 
 // NewOpenDisputeRequest calls the generic OpenDispute builder with application/json body
@@ -1179,6 +1410,17 @@ func WithBaseURL(baseURL string) ClientOption {
 // ClientWithResponsesInterface is the interface specification for the client with responses above.
 type ClientWithResponsesInterface interface {
 
+	// ListDisputesWithResponse List disputes on the worklist
+	//
+	// Returns one page of the disputes worklist, sorted by urgency (`due`, the
+	// default) or recency (`opened`). By default only open disputes are shown.
+	// A merchant always sees only its own disputes, regardless of `merchant_id`.
+	//
+	// Returns a wrapper object for the known response body format(s).
+	//
+	// Corresponds with GET /disputes (the `ListDisputes` operationId).
+	ListDisputesWithResponse(ctx context.Context, params *ListDisputesParams, reqEditors ...RequestEditorFn) (*ListDisputesResponse, error)
+
 	// OpenDisputeWithBodyWithResponse Open a dispute
 	//
 	// Only for Meridian's staff, because disputes come from the card network.
@@ -1333,6 +1575,75 @@ type ClientWithResponsesInterface interface {
 	//
 	// Corresponds with GET /healthz (the `Health` operationId).
 	HealthWithResponse(ctx context.Context, reqEditors ...RequestEditorFn) (*HealthResponse, error)
+}
+
+type ListDisputesResponse struct {
+	Body         []byte
+	HTTPResponse *http.Response
+	// JSON200 the response for an HTTP 200 `application/json` response
+	JSON200 *WorklistPage
+	// JSON400 the response for an HTTP 400 `application/json` response
+	JSON400 *BadQuery
+	// JSON401 the response for an HTTP 401 `application/json` response
+	JSON401 *Unauthenticated
+	// JSON422 the response for an HTTP 422 `application/json` response
+	JSON422 *ValidationFailed
+	// JSON500 the response for an HTTP 500 `application/json` response
+	JSON500 *Internal
+}
+
+// GetJSON200 returns the response for an HTTP 200 `application/json` response
+func (r ListDisputesResponse) GetJSON200() *WorklistPage {
+	return r.JSON200
+}
+
+// GetJSON400 returns the response for an HTTP 400 `application/json` response
+func (r ListDisputesResponse) GetJSON400() *BadQuery {
+	return r.JSON400
+}
+
+// GetJSON401 returns the response for an HTTP 401 `application/json` response
+func (r ListDisputesResponse) GetJSON401() *Unauthenticated {
+	return r.JSON401
+}
+
+// GetJSON422 returns the response for an HTTP 422 `application/json` response
+func (r ListDisputesResponse) GetJSON422() *ValidationFailed {
+	return r.JSON422
+}
+
+// GetJSON500 returns the response for an HTTP 500 `application/json` response
+func (r ListDisputesResponse) GetJSON500() *Internal {
+	return r.JSON500
+}
+
+// GetBody returns the raw response body bytes
+func (r ListDisputesResponse) GetBody() []byte {
+	return r.Body
+}
+
+// Status returns HTTPResponse.Status
+func (r ListDisputesResponse) Status() string {
+	if r.HTTPResponse != nil {
+		return r.HTTPResponse.Status
+	}
+	return http.StatusText(0)
+}
+
+// StatusCode returns HTTPResponse.StatusCode
+func (r ListDisputesResponse) StatusCode() int {
+	if r.HTTPResponse != nil {
+		return r.HTTPResponse.StatusCode
+	}
+	return 0
+}
+
+// ContentType is a convenience method to retrieve the Content-Type value from the HTTP response headers
+func (r ListDisputesResponse) ContentType() string {
+	if r.HTTPResponse != nil {
+		return r.HTTPResponse.Header.Get("Content-Type")
+	}
+	return ""
 }
 
 type OpenDisputeResponse struct {
@@ -1929,6 +2240,23 @@ func (r HealthResponse) ContentType() string {
 	return ""
 }
 
+// ListDisputesWithResponse List disputes on the worklist
+//
+// Returns one page of the disputes worklist, sorted by urgency (`due`, the
+// default) or recency (`opened`). By default only open disputes are shown.
+// A merchant always sees only its own disputes, regardless of `merchant_id`.
+//
+// Returns a wrapper object for the known response body format(s).
+//
+// Corresponds with GET /disputes (the `ListDisputes` operationId).
+func (c *ClientWithResponses) ListDisputesWithResponse(ctx context.Context, params *ListDisputesParams, reqEditors ...RequestEditorFn) (*ListDisputesResponse, error) {
+	rsp, err := c.ListDisputes(ctx, params, reqEditors...)
+	if err != nil {
+		return nil, err
+	}
+	return ParseListDisputesResponse(rsp)
+}
+
 // OpenDisputeWithBodyWithResponse Open a dispute
 //
 // Only for Meridian's staff, because disputes come from the card network.
@@ -2160,6 +2488,60 @@ func (c *ClientWithResponses) HealthWithResponse(ctx context.Context, reqEditors
 		return nil, err
 	}
 	return ParseHealthResponse(rsp)
+}
+
+// ParseListDisputesResponse parses an HTTP response from a ListDisputesWithResponse call
+func ParseListDisputesResponse(rsp *http.Response) (*ListDisputesResponse, error) {
+	bodyBytes, err := io.ReadAll(rsp.Body)
+	defer func() { _ = rsp.Body.Close() }()
+	if err != nil {
+		return nil, err
+	}
+
+	response := &ListDisputesResponse{
+		Body:         bodyBytes,
+		HTTPResponse: rsp,
+	}
+
+	switch {
+	case strings.Contains(rsp.Header.Get("Content-Type"), "json") && rsp.StatusCode == 200:
+		var dest WorklistPage
+		if err := runtime.JSONUnmarshal(bodyBytes, &dest); err != nil {
+			return nil, err
+		}
+		response.JSON200 = &dest
+
+	case strings.Contains(rsp.Header.Get("Content-Type"), "json") && rsp.StatusCode == 400:
+		var dest BadQuery
+		if err := runtime.JSONUnmarshal(bodyBytes, &dest); err != nil {
+			return nil, err
+		}
+		response.JSON400 = &dest
+
+	case strings.Contains(rsp.Header.Get("Content-Type"), "json") && rsp.StatusCode == 401:
+		var dest Unauthenticated
+		if err := runtime.JSONUnmarshal(bodyBytes, &dest); err != nil {
+			return nil, err
+		}
+		response.JSON401 = &dest
+
+	case strings.Contains(rsp.Header.Get("Content-Type"), "json") && rsp.StatusCode == 422:
+		var dest ValidationFailed
+		if err := runtime.JSONUnmarshal(bodyBytes, &dest); err != nil {
+			return nil, err
+		}
+		response.JSON422 = &dest
+
+	case strings.Contains(rsp.Header.Get("Content-Type"), "json") && rsp.StatusCode == 500:
+		var dest Internal
+		if err := runtime.JSONUnmarshal(bodyBytes, &dest); err != nil {
+			return nil, err
+		}
+		response.JSON500 = &dest
+
+	}
+
+	return response, nil
 }
 
 // ParseOpenDisputeResponse parses an HTTP response from a OpenDisputeWithResponse call
@@ -2635,6 +3017,9 @@ func ParseHealthResponse(rsp *http.Response) (*HealthResponse, error) {
 
 // ServerInterface represents all server handlers.
 type ServerInterface interface {
+	// ListDisputes List disputes on the worklist
+	// (GET /disputes)
+	ListDisputes(w http.ResponseWriter, r *http.Request, params ListDisputesParams)
 	// OpenDispute Open a dispute
 	// (POST /disputes)
 	OpenDispute(w http.ResponseWriter, r *http.Request)
@@ -2669,6 +3054,91 @@ type ServerInterfaceWrapper struct {
 }
 
 type MiddlewareFunc func(http.Handler) http.Handler
+
+// ListDisputes operation middleware
+func (siw *ServerInterfaceWrapper) ListDisputes(w http.ResponseWriter, r *http.Request) {
+
+	var err error
+	_ = err
+
+	// Parameter object where we will unmarshal all parameters from the context
+	var params ListDisputesParams
+
+	// ------------- Optional query parameter "merchant_id" -------------
+
+	err = runtime.BindQueryParameterWithOptions("form", true, false, "merchant_id", r.URL.Query(), &params.MerchantID, runtime.BindQueryParameterOptions{Type: "string", Format: ""})
+	if err != nil {
+		var requiredError *runtime.RequiredParameterError
+		if errors.As(err, &requiredError) {
+			siw.ErrorHandlerFunc(w, r, &RequiredParamError{ParamName: "merchant_id"})
+		} else {
+			siw.ErrorHandlerFunc(w, r, &InvalidParamFormatError{ParamName: "merchant_id", Err: err})
+		}
+		return
+	}
+
+	// ------------- Optional query parameter "status" -------------
+
+	err = runtime.BindQueryParameterWithOptions("form", true, false, "status", r.URL.Query(), &params.Status, runtime.BindQueryParameterOptions{Type: "string", Format: ""})
+	if err != nil {
+		var requiredError *runtime.RequiredParameterError
+		if errors.As(err, &requiredError) {
+			siw.ErrorHandlerFunc(w, r, &RequiredParamError{ParamName: "status"})
+		} else {
+			siw.ErrorHandlerFunc(w, r, &InvalidParamFormatError{ParamName: "status", Err: err})
+		}
+		return
+	}
+
+	// ------------- Optional query parameter "sort" -------------
+
+	err = runtime.BindQueryParameterWithOptions("form", true, false, "sort", r.URL.Query(), &params.Sort, runtime.BindQueryParameterOptions{Type: "string", Format: ""})
+	if err != nil {
+		var requiredError *runtime.RequiredParameterError
+		if errors.As(err, &requiredError) {
+			siw.ErrorHandlerFunc(w, r, &RequiredParamError{ParamName: "sort"})
+		} else {
+			siw.ErrorHandlerFunc(w, r, &InvalidParamFormatError{ParamName: "sort", Err: err})
+		}
+		return
+	}
+
+	// ------------- Optional query parameter "limit" -------------
+
+	err = runtime.BindQueryParameterWithOptions("form", true, false, "limit", r.URL.Query(), &params.Limit, runtime.BindQueryParameterOptions{Type: "integer", Format: ""})
+	if err != nil {
+		var requiredError *runtime.RequiredParameterError
+		if errors.As(err, &requiredError) {
+			siw.ErrorHandlerFunc(w, r, &RequiredParamError{ParamName: "limit"})
+		} else {
+			siw.ErrorHandlerFunc(w, r, &InvalidParamFormatError{ParamName: "limit", Err: err})
+		}
+		return
+	}
+
+	// ------------- Optional query parameter "cursor" -------------
+
+	err = runtime.BindQueryParameterWithOptions("form", true, false, "cursor", r.URL.Query(), &params.Cursor, runtime.BindQueryParameterOptions{Type: "string", Format: ""})
+	if err != nil {
+		var requiredError *runtime.RequiredParameterError
+		if errors.As(err, &requiredError) {
+			siw.ErrorHandlerFunc(w, r, &RequiredParamError{ParamName: "cursor"})
+		} else {
+			siw.ErrorHandlerFunc(w, r, &InvalidParamFormatError{ParamName: "cursor", Err: err})
+		}
+		return
+	}
+
+	handler := http.Handler(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		siw.Handler.ListDisputes(w, r, params)
+	}))
+
+	for _, middleware := range siw.HandlerMiddlewares {
+		handler = middleware(handler)
+	}
+
+	handler.ServeHTTP(w, r)
+}
 
 // OpenDispute operation middleware
 func (siw *ServerInterfaceWrapper) OpenDispute(w http.ResponseWriter, r *http.Request) {
@@ -2974,6 +3444,7 @@ func HandlerWithOptions(si ServerInterface, options StdHTTPServerOptions) http.H
 		ErrorHandlerFunc:   options.ErrorHandlerFunc,
 	}
 
+	m.HandleFunc(http.MethodGet+" "+options.BaseURL+"/disputes", wrapper.ListDisputes)
 	m.HandleFunc(http.MethodPost+" "+options.BaseURL+"/disputes", wrapper.OpenDispute)
 	m.HandleFunc(http.MethodGet+" "+options.BaseURL+"/disputes/{id}", wrapper.GetDispute)
 	m.HandleFunc(http.MethodPost+" "+options.BaseURL+"/disputes/{id}/evidence", wrapper.SendEvidence)

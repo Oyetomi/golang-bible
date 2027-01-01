@@ -364,9 +364,18 @@ func TestGuidedPathAutoProgression(t *testing.T) {
 	if first == nil || first.ID() != "basics/01-welcome" {
 		t.Fatalf("expected guided path to start at basics/01-welcome, got %v", first)
 	}
+	// Counted here, because every new chapter of the book brings more exercises.
+	want := 0
+	for _, s := range guidedPath {
+		for _, id := range s.Tracks {
+			if track := cat.track(id); track != nil {
+				want += len(track.Exercises)
+			}
+		}
+	}
 	stage, pos, total, ok := cat.guidedPosition(first)
-	if !ok || pos != 1 || total != 168 || !strings.Contains(stage.Name, "Stage 1") {
-		t.Fatalf("unexpected guidedPosition: stage=%q pos=%d total=%d ok=%v", stage.Name, pos, total, ok)
+	if !ok || pos != 1 || total != want || total < 168 || !strings.Contains(stage.Name, "Stage 1") {
+		t.Fatalf("unexpected guidedPosition: stage=%q pos=%d total=%d, want 1 of %d, ok=%v", stage.Name, pos, total, want, ok)
 	}
 
 	// Finishing the last exercise of basics must auto-advance to collections/01.

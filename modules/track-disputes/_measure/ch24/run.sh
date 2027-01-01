@@ -42,9 +42,10 @@ save() {
 }
 
 # ONLY="load size" takes just those.
-for name in ${ONLY:-rebuild conflict table unique global old stale race load size questions}; do
+for name in ${ONLY:-rebuild conflict table unique global old stale race load size questions archiveq}; do
   case $name in
     rebuild | conflict | table | unique | global | old | stale) save "$name.txt" go run ./measure/show "$name" ;;
+    archiveq) save "archive.txt" go run ./measure/archiveq ;;
     *) save "$name.txt" go run "./measure/$name" ;;
   esac
 done

@@ -5,7 +5,12 @@
 // way, so that you can compare the two.
 package sourced
 
-import "time"
+import (
+	"time"
+
+	"meridian/internal/disputes"
+	"meridian/internal/money"
+)
 
 // An Event is something that has happened to a dispute. The names are the ones
 // that the disputes team uses. An event is a fact, so nobody can refuse it.
@@ -14,9 +19,9 @@ type Event interface{ name() string }
 // DisputeOpened is always the first event. It says when evidence is due, so that a
 // later change of that rule can't move the deadline of an old dispute.
 type DisputeOpened struct {
-	Merchant      MerchantID
-	Payment       string
-	Amount        Money
+	Merchant      disputes.MerchantID
+	Payment       disputes.PaymentID
+	Amount        money.Money
 	Reason        string
 	EvidenceDueAt time.Time
 }
@@ -25,7 +30,7 @@ type DisputeOpened struct {
 type EvidenceSent struct{ Text string }
 
 // EarlyCreditGiven means that Meridian paid the merchant before the outcome.
-type EarlyCreditGiven struct{ Amount Money }
+type EarlyCreditGiven struct{ Amount money.Money }
 
 // SecondRoundOpened means that the issuer didn't accept that the merchant won.
 type SecondRoundOpened struct{ EvidenceDueAt time.Time }

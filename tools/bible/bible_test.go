@@ -414,6 +414,42 @@ func TestVerifyChecksOneChapterOfAProject(t *testing.T) {
 	do(t, a, "start", "--catch-up", "round") // the short name has neither number
 }
 
+func TestSharesCoverEveryPartOnce(t *testing.T) {
+	t.Parallel()
+	parts := make([]part, 23)
+	for i := range parts {
+		parts[i] = part{{Slug: fmt.Sprint(i)}}
+	}
+	for all := 1; all <= 25; all++ {
+		seen := map[string]int{}
+		for n := 1; n <= all; n++ {
+			for _, p := range (share{n, all}).of(parts) {
+				seen[p[0].Slug]++
+			}
+		}
+		for _, p := range parts {
+			if seen[p[0].Slug] != 1 {
+				t.Errorf("with %d shares, part %s is checked %d times, want once", all, p[0].Slug, seen[p[0].Slug])
+			}
+		}
+	}
+}
+
+func TestVerifyTakesOnlyItsShare(t *testing.T) {
+	t.Parallel()
+	a, out := newApp(t, "")
+	do(t, a, "verify", "-share", "2/2")
+	wantText(t, out, "✓ shop: 2 starters")
+	if strings.Contains(out.String(), "basics") {
+		t.Errorf("the second share also checked the first one's work:\n%s", out)
+	}
+	for _, wrong := range [][]string{{"-share"}, {"-share", "3"}, {"-share", "0/2"}, {"-share", "3/2"}, {"-share", "1/0"}} {
+		if err := a.command(t.Context(), "verify", wrong); err == nil {
+			t.Errorf("verify %v was accepted", wrong)
+		}
+	}
+}
+
 func TestTheReferenceDoesNotCountAsFinished(t *testing.T) {
 	t.Parallel()
 	a, out := newApp(t, "")
@@ -552,5 +588,17 @@ func TestNames(t *testing.T) {
 	want := []string{"vendor error is returned", "an empty cart costs nothing", "GET /carts/1 shows the total"}
 	if !slices.Equal(got, want) {
 		t.Errorf("rules are named %q, want %q", got, want)
+	}
+}
+
+func TestTheErrorsOfATalkativeTestAreShown(t *testing.T) {
+	t.Parallel()
+	var output []string
+	for i := range 30 {
+		output = append(output, fmt.Sprintf("    shop_test.go:%d: looked at shelf %d", i, i))
+	}
+	details, _ := explain(append(output, "    shop_test.go:40: Total() = 7; want 9"), "")
+	if len(details) != maxDetails+1 || !strings.Contains(details[len(details)-1], "want 9") {
+		t.Errorf("%d lines are shown, and the last one is %q; want %d lines, and the error at the end", len(details), details[len(details)-1], maxDetails+1)
 	}
 }

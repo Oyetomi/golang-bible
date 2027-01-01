@@ -14,6 +14,8 @@ import (
 	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/jackc/pgx/v5/pgxpool"
 
+	"meridian/internal/disputes"
+	"meridian/internal/money"
 	"meridian/internal/sourced"
 	"meridian/measure/made"
 )
@@ -37,8 +39,8 @@ func main() {
 	}
 }
 
-func usd(cents int64) sourced.Money {
-	m, err := sourced.NewMoney(cents, "USD")
+func usd(cents int64) money.Money {
+	m, err := money.New(cents, "USD")
 	if err != nil {
 		panic(err)
 	}
@@ -140,7 +142,7 @@ func message(err error) string {
 
 // unique shows a rule that no single list can keep: one dispute for each payment.
 func unique(ctx context.Context, pool *pgxpool.Pool) error {
-	open := func(id sourced.ID) error {
+	open := func(id disputes.ID) error {
 		_, err := at(pool, made.D17).Handle(ctx, id, "network", sourced.OpenDispute{
 			Merchant: "M-4", Payment: "P-88", Amount: usd(4250), Reason: "goods_not_received",
 		})
@@ -238,7 +240,7 @@ func old(ctx context.Context, pool *pgxpool.Pool) error {
 	}
 	rows, _ := pool.Query(ctx, `SELECT dispute_id, form, jsonb_pretty(data) FROM dispute_events ORDER BY form`)
 	type row struct {
-		ID   sourced.ID
+		ID   disputes.ID
 		Form int
 		Data string
 	}

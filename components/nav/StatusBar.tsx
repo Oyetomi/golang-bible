@@ -7,6 +7,7 @@ import { eraForLevel, nextEra } from "@/lib/stickers";
 import { isTyping, useProfile } from "@/lib/use-profile";
 import { BadgesModal } from "@/components/gamification/BadgesModal";
 import { Shortcuts } from "@/components/nav/Shortcuts";
+import { DojoStatus } from "@/components/dojo/DojoStatus";
 import { ThemeToggle } from "@/components/ThemeToggle";
 import { Icon } from "@/components/ui/Icon";
 
@@ -50,11 +51,11 @@ export function StatusBar() {
   return (
     <>
       <footer className="statusbar">
+        <DojoStatus />
         <span
           className="status-item"
           title={`${profile.xp.toLocaleString("en-US")} XP in total. ${era.release} (${era.year}): ${era.note}${upcoming ? ` Next: ${upcoming.name} at level ${upcoming.minLevel}.` : ""}`}
         >
-          <span className="dot dot-ok" />
           Level {info.level} <strong>{era.name}</strong>
           <span className="meter" aria-hidden="true">
             <span style={{ width: `${info.progressPct}%` }} />

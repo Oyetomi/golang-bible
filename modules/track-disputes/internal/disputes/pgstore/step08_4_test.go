@@ -41,7 +41,7 @@ func TestOldRows(t *testing.T) {
 		if _, err := pool.Exec(t.Context(), `ALTER TABLE disputes DROP CONSTRAINT disputes_status_known`); err != nil {
 			t.Fatal(err)
 		}
-		keep(t, pool, "USD", "expired")
+		keep(t, pool, "USD", "paused")
 		store := pgstore.New(pool)
 		_, read := store.Get(t.Context(), staff, "D-1")
 		_, changed := store.Update(t.Context(), staff, "D-1", func(d *disputes.Dispute) error {
@@ -49,8 +49,8 @@ func TestOldRows(t *testing.T) {
 			return d.Accept(time.Now())
 		})
 		for what, err := range map[string]error{"Get": read, "Update": changed} {
-			if err == nil || !strings.Contains(err.Error(), "D-1") || !strings.Contains(err.Error(), "expired") || disputes.KindOf(err) != disputes.KindBroken {
-				t.Errorf("%s returned the error %v; want one of our own trouble that names D-1 and expired", what, err)
+			if err == nil || !strings.Contains(err.Error(), "D-1") || !strings.Contains(err.Error(), "paused") || disputes.KindOf(err) != disputes.KindBroken {
+				t.Errorf("%s returned the error %v; want one of our own trouble that names D-1 and paused", what, err)
 			}
 		}
 	})

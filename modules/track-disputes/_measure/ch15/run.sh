@@ -35,7 +35,7 @@ save() {
 }
 
 # ONLY="killed cost" takes just those.
-for name in ${ONLY:-again commands thread killed cost inhand}; do
+for name in ${ONLY:-again commands thread killed cost inhand opening gap}; do
   case $name in
     again | commands | thread) save "$name.txt" go run ./measure/session "$name" ;;
     *) save "$name.txt" go run "./measure/$name" ;;

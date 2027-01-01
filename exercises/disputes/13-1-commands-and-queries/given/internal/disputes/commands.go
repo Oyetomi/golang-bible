@@ -1,0 +1,118 @@
+package disputes
+
+import (
+	"context"
+	"log/slog"
+	"time"
+
+	"meridian/internal/disputes/cqrs"
+)
+
+// Commands ask Meridian to change a dispute. Each command has one handler that
+// checks the rules and may refuse.
+
+type OpenDisputeCmd struct {
+	Caller  Caller
+	Details Details
+}
+
+type SendEvidenceCmd struct {
+	Caller Caller
+	ID     ID
+	Text   string
+}
+
+type AcceptDisputeCmd struct {
+	Caller Caller
+	ID     ID
+}
+
+type RecordOutcomeCmd struct {
+	Caller  Caller
+	ID      ID
+	Outcome string
+}
+
+type WithdrawDisputeCmd struct {
+	Caller Caller
+	ID     ID
+}
+
+type OpenSecondRoundCmd struct {
+	Caller   Caller
+	ID       ID
+	OpenedAt time.Time
+}
+
+type GiveEarlyCreditCmd struct {
+	Caller      Caller
+	ID          ID
+	Credit      CreditDetails
+	SeenVersion *int64
+}
+
+// Queries ask for data without changing any dispute.
+
+type GetDisputeQuery struct {
+	Caller Caller
+	ID     ID
+}
+
+// AppOptions configures the decorators that wrap every command and query handler.
+type AppOptions struct {
+	Log     *slog.Logger
+	Observe func(name string, took time.Duration, err error)
+}
+
+// App groups every dispute command and query as typed CQRS handlers wrapped with
+// logging and metrics decorators. A decorator around the service sees none of
+// pgstore's transaction hooks.
+type App struct {
+	Open            cqrs.Handler[OpenDisputeCmd, Dispute]
+	SendEvidence    cqrs.Handler[SendEvidenceCmd, Dispute]
+	Accept          cqrs.Handler[AcceptDisputeCmd, Dispute]
+	RecordOutcome   cqrs.Handler[RecordOutcomeCmd, Dispute]
+	Withdraw        cqrs.Handler[WithdrawDisputeCmd, Dispute]
+	OpenSecondRound cqrs.Handler[OpenSecondRoundCmd, Dispute]
+	GiveEarlyCredit cqrs.Handler[GiveEarlyCreditCmd, Dispute]
+
+	Get cqrs.Handler[GetDisputeQuery, Dispute]
+}
+
+// NewApp wires a Service into decorated command and query handlers.
+func NewApp(svc *Service, opts AppOptions) *App {
+	return &App{
+		Open: wrapOp("disputes.open", opts, func(ctx context.Context, c OpenDisputeCmd) (Dispute, error) {
+			return svc.Open(ctx, c.Caller, c.Details)
+		}),
+		SendEvidence: wrapOp("disputes.send_evidence", opts, func(ctx context.Context, c SendEvidenceCmd) (Dispute, error) {
+			return svc.SendEvidence(ctx, c.Caller, c.ID, c.Text)
+		}),
+		Accept: wrapOp("disputes.accept", opts, func(ctx context.Context, c AcceptDisputeCmd) (Dispute, error) {
+			return svc.Accept(ctx, c.Caller, c.ID)
+		}),
+		RecordOutcome: wrapOp("disputes.record_outcome", opts, func(ctx context.Context, c RecordOutcomeCmd) (Dispute, error) {
+			return svc.RecordOutcome(ctx, c.Caller, c.ID, c.Outcome)
+		}),
+		Withdraw: wrapOp("disputes.withdraw", opts, func(ctx context.Context, c WithdrawDisputeCmd) (Dispute, error) {
+			return svc.Withdraw(ctx, c.Caller, c.ID)
+		}),
+		OpenSecondRound: wrapOp("disputes.open_second_round", opts, func(ctx context.Context, c OpenSecondRoundCmd) (Dispute, error) {
+			return svc.OpenSecondRound(ctx, c.Caller, c.ID, c.OpenedAt)
+		}),
+		GiveEarlyCredit: wrapOp("disputes.give_early_credit", opts, func(ctx context.Context, c GiveEarlyCreditCmd) (Dispute, error) {
+			return svc.GiveEarlyCredit(ctx, c.Caller, c.ID, c.Credit, c.SeenVersion)
+		}),
+		Get: wrapOp("disputes.get", opts, func(ctx context.Context, q GetDisputeQuery) (Dispute, error) {
+			return svc.Get(ctx, q.Caller, q.ID)
+		}),
+	}
+}
+
+func wrapOp[In, Out any](name string, opts AppOptions, fn func(context.Context, In) (Out, error)) cqrs.Handler[In, Out] {
+	return cqrs.Chain(
+		cqrs.HandlerFunc[In, Out](fn),
+		cqrs.Logging[In, Out](opts.Log, name),
+		cqrs.Metrics[In, Out](name, opts.Observe),
+	)
+}

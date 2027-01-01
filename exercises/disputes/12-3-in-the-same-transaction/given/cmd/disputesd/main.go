@@ -9,7 +9,8 @@
 //	DISPUTES_TOKENS=staff=9f86... DATABASE_URL=postgres://localhost/disputes disputesd
 //
 // serves on localhost:8080, or on ADDR. Without DATABASE_URL it keeps disputes in
-// memory. They're gone when it stops, and no money is booked.
+// memory. They're gone when it stops, and no money is booked. When NETWORK_URL is
+// set, it also polls the card network's mailbox and passes merchant evidence on.
 package main
 
 import (
@@ -23,9 +24,11 @@ import (
 	"net/http"
 	"os"
 	"os/signal"
+	"sync"
 	"syscall"
 	"time"
 
+	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
 
 	"meridian/internal/disputes"
@@ -33,6 +36,8 @@ import (
 	"meridian/internal/disputes/memstore"
 	"meridian/internal/disputes/pgstore"
 	"meridian/internal/ledger"
+	"meridian/internal/network"
+	"meridian/internal/network/pgrecords"
 	"meridian/internal/notify"
 )
 
@@ -58,6 +63,8 @@ func main() {
 		tokens:      tokens,
 		now:         time.Now,
 		log:         slog.Default(),
+		networkURL:  os.Getenv("NETWORK_URL"),
+		networkKey:  os.Getenv("NETWORK_KEY"),
 	}); err != nil {
 		log.Fatal(err)
 	}
@@ -72,27 +79,36 @@ const stopTimeout = 15 * time.Second
 // settings are everything that can differ between two runs of this program. main
 // gets them from the environment and from the computer. A test makes them up.
 type settings struct {
-	databaseURL string           // empty: disputes are kept in memory
-	tokens      httpapi.Tokens   // who may call
-	now         func() time.Time // the clock
-	log         *slog.Logger
-	mail        notify.Sender // nil: letters are only written into the log
+	databaseURL  string           // empty: disputes are kept in memory
+	tokens       httpapi.Tokens   // who may call
+	now          func() time.Time // the clock
+	log          *slog.Logger
+	mail         notify.Sender // nil: letters are only written into the log
+	networkURL   string        // empty: the card network layer stays off
+	networkKey   string        // Bearer key sent to the card network
+	networkEvery time.Duration // how often to poll /notices; 0 means 5 seconds
+	networkHTTP  *http.Client  // nil: http.DefaultClient
 }
 
 // run serves disputes on ln until ctx ends. main calls it once. Tests call it many
 // times, also at the same moment, so it uses its settings and nothing global.
 func run(ctx context.Context, ln net.Listener, s settings) error {
-	var store disputes.Store = memstore.New()
+	var (
+		store   disputes.Store  = memstore.New()
+		records network.Records = network.NewMemoryRecords()
+		pool    *pgxpool.Pool
+	)
 	ping := func(context.Context) error { return nil } // memory always answers
 	if s.databaseURL == "" {
 		s.log.Warn("DATABASE_URL isn't set: disputes are kept in memory, and a restart loses them")
 	} else {
-		pool, err := openDatabase(ctx, s.databaseURL)
+		var err error
+		pool, err = openDatabase(ctx, s.databaseURL)
 		if err != nil {
 			return err // and don't fall back to memory, which would look like it works
 		}
 		defer pool.Close() // after Shutdown, because running requests still need it
-		store, ping = pgstore.New(pool, book), pool.Ping
+		store, records, ping = pgstore.New(pool, book), pgrecords.New(pool), pool.Ping
 		at := pool.Config().ConnConfig
 		s.log.Info("disputes are kept in Postgres", "database", at.Database, "host", at.Host)
 	}
@@ -102,8 +118,34 @@ func run(ctx context.Context, ln net.Listener, s settings) error {
 	}
 	store = telling{Store: store, letters: notify.New(s.mail), log: s.log}
 
+	var bridge *networkBridge
+	if s.networkURL != "" {
+		bridge = &networkBridge{records: records, now: s.now, log: s.log}
+		if pool != nil {
+			bridge.onMeridianFault = func(ctx context.Context, d disputes.Dispute) error {
+				return pgx.BeginFunc(ctx, pool, func(tx pgx.Tx) error {
+					return ledger.MeridianPays(ctx, tx, ledger.Round{
+						Dispute: string(d.ID()), Number: d.Round(), Merchant: string(d.MerchantID()),
+					})
+				})
+			}
+		}
+		store = passing{Store: store, bridge: bridge, log: s.log}
+	}
+	svc := disputes.NewService(store, s.now)
+
+	var wg sync.WaitGroup
+	if bridge != nil {
+		client := network.NewClient(s.networkURL, s.networkKey, cmp.Or(s.networkHTTP, http.DefaultClient))
+		bridge.svc = svc
+		bridge.layer = network.NewLayer(client, bridge.hear, records)
+		every := cmp.Or(s.networkEvery, 5*time.Second)
+		s.log.Info("polling the card network", "url", s.networkURL, "every", every)
+		wg.Go(func() { bridge.collectLoop(ctx, every) })
+	}
+
 	mux := http.NewServeMux()
-	mux.Handle("/", httpapi.New(disputes.NewService(store, s.now), s.tokens, s.log))
+	mux.Handle("/", httpapi.New(svc, s.tokens, s.log))
 	mux.Handle("GET /readyz", ready(ping, s.log))
 	srv := &http.Server{
 		Handler:     mux,
@@ -114,6 +156,7 @@ func run(ctx context.Context, ln net.Listener, s settings) error {
 	go func() { served <- srv.Serve(ln) }()
 	select {
 	case err := <-served:
+		wg.Wait()
 		return err // it couldn't run, so waiting for a signal makes no sense
 	case <-ctx.Done():
 	}
@@ -122,6 +165,7 @@ func run(ctx context.Context, ln net.Listener, s settings) error {
 	grace, cancel := context.WithTimeout(context.WithoutCancel(ctx), stopTimeout)
 	defer cancel()
 	err := srv.Shutdown(grace)
+	wg.Wait()
 	// A request that is still running now waits for the database. Closing its
 	// connection ends its context, and that ends its query.
 	return errors.Join(err, srv.Close())
@@ -157,7 +201,7 @@ func openDatabase(ctx context.Context, url string) (*pgxpool.Pool, error) {
 		return nil, err
 	}
 	// Each part brings its own tables.
-	if err := errors.Join(pgstore.Migrate(ctx, pool), ledger.Migrate(ctx, pool)); err != nil {
+	if err := errors.Join(pgstore.Migrate(ctx, pool), pgrecords.Migrate(ctx, pool), ledger.Migrate(ctx, pool)); err != nil {
 		pool.Close()
 		return nil, fmt.Errorf("the database isn't ready: %w", err)
 	}

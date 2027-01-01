@@ -24,8 +24,7 @@ var Year = time.Date(2027, time.January, 1, 0, 0, 0, 0, time.UTC)
 
 const day = 24 * time.Hour
 
-// brief is what the events after the opening say. The names are those that chapter 6
-// found, and chapters 9 to 19 may still change them.
+// brief is what the events say that have nothing else to tell.
 type brief struct {
 	DisputeID  string `json:"dispute_id"`
 	MerchantID string `json:"merchant_id"`
@@ -63,7 +62,7 @@ func story(n int, now time.Time) []archive.Record {
 			panic(err)
 		}
 		records = append(records, archive.Record{
-			ID: newID(r), Subject: "event." + name, Time: now, KeptAt: now.Add(between(20*time.Millisecond, 2*time.Second)),
+			ID: newID(r), Subject: "event." + name, About: id, Time: now, KeptAt: now.Add(between(20*time.Millisecond, 2*time.Second)),
 			CorrelationID: newID(r), Data: data,
 		})
 	}
@@ -71,10 +70,19 @@ func story(n int, now time.Time) []archive.Record {
 
 	due := now.Add(7 * day)
 	reasons := []string{"goods_not_received", "goods_not_received", "goods_not_received", "not_as_described", "not_as_described", "duplicate", "processing_error"}
-	then(0, "disputes.dispute_opened", contracts.DisputeOpened{
+	opened := contracts.DisputeOpened{
 		DisputeID: id, MerchantID: merchant, PaymentID: fmt.Sprintf("P-%d", 1_000_000+r.IntN(9_000_000)),
 		AmountCents: 500 + r.Int64N(50_000), Currency: "USD", Reason: reasons[r.IntN(len(reasons))], EvidenceDueAt: due.Truncate(time.Second),
-	})
+		Version: 1,
+	}
+	version := opened.Version
+	decided := func(won bool, round int) {
+		version++
+		then(between(14*day, 40*day), "disputes.dispute_decided", contracts.DisputeDecided{
+			DisputeID: id, MerchantID: merchant, AmountCents: opened.AmountCents, Currency: "USD", Round: round, Won: won, Version: version,
+		})
+	}
+	then(0, "disputes.dispute_opened", opened)
 	if r.Float64() < 0.1 {
 		say(between(0, 6*time.Hour), "early_credit_given")
 	}
@@ -95,16 +103,14 @@ func story(n int, now time.Time) []archive.Record {
 		if left-wait < day {
 			chance = 0.35
 		}
-		say(wait, "evidence_sent")
+		version++
+		then(wait, "disputes.evidence_sent", contracts.EvidenceSent{DisputeID: id, MerchantID: merchant, Round: round, Version: version})
 		won := r.Float64() < chance
-		if !won {
-			say(between(14*day, 40*day), "dispute_lost")
+		decided(won, round)
+		if !won || round == 2 || r.Float64() > 0.12 {
 			return records
 		}
-		say(between(14*day, 40*day), "dispute_won")
-		if round == 2 || r.Float64() > 0.12 {
-			return records
-		}
+		version++
 		say(between(day, 14*day), "second_round_opened")
 		due = now.Add(7 * day)
 	}

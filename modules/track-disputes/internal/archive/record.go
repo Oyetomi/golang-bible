@@ -23,8 +23,9 @@ import (
 type Record struct {
 	ID            string          `json:"id"`
 	Subject       string          `json:"subject"`
-	Time          time.Time       `json:"time"`    // when it happened
-	KeptAt        time.Time       `json:"kept_at"` // when it reached the archive
+	About         string          `json:"about,omitempty"` // such as D-17
+	Time          time.Time       `json:"time"`            // when it happened
+	KeptAt        time.Time       `json:"kept_at"`         // when it reached the archive
 	CorrelationID string          `json:"correlation_id"`
 	CausationID   string          `json:"causation_id,omitempty"`
 	Imported      string          `json:"imported,omitempty"` // which import brought it, if one did
@@ -33,7 +34,7 @@ type Record struct {
 
 func recordOf(m messaging.Message, now time.Time) Record {
 	return Record{
-		ID: m.ID, Subject: m.Subject, Time: m.Time.UTC(), KeptAt: now.UTC(),
+		ID: m.ID, Subject: m.Subject, About: m.About, Time: m.Time.UTC(), KeptAt: now.UTC(),
 		CorrelationID: m.CorrelationID, CausationID: m.CausationID, Data: m.Data,
 	}
 }
@@ -41,7 +42,7 @@ func recordOf(m messaging.Message, now time.Time) Record {
 // Message returns the event as it once traveled.
 func (r Record) Message() messaging.Message {
 	return messaging.Message{
-		ID: r.ID, Subject: r.Subject, Time: r.Time,
+		ID: r.ID, Subject: r.Subject, About: r.About, Time: r.Time,
 		CorrelationID: r.CorrelationID, CausationID: r.CausationID, Data: r.Data,
 	}
 }

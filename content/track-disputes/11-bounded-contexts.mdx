@@ -34,9 +34,7 @@ I'm fluent in forty languages. In thirty-nine of them I nod and smile. That's ho
 
 You need the words from [chapter 6](/track-disputes/event-storming) and the parts from [chapter 7](/track-disputes/core-and-supporting). The client uses what [HTTP clients](/part-1/http-clients) taught, and the errors have the kinds of [chapter 5](/track-disputes/errors-and-tests).
 
-**Build along.** Chapter 11 is four steps in the practice download. Continue with `go run . start disputes`.
-
-{/* SECOND PASS: five steps, once 11-5 exists. */}
+**Build along.** Chapter 11 is five steps in the practice download. Continue with `go run . start disputes`.
 
 </Callout>
 
@@ -361,13 +359,12 @@ It's tempting to start with the network's message. Start at the other end. What 
 // Opened: a round begins. The network has already taken the money from Meridian.
 type Opened struct {
 	Ref
-	MerchantID  string
-	PaymentID   string
-	AmountCents int64
-	Currency    string
-	Reason      string
-	At          time.Time // when the network opened the round
-	AnswerBy    time.Time // from this moment on, the network takes no evidence
+	MerchantID MerchantID
+	PaymentID  PaymentID
+	Amount     Amount
+	Reason     string
+	At         time.Time // when the network opened the round
+	AnswerBy   time.Time // from this moment on, the network takes no evidence
 }
 
 // ...
@@ -385,6 +382,8 @@ type Withdrawn struct {
 	At time.Time
 }
 ```
+
+`MerchantID`, `PaymentID` and `Amount` are typed right here in `internal/network` so callers can't swap a merchant for a payment or mix cents with plain counts, while keeping `network` free from importing `disputes` or `money`. The wiring layer converts them at the border.
 
 The fourth is `Confirmed`: the network has our evidence, and nothing is decided. Each of them holds a `Ref`, which is the network's case number and the round.
 
@@ -767,7 +766,7 @@ We called `Do` 100 times on a connection that had worked before. The server did 
 | without the header | 100 | 100 |
 | with `Idempotency-Key` | 200 | 0 |
 
-With the header, 100 calls became 200 requests, and our code saw no error. That's a gift if the server really knows the key. If it ignores the header, you've just done everything twice. So set it only where the other side has promised to honour it.
+With the header, 100 calls became 200 requests, and our code saw no error. That's a gift if the server really knows the key. If it ignores the header, you've done everything twice. So set it only where the other side has promised to honour it.
 
 </UnderTheHood>
 
@@ -812,9 +811,108 @@ curl -X POST localhost:8091/notices/N-70211/ack
 curl localhost:8091/notices # only the strange one is left
 ```
 
-`-slow 3s`, `-lose 1` and `-twice` make it slow, forgetful and repetitive.
+`-slow 3s`, `-lose 1`, `-twice` and `-decide ACQ -after 5s` make it slow, forgetful, repetitive and ready to close case `88-1042` after five seconds.
 
-{/* SECOND PASS: "### Step 6: into the disputes", with step 11-5: the use cases behind hear, passing evidence on, a table for Records, real output. The plan is in audit/parity/disputes/ch11.md. */}
+### Step 6: into the disputes
+
+`internal/network` knows nothing about `internal/disputes`, and `internal/disputes` knows nothing about the card network. `cmd/disputesd/network.go` is the one place that meets both.
+
+Before wiring them together, our own side needed three small openings:
+
+- **A caller of its own.** `disputes.Network` lets the network layer open rounds, record outcomes and mark withdrawals, while keeping staff-only finance actions like early credits closed to it.
+- **One dispute per case number.** Migration `0011_network.sql` adds a `case_ref` column with a partial unique index `disputes_case_ref_unique`, so a repeated `CHARGEBACK` notice can never open a second dispute.
+- **A win without evidence.** `(*Dispute).Withdraw` and `Service.Withdraw` end a dispute as `won` from either `needs_evidence` or `evidence_sent`. Migration `0011_network.sql` widens `disputes_evidence_fits_status` with `NOT VALID` (validated in `0012_network_check_old_rows.sql`) and `Restore` allows `won` without evidence, while `OpenSecondRound` refuses a second round when `first_evidence` would be empty.
+
+Now look at the decisions inside `cmd/disputesd/network.go`. Every rule below exists because real networks deliver notices late, twice, out of order, or after an outdated rulebook edit:
+
+<CodeWalk title="cmd/disputesd/network.go" steps={[
+  { lines: "5-14", note: "A repeated round-1 notice changes nothing. If round 2 is already open, an old round-1 repeat is safe to acknowledge; otherwise we still verify the network's AnswerBy date." },
+  { lines: "24-31", note: "Before writing anything to Postgres, we preview disputes.Open and compare our rulebook's AnswerBy with the network's. If they differ, we return an error so the notice stays in the mailbox for a person instead of saving a wrong deadline." },
+  { lines: "35-55", note: "Decided notices for already-closed disputes follow three clear rules: the same outcome again is a no-op; an ISS loss for a dispute the merchant already accepted is a no-op; any contradiction stays in the mailbox for a person." }
+]}>
+
+```go
+// cmd/disputesd/network.go
+func (b *networkBridge) hearOpened(ctx context.Context, n network.Opened) error {
+	switch n.Round {
+	case 1:
+		existing, err := b.svc.GetByCaseRef(ctx, disputes.Network, n.Case)
+		if err == nil {
+			if existing.Round() > 1 {
+				return nil // repeated round-1 notice after round 2 has already opened
+			}
+			return checkAnswerBy(n.Case, 1, existing.AnswerBy(), n.AnswerBy)
+		}
+		if !errors.Is(err, disputes.ErrNotFound) {
+			return err
+		}
+		details := disputes.Details{
+			MerchantID:  disputes.MerchantID(n.MerchantID),
+			PaymentID:   disputes.PaymentID(n.PaymentID),
+			CaseRef:     n.Case,
+			AmountMinor: n.Amount.Minor(),
+			Currency:    n.Amount.Currency(),
+			Reason:      n.Reason,
+			CaseAt:      n.At,
+		}
+		// Check our rulebook against the network's answer date before saving anything.
+		preview, err := disputes.Open(details, b.now())
+		if err != nil {
+			return err
+		}
+		if err := checkAnswerBy(n.Case, 1, preview.AnswerBy(), n.AnswerBy); err != nil {
+			return err
+		}
+		_, err = b.svc.Open(ctx, disputes.Network, details)
+		return err
+// ...
+func alreadySettled(d disputes.Dispute, won bool) (bool, error) {
+	switch d.Status() {
+	case disputes.Won:
+		if won {
+			return true, nil
+		}
+		return true, fmt.Errorf("case %s: network says lost, but dispute %s is already won", d.CaseRef(), d.ID())
+	case disputes.Lost:
+		if !won {
+			return true, nil
+		}
+		return true, fmt.Errorf("case %s: network says won, but dispute %s is already lost", d.CaseRef(), d.ID())
+	case disputes.Accepted:
+		if !won {
+			// The network has no word for accepted, so it closes with ISS after its date.
+			return true, nil
+		}
+		return true, fmt.Errorf("case %s: network says won, but merchant already accepted dispute %s", d.CaseRef(), d.ID())
+	default:
+		return false, nil
+	}
+}
+```
+
+</CodeWalk>
+
+Three more pieces finish the wiring:
+
+- **`Confirmed` fills missing records.** `internal/network/pgrecords` backs `network.Records` with the `network_passed_on` table so receipts survive restarts. When `PassOn`'s HTTP response breaks before `Keep` runs, the `REBUTTED` notice calls `records.Keep`, stopping a duplicate upload.
+- **Passing evidence on.** When a merchant sends evidence on a network-backed dispute, `passing` calls `passEvidenceOn`. If the network replies `RSP_LATE` (`network.ErrTooLate`), the miss is Meridian's fault: `passEvidenceOn` marks the dispute `lost` and calls `onMeridianFault` (wired to `ledger.MeridianPays` in chapter 12). If the network is down, the error is logged while the merchant's evidence stays saved; chapter 15 moves this step onto a `network.pass_evidence_on` command and chapter 17's outbox closes the crash gap.
+- **Polling loop.** When `NETWORK_URL` is set, `disputesd` polls `Collect` every five seconds until shutdown, logging every notice left behind.
+
+Run `fakenetd -strange -decide ACQ -after 5s` in one terminal and `NETWORK_URL=http://localhost:8091 disputesd` in a second, then follow `D-1` with `disputesctl`:
+
+```text
+D-1  needs_evidence  42.50 USD  evidence due 2027-01-07T14:53:00Z  version 1
+D-1  evidence_sent  42.50 USD  evidence due 2027-01-07T14:53:00Z  version 2
+D-1  won  42.50 USD  evidence due 2027-01-07T14:53:00Z  version 3
+```
+
+In `disputesd`'s log, only the strange notice stays behind, reported on each poll until somebody adds code `77` to the dictionary:
+
+```text
+WARN card network notice left in mailbox notice=N-70212 err="the card network's rsn_cd \"77\": isn't in our dictionary"
+```
+
+You write `hear` and `passEvidenceOn` in step `11-5-into-the-disputes`.
 
 <QuickCheck
   question="A colleague moves the ack to the top of the loop, before Read: 'we've received it, so let's say so.' All goes well for months. Then the program is killed between the ack and hear. What's left of the notice?"
@@ -834,7 +932,7 @@ curl localhost:8091/notices # only the strange one is left
 
 ### Step 1: nine changes, counted
 
-The translation has a price before anybody changes anything: 176 lines of code in three files. The client, the mailbox and the records are another 224, and we'd need those in any case. What do the 176 buy?
+The translation has a price before anybody changes anything: 198 lines of code in three files (`news.go`, `translate.go` and `words.go`, after adding typed IDs and `Amount`). The client, the mailbox and the in-memory records are another 224, and we'd need those in any case (plus 98 lines in `pgrecords` for Postgres and 252 in `cmd/disputesd/network.go` to wire it in). What do the 198 buy?
 
 We wrote a small Meridian twice. Six parts use the network's notices: ledger, mails, worklist, fees, a report and the risk count. One version gets `News` from our layer. The other gets the notice as it is, with one careful file that reads amounts and times for everybody. Both print the same. Then we changed the network's format in nine ways, and mended both versions each time:
 
@@ -848,7 +946,7 @@ We wrote a small Meridian twice. Six parts use the network's notices: ledger, ma
     { name: "with the layer", values: [1, 1, 1, 1, 0, 7] },
     { name: "without it", values: [5, 3, 3, 1, 0, 4] }
   ]}
-  source="go run ./measure/changes, on an Apple M1, 8 cores, macOS 26.3.1, go1.27.4, 2026-12-24. Counted, not timed. Each file was left out once, to be sure that it's needed. Test files aren't counted. The four changes of form are a field's name, decimal amounts, other times, and cents where there were thousandths."
+  source="go run ./measure/changes, on an Apple M1, 8 cores, macOS 26.3.1, go1.27.4, 2026-12-31. Counted, not timed. Each file was left out once, to be sure that it's needed. Test files aren't counted. The four changes of form are a field's name, decimal amounts, other times, and cents where there were thousandths."
   caption="The layer helps where words change. It doesn't help with form, and it costs extra where the meaning changes."
 />
 
@@ -869,7 +967,16 @@ The layer refuses more, and that's its job. A refused notice waits in the mailbo
 
 And the three wrong ones? The network began to count cents, still in twelve digits. `000000004250` was now $42.50. Our layer divided it by ten, and told Acme about $4.25. **A layer checks the form and the words. It can't notice that a number means something else.** Exercise 3 is about that.
 
-{/* SECOND PASS: the same nine changes on the finished program, counting files in internal/. */}
+We then ran the same nine changes against the finished chapter 11 program (`go run ./measure/finished`, 2026-12-31): 50 non-test Go files in `internal/` (10 in `internal/network/` including `pgrecords`, 40 in the other `internal/` packages) plus 4 in `cmd/`. For each patch we compiled the entire program (`go build ./...`) and fed all nine notices through `network.Read` and `cmd/disputesd`'s `networkBridge.hear`:
+
+| Change in the network's notices | Files changed in `internal/network/` | Other 40 files in `internal/` | Files in `cmd/` |
+|---|---|---|---|
+| Extra unused field | 0 | 0 | 0 |
+| Field renamed, letters, new reason code (3 changes) | 1 (`words.go`) | 0 | 0 |
+| Decimals, ISO times, combined status, cents (4 changes) | 1 (`translate.go`) | 0 | 0 |
+| New decision `SPL` (shared money) | 3 (`news.go`, `translate.go`, `words.go`) | crosses border | crosses border (`network.go`) |
+
+Eight of the nine changes compiled and matched the baseline without touching a single file in `internal/disputes/`, `internal/rulebook/`, `internal/money/` or `cmd/disputesd/`. Only the change of meaning (`SPL`) crossed the border, because `disputes` itself has no concept of a split outcome yet.
 
 ### Step 2: when to take their words
 
@@ -888,7 +995,7 @@ You can also conform in part. We kept the network's case number as it is. Ana re
 
 Evans [describes](https://www.domainlanguage.com/wp-content/uploads/2016/04/GettingStartedWithDDDWhenSurroundedByLegacySystemsV1.pdf) the end of a neglected layer: "Holes appear in the ACL. The bubble bursts." (ACL is short for anti-corruption layer.) It begins like this:
 
-- **A shortcut.** Somebody needs just one field, and hands the raw notice on. After a year, five parts read it.
+- **A shortcut.** Somebody needs one extra field, and hands the raw notice on. After a year, five parts read it.
 - **An "other".** An unknown code makes noise at night, so a default is added. Now it's silent, and wrong.
 - **Rules move in.** "If it's under $10, give up at once" is quickly written in `translate.go`. But it's a decision of the disputes team, and nobody will look for it here. A translator should only translate.
 - **Our words begin to look like theirs.** `Opened` gets a field `Stage`, because that's easier than thinking. In the end the layer copies fields from one side to the other.
@@ -1022,6 +1129,23 @@ It misses words that are ours as well, such as "accepted", and a `31` in a compa
 
 </Exercise>
 
+<Exercise n={5} title="A border outside Meridian" level="medium">
+
+You build a hospital pharmacy service that tracks prescriptions and bills insurers. An older ward system sends a JSON message every hour with a field `"status": "DISCHARGED"` when a patient leaves a hospital bed. In your pharmacy billing code, `"discharged"` already means an insurance invoice has been paid in full. Tomorrow the ward team plans to add a new status `"TRANSFERRED"` without telling you first.
+
+In your own words: where does the bounded-context border run, which context-map relationship fits, what should happen the first time `"TRANSFERRED"` arrives, and which fields of the ward message should stay outside your pharmacy package?
+
+<Solution>
+
+- **Border:** between the ward context (patient stays and beds) and the pharmacy context (prescriptions and insurer billing). The word `"discharged"` proves the border: it means leaving a bed on one side and settling a bill on the other.
+- **Relationship:** a translation layer (anti-corruption layer), with the ward system upstream. The older ward system will not rewrite its messages for pharmacy, and letting its words leak into billing would confuse a patient leaving the hospital with a paid invoice.
+- **When `"TRANSFERRED"` arrives:** the translator returns an explicit error naming the field and value `"TRANSFERRED"`, leaves the message unacknowledged so it is never silently lost or guessed as `"left"` or `"staying"`, and continues processing the messages behind it until a pharmacist decides what `"TRANSFERRED"` means for prescriptions.
+- **What stays outside:** the raw ward JSON struct, bed numbers, ward-specific status strings, and timestamps in the ward's local clock format. Only translated pharmacy events, such as `PatientLeftWard{PatientID, At}`, cross into the pharmacy package.
+
+</Solution>
+
+</Exercise>
+
 ## The Lab
 
 <Lab
@@ -1135,7 +1259,7 @@ A parcel in a pickup shop is a good example of a word that nearly fits. The cour
 - **A call to a stranger** is done, or can be tried again, or needs a person.
 - **Work first, then the ack.** One strange notice must not hold up the others, and must not get lost.
 - **The key of a request comes from the work, and not from the try.** Then asking again is safe.
-- **The layer pays when words change.** It cost 176 lines, saved up to four files for each change, and refused what it didn't know. When the meaning changes, everybody has to change.
+- **The layer pays when words change.** It cost 198 lines for translation, kept 8 of 9 network changes inside `internal/network/` with zero edits to the other 40 `internal/` files, and refused what it didn't know. When the meaning changes, everybody has to change.
 - **Systems copy the conversations** of the people who build them. Put a border where few conversations cross it.
 
 </Recap>
@@ -1152,7 +1276,8 @@ A parcel in a pickup shop is a good example of a word that nearly fits. The cour
     { label: "Exercise 1: whose word is it", kind: "exercise", points: 10, done: false },
     { label: "Exercise 2: choose a relationship", kind: "exercise", points: 10, done: false },
     { label: "Exercise 3: the number that looks right", kind: "exercise", points: 15, done: false },
-    { label: "Exercise 4: listening at the door", kind: "exercise", points: 15, done: false }
+    { label: "Exercise 4: listening at the door", kind: "exercise", points: 15, done: false },
+    { label: "Exercise 5: a border outside Meridian", kind: "exercise", points: 15, done: false }
   ]}
   flag={{ label: "Lab: The Courier's Words", captured: false, points: 100 }}
 />
@@ -1160,5 +1285,7 @@ A parcel in a pickup shop is a good example of a word that nearly fits. The cour
 <Narrator>
 Seventy-seven, it said to me, and I looked it in the eye and said that I didn't know the word. My first honest sentence in a foreign language. It waited, politely, in its mailbox. I'm told that this is called growth.
 </Narrator>
+
+You can now isolate any external API, partner feed or legacy system behind a translation layer that keeps foreign words out of your core rules, refuses unknown codes without blocking good traffic, and survives retries, crashes and duplicate deliveries in production.
 
 Chapter 12 turns the borders inside Meridian into walls that the compiler can see: a ledger that holds the money, and a part that writes the mails.

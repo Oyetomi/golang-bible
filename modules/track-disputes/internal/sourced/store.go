@@ -11,6 +11,8 @@ import (
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/jackc/pgx/v5/pgxpool"
+
+	"meridian/internal/disputes"
 )
 
 //go:embed tables/*.sql
@@ -51,7 +53,7 @@ var ErrConflict = errors.New("the dispute has changed since it was loaded")
 // Append adds events to the end of a dispute's list, all of them or none. expected
 // is the version that they were decided on. When the list is longer than that by
 // now, Append adds nothing and returns ErrConflict.
-func (s *Store) Append(ctx context.Context, id ID, expected int, who string, events ...Event) error {
+func (s *Store) Append(ctx context.Context, id disputes.ID, expected int, who string, events ...Event) error {
 	err := pgx.BeginFunc(ctx, s.pool, func(tx pgx.Tx) error {
 		for i, e := range events {
 			form, data, err := encode(e)
@@ -84,7 +86,7 @@ const attempts = 5
 // Handle carries out one command: load the dispute, decide, and keep the events.
 // After a conflict it starts from the beginning. The decision is made again, and
 // this time it's about a dispute that has the other writer's event in it.
-func (s *Store) Handle(ctx context.Context, id ID, who string, c Command) (Dispute, error) {
+func (s *Store) Handle(ctx context.Context, id disputes.ID, who string, c Command) (Dispute, error) {
 	err := ErrConflict
 	for range attempts {
 		var d Dispute

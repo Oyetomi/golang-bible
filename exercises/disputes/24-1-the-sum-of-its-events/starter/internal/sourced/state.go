@@ -1,6 +1,11 @@
 package sourced
 
-import "time"
+import (
+	"time"
+
+	"meridian/internal/disputes"
+	"meridian/internal/money"
+)
 
 // Status says where a dispute stands.
 type Status string
@@ -18,9 +23,9 @@ const (
 // effect on anybody. The zero Dispute is one that nobody has opened.
 type Dispute struct {
 	Version       int // how many events it's made of
-	Merchant      MerchantID
-	Payment       string
-	Amount        Money
+	Merchant      disputes.MerchantID
+	Payment       disputes.PaymentID
+	Amount        money.Money
 	Reason        string
 	Status        Status
 	Round         int

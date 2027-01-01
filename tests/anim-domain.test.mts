@@ -38,6 +38,7 @@ const ANIMS: [name: string, component: Any, frames: AnyFrame[]][] = [
   ["UpcastAnim", D.UpcastAnim as Any, D.DEFAULT_UPCAST_FRAMES],
   ["ReadModelAnim", D.ReadModelAnim as Any, D.DEFAULT_READMODEL_FRAMES],
   ["ProcessManagerAnim", D.ProcessManagerAnim as Any, D.DEFAULT_PROCESS_FRAMES],
+  ["KilledAnim", D.KilledAnim as Any, D.DEFAULT_KILL_FRAMES],
   ["TraceAnim", D.TraceAnim as Any, D.DEFAULT_TRACE_FRAMES],
 ];
 
@@ -255,6 +256,21 @@ test("process manager: every reaction follows a rule, and a late deadline does n
   const html = text(render(h(D.ProcessManagerAnim, { frames: [late] })));
   assert.match(html, /sendsnothing/);
   assert.ok(D.DEFAULT_PROCESS_FRAMES.some((f) => f.arrives?.timer && f.rule), "and the deadline can also win");
+});
+
+test("killed: places exist, what's in a file survives, and the news is always somewhere", () => {
+  const places = ids(D.DEFAULT_KILL_PLACES);
+  const at = (f: (typeof D.DEFAULT_KILL_FRAMES)[number], id: string) => f.things.find((t) => t.id === id);
+  D.DEFAULT_KILL_FRAMES.forEach((f, i) => {
+    known(`frame ${i + 1}`, [...f.things.map((t) => t.in), f.down, f.back], places);
+    assert.equal(new Set(ids(f.things)).size, f.things.length);
+    const before = D.DEFAULT_KILL_FRAMES[i - 1];
+    if (!before) return;
+    if (before.down) assert.equal(f.back, before.down, `frame ${i + 1}: what died comes back`);
+    for (const t of before.things) if (["database", "mail"].includes(t.in)) assert.ok(at(f, t.id), `frame ${i + 1}: ${t.id} is still there`);
+    if (at(before, "news")) assert.ok(at(f, "msg") || at(f, "inbox") || at(f, "news")?.tone === "wait", `frame ${i + 1}: the news isn't lost`);
+  });
+  assert.equal(D.DEFAULT_KILL_FRAMES.filter((f) => f.down).length, 3, "three kills, as the title says");
 });
 
 test("trace: ids exist, spans start inside their parents' time, and the wait fills the gap", () => {

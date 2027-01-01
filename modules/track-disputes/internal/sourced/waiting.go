@@ -6,11 +6,14 @@ import (
 	"time"
 
 	"github.com/jackc/pgx/v5"
+
+	"meridian/internal/disputes"
+	"meridian/internal/money"
 )
 
 // follow brings the worklist up to date with one more event. It's Apply for a list:
 // most events don't matter to it.
-func follow(ctx context.Context, tx pgx.Tx, id ID, e Event) error {
+func follow(ctx context.Context, tx pgx.Tx, id disputes.ID, e Event) error {
 	var err error
 	switch e := e.(type) {
 	case DisputeOpened:
@@ -28,9 +31,9 @@ func follow(ctx context.Context, tx pgx.Tx, id ID, e Event) error {
 
 // A Waiting dispute needs evidence from its merchant.
 type Waiting struct {
-	ID       ID
-	Merchant MerchantID
-	Amount   Money
+	ID       disputes.ID
+	Merchant disputes.MerchantID
+	Amount   money.Money
 	Until    time.Time
 }
 
@@ -49,7 +52,7 @@ func (s *Store) Waiting(ctx context.Context, limit int) ([]Waiting, error) {
 		}
 		w.Until = w.Until.UTC()
 		var err error
-		w.Amount, err = NewMoney(cents, currency)
+		w.Amount, err = money.New(cents, currency)
 		return w, err
 	})
 }
@@ -65,7 +68,7 @@ func (s *Store) RebuildWaiting(ctx context.Context) error {
 			return err
 		}
 		type row struct {
-			ID   ID
+			ID   disputes.ID
 			Name string
 			Form int
 			Data []byte

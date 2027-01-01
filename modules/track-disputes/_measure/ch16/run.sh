@@ -35,7 +35,7 @@ save() {
 }
 
 # ONLY="poison outage" takes just those.
-for name in ${ONLY:-answers order letter poison outage}; do
+for name in ${ONLY:-answers order letter poison outage finished}; do
   case $name in
     answers | order | letter) save "$name.txt" go run ./measure/session "$name" ;;
     *) save "$name.txt" go run "./measure/$name" ;;

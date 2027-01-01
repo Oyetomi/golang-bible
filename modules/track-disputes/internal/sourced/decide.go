@@ -5,6 +5,9 @@ import (
 	"fmt"
 	"strings"
 	"time"
+
+	"meridian/internal/disputes"
+	"meridian/internal/money"
 )
 
 // EvidenceWindow is how long a merchant has in the first round.
@@ -15,9 +18,9 @@ type Command interface{ command() }
 
 type (
 	OpenDispute struct {
-		Merchant MerchantID
-		Payment  string
-		Amount   Money
+		Merchant disputes.MerchantID
+		Payment  disputes.PaymentID
+		Amount   money.Money
 		Reason   string
 	}
 	SendEvidence    struct{ Text string }
@@ -25,7 +28,7 @@ type (
 	RecordOutcome   struct{ Won bool }
 	ExpireDispute   struct{}
 	OpenSecondRound struct{ EvidenceDueAt time.Time }
-	GiveEarlyCredit struct{ Amount Money }
+	GiveEarlyCredit struct{ Amount money.Money }
 )
 
 func (OpenDispute) command()     {}
@@ -123,7 +126,7 @@ func open(d Dispute, c OpenDispute, now time.Time) ([]Event, error) {
 	if d.Version > 0 {
 		return nil, fmt.Errorf("%w: it was opened before", ErrNotNow)
 	}
-	for _, detail := range []string{string(c.Merchant), c.Payment, c.Reason, c.Amount.Currency()} {
+	for _, detail := range []string{string(c.Merchant), string(c.Payment), c.Reason, c.Amount.Currency()} {
 		if strings.TrimSpace(detail) == "" {
 			return nil, ErrInvalid
 		}

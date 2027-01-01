@@ -29,7 +29,7 @@ func book(ctx context.Context, tx pgx.Tx, before, after disputes.Dispute) error 
 	switch after.Status() {
 	case disputes.Won:
 		return ledger.Release(ctx, tx, round)
-	case disputes.Lost, disputes.Accepted:
+	case disputes.Lost, disputes.Accepted, disputes.Expired:
 		return ledger.Lose(ctx, tx, round, after.Status().String())
 	}
 	return nil

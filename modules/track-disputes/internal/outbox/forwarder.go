@@ -8,25 +8,29 @@ import (
 
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
+	"go.opentelemetry.io/otel/trace"
 
 	"meridian/internal/messaging"
+	"meridian/internal/ops"
 )
 
 // Options sets how a Forwarder works. The zero value is right for production.
 type Options struct {
-	Every        time.Duration // between two looks, when nobody rings: 1 s
-	RetryAfter   time.Duration // the pause after the broker's first refusal: 1 s
-	LongestPause time.Duration // each pause is twice the one before, up to this: 1 min
-	Keep         time.Duration // how long a message stays after it has left: 7 days
-	Log          *slog.Logger  // for what goes wrong: slog.Default()
+	Every          time.Duration        // between two looks, when nobody rings: 1 s
+	RetryAfter     time.Duration        // the pause after the broker's first refusal: 1 s
+	LongestPause   time.Duration        // each pause is twice the one before, up to this: 1 min
+	Keep           time.Duration        // how long a message stays after it has left: 7 days
+	Log            *slog.Logger         // for what goes wrong: slog.Default()
+	TracerProvider trace.TracerProvider // optional OpenTelemetry provider; nil means no-op
 }
 
 // A Forwarder takes messages out of the outbox and gives them to a publisher. Every
 // copy of the program can have one.
 type Forwarder struct {
-	pool *pgxpool.Pool
-	to   messaging.Publisher
-	opts Options
+	pool   *pgxpool.Pool
+	to     messaging.Publisher
+	opts   Options
+	tracer trace.Tracer
 }
 
 // NewForwarder returns a forwarder from the outbox in pool to a publisher.
@@ -36,7 +40,7 @@ func NewForwarder(pool *pgxpool.Pool, to messaging.Publisher, o Options) *Forwar
 	o.LongestPause = cmp.Or(o.LongestPause, time.Minute)
 	o.Keep = cmp.Or(o.Keep, 7*24*time.Hour)
 	o.Log = cmp.Or(o.Log, slog.Default())
-	return &Forwarder{pool: pool, to: to, opts: o}
+	return &Forwarder{pool: pool, to: to, opts: o, tracer: ops.Tracer(o.TracerProvider)}
 }
 
 const (
@@ -70,7 +74,7 @@ func (f *Forwarder) Forward(ctx context.Context) (left int, err error) {
 		defer cancel()
 		var sent []int64
 		for _, m := range messages {
-			err := f.to.Publish(publishing, m.Message)
+			err := f.publishOne(publishing, m)
 			if err == nil {
 				sent = append(sent, m.position)
 			} else if ctx.Err() != nil {
@@ -92,13 +96,35 @@ func (f *Forwarder) Forward(ctx context.Context) (left int, err error) {
 	return left, nil
 }
 
+// publishOne restores the trace context stored in the outbox row, starts a producer
+// span for the publish call, and updates Message.TraceParent so downstream consumers
+// become children of this forwarder span.
+func (f *Forwarder) publishOne(ctx context.Context, m waiting) error {
+	pubCtx := ops.ExtractTrace(ctx, m.TraceParent)
+	pubCtx, span := f.tracer.Start(pubCtx, "publish "+m.Subject,
+		trace.WithSpanKind(trace.SpanKindProducer),
+		trace.WithAttributes(ops.SafeAttrs(m.about, "outbox", m.refused+1)...),
+	)
+	defer span.End()
+
+	msg := m.Message
+	if tp := ops.InjectTrace(pubCtx); tp != "" {
+		msg.TraceParent = tp
+	}
+	err := f.to.Publish(pubCtx, msg)
+	if err != nil {
+		ops.MarkFailed(span, err)
+	}
+	return err
+}
+
 // take returns the oldest messages that can leave now, and locks them until tx ends.
 // It doesn't wait for another forwarder: what that one has in hand is left out. Of
 // several messages about the same thing only the first can leave, so that none
 // overtakes another.
 func take(ctx context.Context, tx pgx.Tx) ([]waiting, error) {
 	rows, err := tx.Query(ctx, `
-		SELECT position, about, refused, id, subject, happened_at, correlation_id, causation_id, data
+		SELECT position, about, refused, id, subject, happened_at, correlation_id, causation_id, data, traceparent
 		FROM outbox AS m
 		WHERE sent_at IS NULL AND next_try_at <= now()
 			AND NOT EXISTS (
@@ -111,7 +137,8 @@ func take(ctx context.Context, tx pgx.Tx) ([]waiting, error) {
 		return nil, err
 	}
 	return pgx.CollectRows(rows, func(row pgx.CollectableRow) (w waiting, err error) {
-		err = row.Scan(&w.position, &w.about, &w.refused, &w.ID, &w.Subject, &w.Time, &w.CorrelationID, &w.CausationID, &w.Data)
+		err = row.Scan(&w.position, &w.about, &w.refused, &w.ID, &w.Subject, &w.Time, &w.CorrelationID, &w.CausationID, &w.Data, &w.TraceParent)
+		w.About = w.about // or the broker wouldn't know in which line it stands
 		return w, err
 	})
 }

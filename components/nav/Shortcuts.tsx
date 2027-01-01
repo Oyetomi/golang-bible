@@ -22,13 +22,14 @@ const KEYS: { group: string; list: [string[], string][] }[] = [
     list: [
       [["["], "Previous chapter"],
       [["]"], "Next chapter"],
+      [["D"], "Open or close the nearest exercise"],
       [["Z"], "Focus mode"],
       [["⌘", "↵"], "Run the code you're in"],
     ],
   },
-  { group: "Go to", list: [[["G", "H"], "Home"], [["G", "P"], "Practice"], [["G", "G"], "Glossary"]] },
+  { group: "Go to", list: [[["G", "H"], "Home"], [["G", "D"], "Dojo"], [["G", "P"], "Practice"], [["G", "G"], "Glossary"]] },
 ];
-const PLACES: Record<string, string> = { h: "/", p: "/practice", g: "/glossary" };
+const PLACES: Record<string, string> = { h: "/", d: "/dojo", p: "/practice", g: "/glossary" };
 
 /** G then a letter opens a page; [ and ] turn the chapter; ? opens the list. */
 function useKeys(open: () => void) {

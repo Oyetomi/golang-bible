@@ -54,3 +54,9 @@ All in `modules/track-disputes/out/ch18/`, taken by `sh modules/track-disputes/m
 | How many of 100,000 disputes change their line | `grow.txt` |
 | 15 tries with the pauses of chapter 16: 28 to 57 minutes. 5 tries: 7.5 to 15 seconds | Chapter 16's claims; `Pause` gives half to all of 1, 2, 4 and 8 s |
 | Part 3's numbers aren't repeated here, only linked | |
+
+## Second half (2026-12-31)
+
+- 200 old events again: `out/ch18/yesterday.txt` (`measure/yesterday`), with the programs after chapters 17 and 18.
+- "the network counts the same key once": chapter 11, and `network` reads the dispute when it sends (`passEvidenceOn` in `cmd/disputesd/network.go`).
+- "Without that line, everything still arrives": `Subscribe` asks for the subject with and without a line (`broker.go`, chapter 18-1).

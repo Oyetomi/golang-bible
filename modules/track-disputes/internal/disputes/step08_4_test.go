@@ -51,6 +51,12 @@ func TestRestore(t *testing.T) {
 				}
 			}
 		}
+		// A withdrawn dispute is won without evidence.
+		withdrawn := row(t, disputes.Won)
+		withdrawn.Evidence = ""
+		if d, err := disputes.Restore(withdrawn); err != nil || d.Status() != disputes.Won || d.Evidence() != "" {
+			t.Errorf("Restore of a withdrawn dispute (won without evidence) returned (%q, %q, %v); want won, empty evidence, no error", d.Status(), d.Evidence(), err)
+		}
 	})
 	t.Run("no field gets lost on the way to a store and back", func(t *testing.T) {
 		before := waiting(t) // and at the end, every field has something in it
@@ -101,9 +107,9 @@ func TestRestore(t *testing.T) {
 			status disputes.Status
 			spoil  func(*disputes.Stored)
 		}{
-			"a status that this program doesn't know": {disputes.Accepted, func(s *disputes.Stored) { s.Status = "expired" }},
+			"a status that this program doesn't know": {disputes.Accepted, func(s *disputes.Stored) { s.Status = "paused" }},
 			"no status":                           {disputes.NeedsEvidence, func(s *disputes.Stored) { s.Status = "" }},
-			"won without evidence":                {disputes.Won, func(s *disputes.Stored) { s.Evidence = "" }},
+			"lost without evidence":               {disputes.Lost, func(s *disputes.Stored) { s.Evidence = "" }},
 			"evidence while we wait for it":       {disputes.NeedsEvidence, func(s *disputes.Stored) { s.Evidence = delivered }},
 			"won, and no time when it ended":      {disputes.Won, func(s *disputes.Stored) { s.ClosedAt = time.Time{} }},
 			"a time when it ended, and it's open": {disputes.EvidenceSent, func(s *disputes.Stored) { s.ClosedAt = later }},

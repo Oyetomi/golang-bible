@@ -54,3 +54,10 @@ The word "dead letter" comes from the post office: general knowledge, no source 
 
 15 tries take 28 to 57 minutes. That's calculated, not measured: the pauses are 1, 2, 4 ... 512 and four times 600
 seconds, 3,423 in all, and each is between half and all of that.
+
+## Second pass (2026-12-31)
+- Verified by code inspection of `internal/network/client.go`: `Client.call` derives `context.WithTimeout(ctx, 10*time.Second)` from the caller `ctx` and performs 0 internal retries.
+- Measured on the finished `disputesd` program (`modules/track-disputes/out/ch16/finished.txt`, Apple M1, 8 cores, macOS 26.3.1, go1.27.4, NATS v2.15.4, nats.go v1.56.0, 2026-12-31, load 23.87):
+  - Mail server outage (5 runs × 50 disputes, 2 s down, `RetryAfter=200ms`, `LongestPause=800ms`): 250/250 delivered, 0 lost, 0 dead letters, last mail 298 ms after recovery (range 106–354 ms).
+  - Real D-31 session (Harbour `M-9` missing mail address -> `KindRefused`): D-32 mailed immediately; D-31 put aside in `DEAD` as letter 1 after 1 try (`class=permanent`); after adding M-9's address and `SendBack(1)`, M-9 mailed and `DEAD` empty.
+  - Partner rate limiting (5 runs × 20 `PassEvidenceOn` commands, 50 ms limit): unthrottled median 13.6 ms (range 5.3–28.9 ms), peak 20 calls in 100 ms; `Throttle(50ms)` median 961.8 ms (range 959.1–992.0 ms), peak 2 calls in 100 ms.

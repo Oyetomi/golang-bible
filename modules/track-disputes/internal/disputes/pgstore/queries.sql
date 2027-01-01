@@ -2,11 +2,11 @@
 INSERT INTO disputes (
     merchant_id, payment_id, amount_cents, currency, reason, status,
     opened_at, case_opened_at, rules_from, answer_by, evidence_due_at, evidence,
-    second_opened_at, first_due_at, first_evidence, first_closed_at
+    second_opened_at, first_due_at, first_evidence, first_closed_at, case_ref
 ) VALUES (
     @merchant_id, @payment_id, @amount_cents, @currency, @reason, @status,
     @opened_at, @case_opened_at, @rules_from, @answer_by, @evidence_due_at, @evidence,
-    @second_opened_at, @first_due_at, @first_evidence, @first_closed_at
+    @second_opened_at, @first_due_at, @first_evidence, @first_closed_at, @case_ref
 )
 RETURNING *;
 
@@ -23,6 +23,17 @@ SELECT sqlc.embed(disputes),
     c.given_at     AS credit_given_at
 FROM disputes LEFT JOIN early_credits AS c ON c.dispute_id = disputes.id
 WHERE disputes.id = @id AND (merchant_id = @merchant_id OR @staff::boolean)
+ORDER BY c.place;
+
+-- name: GetDisputeByCaseRef :many
+-- Looks up a dispute by the card network's case number, respecting caller visibility.
+SELECT sqlc.embed(disputes),
+    c.id           AS credit_id,
+    c.amount_cents AS credit_amount_cents,
+    c.currency     AS credit_currency,
+    c.given_at     AS credit_given_at
+FROM disputes LEFT JOIN early_credits AS c ON c.dispute_id = disputes.id
+WHERE disputes.case_ref = @case_ref AND (merchant_id = @merchant_id OR @staff::boolean)
 ORDER BY c.place;
 
 -- name: LockDispute :one
@@ -52,6 +63,7 @@ UPDATE disputes SET
     first_due_at     = @first_due_at,
     first_evidence   = @first_evidence,
     first_closed_at  = @first_closed_at,
+    case_ref         = @case_ref,
     version          = version + 1
 WHERE id = @id
 RETURNING *;

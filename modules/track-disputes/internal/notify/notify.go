@@ -60,6 +60,23 @@ func (l *Letters) RoundOpened(ctx context.Context, r Round) error {
 	return l.sender.Send(ctx, Letter{Merchant: r.Merchant, Subject: fmt.Sprintf("Dispute %s: answer before %s", r.Dispute, by), Text: text})
 }
 
+// Reminder asks a merchant for evidence once more, shortly before the end.
+func (l *Letters) Reminder(ctx context.Context, r Round) error {
+	by := r.AnswerBy.UTC().Format("Monday, 2 January 2006, 15:04 UTC")
+	return l.sender.Send(ctx, Letter{
+		Merchant: r.Merchant, Subject: fmt.Sprintf("Dispute %s: we still need your answer before %s", r.Dispute, by),
+		Text: fmt.Sprintf("We haven't heard from you about the %v (%s). Without your evidence, the cardholder keeps the money.", r.Amount, r.Reason),
+	})
+}
+
+// Expired tells a merchant that the time to answer is over.
+func (l *Letters) Expired(ctx context.Context, o Outcome) error {
+	return l.sender.Send(ctx, Letter{
+		Merchant: o.Merchant, Subject: "Dispute " + o.Dispute + ": closed without your answer",
+		Text: fmt.Sprintf("The time to send evidence is over, so the cardholder keeps the %v. There's nothing left to do.", o.Amount),
+	})
+}
+
 // Decided tells a merchant how it ended.
 func (l *Letters) Decided(ctx context.Context, o Outcome) error {
 	letter := Letter{Merchant: o.Merchant, Subject: "Dispute " + o.Dispute + ": lost", Text: fmt.Sprintf("The cardholder keeps the %v. There's nothing left to do.", o.Amount)}

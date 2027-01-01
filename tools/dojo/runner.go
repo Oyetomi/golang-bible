@@ -31,6 +31,7 @@ type CheckResult struct {
 	Build    []string
 	ExtraLog []string // notable runtime output lines
 	Panicked bool
+	TimedOut bool // the program was stopped because it ran too long
 	Raced    bool
 	Took     time.Duration
 }
@@ -78,8 +79,13 @@ func runExerciseTests(
 	race bool,
 	fresh bool, // run every package again, even one whose code didn't change
 	onRule func(Rule),
+	limit ...time.Duration, // how long a program may run, when 90 seconds is too long
 ) (*CheckResult, error) {
-	args := []string{"test", "-json", "-timeout=90s"}
+	timeout := 90 * time.Second
+	if len(limit) > 0 && limit[0] > 0 {
+		timeout = limit[0]
+	}
+	args := []string{"test", "-json", "-timeout=" + timeout.String()}
 	if fresh {
 		args = append(args, "-count=1")
 	}
@@ -122,6 +128,9 @@ func runExerciseTests(
 		var ev testJSONEvent
 		if json.Unmarshal(scanner.Bytes(), &ev) != nil {
 			continue
+		}
+		if strings.Contains(ev.Output, "panic: test timed out after") {
+			res.TimedOut = true
 		}
 		if ev.Action == "build-output" {
 			text := strings.TrimRight(ev.Output, "\n")

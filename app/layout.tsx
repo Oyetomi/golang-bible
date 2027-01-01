@@ -7,6 +7,7 @@ import "../components/course/practice.css";
 import "../components/course/fundamentals.css";
 import "../components/gamification/gamification.css";
 import "./workspace.css";
+import "../components/dojo/dojo.css";
 import { AppShell } from "@/components/AppShell";
 
 /* One family for the whole book: Plex Sans for words, Plex Mono for code,
@@ -68,8 +69,9 @@ export const viewport: Viewport = {
 };
 
 /* Runs before first paint, so a reader who chose light never sees a dark
-   flash. Dark is the default; the choice lives in localStorage "gb-theme". */
-const themeScript = `try{if(localStorage.getItem("gb-theme")==="light")document.documentElement.dataset.theme="light"}catch(e){}`;
+   flash. Dark is the default; the choice lives in localStorage "gb-theme".
+   It also marks a chapter that is shown inside the dojo page. */
+const themeScript = `try{if(localStorage.getItem("gb-theme")==="light")document.documentElement.dataset.theme="light"}catch(e){}if(self!==top)document.documentElement.dataset.inside=""`;
 
 export default function RootLayout({
   children,

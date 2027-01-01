@@ -1,5 +1,5 @@
-// Load measures how long it takes to load one dispute: as a row, from its events,
-// and from a snapshot.
+// Load measures how long it takes to load one dispute: as a row (through the real
+// pgstore), from its events, and from a snapshot.
 package main
 
 import (
@@ -10,6 +10,9 @@ import (
 	"slices"
 	"time"
 
+	"meridian/internal/disputes"
+	"meridian/internal/disputes/pgstore"
+	"meridian/internal/money"
 	"meridian/internal/sourced"
 	"meridian/measure/made"
 )
@@ -29,6 +32,7 @@ func measure(ctx context.Context, runs int) error {
 	}
 	defer remove()
 	store := sourced.New(pool, func() time.Time { return made.D17 })
+	pg := pgstore.New(pool)
 
 	// Around the disputes that we measure there are others, so that no table is empty.
 	if _, err := made.Fill(ctx, pool, 5000); err != nil {
@@ -39,24 +43,40 @@ func measure(ctx context.Context, runs int) error {
 	fmt.Printf("%d runs; one run is the median of many loads. The median run, then the fastest and the slowest\n\n", runs)
 	fmt.Printf("%7s  %-30s\n", "events", "")
 	for _, n := range sizes {
-		id := sourced.ID(fmt.Sprintf("long-%d", n))
+		id := disputes.ID(fmt.Sprintf("long-%d", n))
 		events := long(n)
 		if err := store.Append(ctx, id, 0, "measure", events...); err != nil {
 			return err
 		}
 		d := sourced.Rebuild(sourced.Dispute{}, events...)
-		if _, err := pool.Exec(ctx, `INSERT INTO dispute_rows VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14)`, made.Row(id, made.D17, made.D17, d)...); err != nil {
+		// Insert the equivalent row into the real disputes table (plus one early_credits
+		// row with the same total credited cents, so pgstore.Get exercises its LEFT JOIN
+		// and disputes.Restore on a normal dispute of version n).
+		story := []made.Moment{{At: made.D17, Who: "measure", Event: events[0]}}
+		dRow, _ := made.RowsFor(id, story, d)
+		if _, err := pool.Exec(ctx, `
+			INSERT INTO disputes (
+				id, merchant_id, payment_id, amount_cents, currency, reason, status,
+				opened_at, evidence_due_at, evidence, version, closed_at,
+				case_opened_at, rules_from, answer_by,
+				second_opened_at, first_due_at, first_evidence, first_closed_at, case_ref
+			) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19,$20)`, dRow...); err != nil {
 			return err
 		}
-		if _, err := pool.Exec(ctx, "ANALYZE dispute_events, dispute_rows"); err != nil {
+		if _, err := pool.Exec(ctx, `
+			INSERT INTO early_credits (dispute_id, id, amount_cents, currency, given_at)
+			VALUES ($1, $2, $3, 'USD', $4)`, string(id), fmt.Sprintf("F-%s-1", id), d.Credited, made.D17); err != nil {
+			return err
+		}
+		if _, err := pool.Exec(ctx, "ANALYZE dispute_events, disputes, early_credits"); err != nil {
 			return err
 		}
 
 		loads := max(400/n*10, 30)
 		row, err := several(runs, 400, func() error {
-			got, err := loadRow(ctx, pool, id)
-			if err == nil && got.Version != n {
-				err = fmt.Errorf("the row has version %d", got.Version)
+			got, err := loadRow(ctx, pg, id)
+			if err == nil && got.Version() != int64(n) {
+				err = fmt.Errorf("the row has version %d", got.Version())
 			}
 			return err
 		})
@@ -110,7 +130,7 @@ func measure(ctx context.Context, runs int) error {
 		if kept == 0 {
 			label = "Load, too short for a snapshot"
 		}
-		fmt.Printf("%7d  %-32s %v\n", n, "the row", row)
+		fmt.Printf("%7d  %-32s %v\n", n, "the real row (pgstore.Get)", row)
 		fmt.Printf("%7s  %-32s %v\n", "", "all events", all)
 		fmt.Printf("%7s  %-32s %v\n", "", "  of that, only Apply", apply)
 		fmt.Printf("%7s  %-32s %v\n\n", "", label, with)
@@ -135,18 +155,18 @@ func several(runs, many int, f func() error) (made.Times, error) {
 // long is a dispute with n events. Real disputes have a handful, so this one gets
 // one early credit of a cent after the other.
 func long(n int) []sourced.Event {
-	money := func(cents int64) sourced.Money {
-		m, err := sourced.NewMoney(cents, "USD")
+	usd := func(cents int64) money.Money {
+		m, err := money.New(cents, "USD")
 		if err != nil {
 			panic(err)
 		}
 		return m
 	}
 	events := []sourced.Event{sourced.DisputeOpened{
-		Merchant: "M-4", Payment: "P-88", Amount: money(100_000), Reason: "goods_not_received", EvidenceDueAt: made.D17.AddDate(0, 0, 7),
+		Merchant: "M-4", Payment: "P-88", Amount: usd(100_000), Reason: "goods_not_received", EvidenceDueAt: made.D17.AddDate(0, 0, 7),
 	}}
 	for len(events) < n {
-		events = append(events, sourced.EarlyCreditGiven{Amount: money(1)})
+		events = append(events, sourced.EarlyCreditGiven{Amount: usd(1)})
 	}
 	return events
 }

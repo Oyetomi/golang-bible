@@ -69,7 +69,11 @@ func (n wire) opened(ref Ref, at time.Time) (News, error) {
 	if !ok {
 		return nil, unknown("ccy", n.Ccy)
 	}
-	amount, err := cents(n.TxnAmt)
+	minor, err := cents(n.TxnAmt)
+	if err != nil {
+		return nil, err
+	}
+	amount, err := NewAmount(minor, currency)
 	if err != nil {
 		return nil, err
 	}
@@ -78,14 +82,13 @@ func (n wire) opened(ref Ref, at time.Time) (News, error) {
 		return nil, err
 	}
 	return Opened{
-		Ref:         ref,
-		MerchantID:  n.Acceptor,
-		PaymentID:   n.AcqRef,
-		AmountCents: amount,
-		Currency:    currency,
-		Reason:      reason,
-		At:          at,
-		AnswerBy:    lastDay.AddDate(0, 0, 1), // the day counts to its end
+		Ref:        ref,
+		MerchantID: MerchantID(n.Acceptor),
+		PaymentID:  PaymentID(n.AcqRef),
+		Amount:     amount,
+		Reason:     reason,
+		At:         at,
+		AnswerBy:   lastDay.AddDate(0, 0, 1), // the day counts to its end
 	}, nil
 }
 

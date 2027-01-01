@@ -11,6 +11,7 @@ import (
 
 	"github.com/jackc/pgx/v5/pgxpool"
 
+	"meridian/internal/disputes"
 	"meridian/internal/pgtest"
 )
 
@@ -46,7 +47,7 @@ func TestAppend(t *testing.T) {
 	})
 	t.Run("two people send evidence at the same moment: one wins, and the other hears why not", func(t *testing.T) {
 		s, _ := newStore(t, opened)
-		for _, id := range []ID{"D-1", "D-2", "D-3", "D-4", "D-5", "D-6", "D-7", "D-8", "D-9", "D-10"} {
+		for _, id := range []disputes.ID{"D-1", "D-2", "D-3", "D-4", "D-5", "D-6", "D-7", "D-8", "D-9", "D-10"} {
 			must(t, s.Append(t.Context(), id, 0, "network", d17[0]))
 			var wg sync.WaitGroup
 			errs := make([]error, 2)
@@ -80,7 +81,7 @@ func TestTable(t *testing.T) {
 
 	for _, tc := range []struct {
 		rule    string
-		id      ID
+		id      disputes.ID
 		version int
 		name    string
 		fine    bool
@@ -152,7 +153,7 @@ func must(t *testing.T, err error) {
 	}
 }
 
-func wantList(t *testing.T, s *Store, id ID, want ...string) {
+func wantList(t *testing.T, s *Store, id disputes.ID, want ...string) {
 	t.Helper()
 	all, err := s.History(t.Context(), id)
 	must(t, err)

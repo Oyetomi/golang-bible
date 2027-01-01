@@ -104,6 +104,15 @@ func (s *brokenStore) Get(_ context.Context, _ disputes.Caller, id disputes.ID) 
 	return disputes.Restore(s.row)
 }
 
+func (s *brokenStore) GetByCaseRef(_ context.Context, _ disputes.Caller, caseRef string) (disputes.Dispute, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if caseRef == "" || caseRef != s.row.CaseRef {
+		return disputes.Dispute{}, disputes.ErrNotFound
+	}
+	return disputes.Restore(s.row)
+}
+
 func (s *brokenStore) Update(ctx context.Context, caller disputes.Caller, id disputes.ID, change func(*disputes.Dispute) error) (disputes.Dispute, error) {
 	if _, err := s.Get(ctx, caller, id); err != nil {
 		return disputes.Dispute{}, err

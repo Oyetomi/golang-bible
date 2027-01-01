@@ -3,6 +3,7 @@ package main
 import (
 	"context"
 	"errors"
+	"fmt"
 	"slices"
 	"strings"
 	"testing"
@@ -96,22 +97,35 @@ func TestLetters(t *testing.T) {
 			t.Parallel()
 			var box notifytest.Mailbox
 			s := startService(t, tc.with, func(with *setup) { with.mail = &box })
+			// Each letter has to arrive before the story goes on. A letter that asks for
+			// evidence isn't sent any more once the evidence is there.
+			var want []string
+			hears := func(id, what string) {
+				t.Helper()
+				want = append(want, "M-4 Dispute "+id+": "+what)
+				soon(t, func() error {
+					var got []string
+					for _, l := range box.Letters() {
+						subject, _, _ := strings.Cut(l.Subject, " before")
+						got = append(got, l.Merchant+" "+subject)
+					}
+					if !slices.Equal(got, want) {
+						return fmt.Errorf("the letters are\n  %s\nwant\n  %s", strings.Join(got, "\n  "), strings.Join(want, "\n  "))
+					}
+					return nil
+				})
+			}
 			d := s.open(t)
+			hears(d.ID, "answer")
 			s.credit(t, d.ID, "F-301", 2000)
 			s.answer(t, d.ID)
 			s.outcome(t, d.ID, "won")
+			hears(d.ID, "won")
 			s.again(t, d.ID)
+			hears(d.ID, "answer")
 			s.answer(t, d.ID)
 			s.outcome(t, d.ID, "lost")
-			var got []string
-			for _, l := range box.Letters() {
-				subject, _, _ := strings.Cut(l.Subject, " before")
-				got = append(got, l.Merchant+" "+subject)
-			}
-			want := []string{"M-4 Dispute " + d.ID + ": answer", "M-4 Dispute " + d.ID + ": won", "M-4 Dispute " + d.ID + ": answer", "M-4 Dispute " + d.ID + ": lost"}
-			if !slices.Equal(got, want) {
-				t.Errorf("the letters are\n  %s\nwant\n  %s", strings.Join(got, "\n  "), strings.Join(want, "\n  "))
-			}
+			hears(d.ID, "lost")
 		})
 	}
 	t.Run("when the mail is down, the dispute is kept all the same, and our log says so", func(t *testing.T) {
@@ -124,9 +138,13 @@ func TestLetters(t *testing.T) {
 			t.Errorf("the letter failed, and the dispute has the status %q; want needs_evidence", now.Status)
 		}
 		s.books(t).want("without the letter", "held/M-4 -42.50 USD", "merchant/M-4 42.50 USD")
-		if text := s.log.String(); !strings.Contains(text, "a letter is lost") || !strings.Contains(text, d.ID) {
-			t.Errorf("a letter failed, and the log says\n%s\nwant a line about it with %s", text, d.ID)
-		}
+		soon(t, func() error {
+			text := s.log.String()
+			if !strings.Contains(text, "message failed") || !strings.Contains(text, d.ID) {
+				return fmt.Errorf("a letter failed, and the log says\n%s\nwant a line about message failed with %s", text, d.ID)
+			}
+			return nil
+		})
 	})
 }
 

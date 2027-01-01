@@ -13,7 +13,7 @@ import (
 )
 
 const getDispute = `-- name: GetDispute :many
-SELECT disputes.id, disputes.merchant_id, disputes.payment_id, disputes.amount_cents, disputes.currency, disputes.reason, disputes.status, disputes.opened_at, disputes.evidence_due_at, disputes.evidence, disputes.version, disputes.closed_at, disputes.case_opened_at, disputes.rules_from, disputes.answer_by, disputes.second_opened_at, disputes.first_due_at, disputes.first_evidence, disputes.first_closed_at,
+SELECT disputes.id, disputes.merchant_id, disputes.payment_id, disputes.amount_cents, disputes.currency, disputes.reason, disputes.status, disputes.opened_at, disputes.evidence_due_at, disputes.evidence, disputes.version, disputes.closed_at, disputes.case_opened_at, disputes.rules_from, disputes.answer_by, disputes.second_opened_at, disputes.first_due_at, disputes.first_evidence, disputes.first_closed_at, disputes.case_ref,
     c.id           AS credit_id,
     c.amount_cents AS credit_amount_cents,
     c.currency     AS credit_currency,
@@ -71,6 +71,78 @@ func (q *Queries) GetDispute(ctx context.Context, arg GetDisputeParams) ([]GetDi
 			&i.Dispute.FirstDueAt,
 			&i.Dispute.FirstEvidence,
 			&i.Dispute.FirstClosedAt,
+			&i.Dispute.CaseRef,
+			&i.CreditID,
+			&i.CreditAmountCents,
+			&i.CreditCurrency,
+			&i.CreditGivenAt,
+		); err != nil {
+			return nil, err
+		}
+		items = append(items, i)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
+}
+
+const getDisputeByCaseRef = `-- name: GetDisputeByCaseRef :many
+SELECT disputes.id, disputes.merchant_id, disputes.payment_id, disputes.amount_cents, disputes.currency, disputes.reason, disputes.status, disputes.opened_at, disputes.evidence_due_at, disputes.evidence, disputes.version, disputes.closed_at, disputes.case_opened_at, disputes.rules_from, disputes.answer_by, disputes.second_opened_at, disputes.first_due_at, disputes.first_evidence, disputes.first_closed_at, disputes.case_ref,
+    c.id           AS credit_id,
+    c.amount_cents AS credit_amount_cents,
+    c.currency     AS credit_currency,
+    c.given_at     AS credit_given_at
+FROM disputes LEFT JOIN early_credits AS c ON c.dispute_id = disputes.id
+WHERE disputes.case_ref = $1 AND (merchant_id = $2 OR $3::boolean)
+ORDER BY c.place
+`
+
+type GetDisputeByCaseRefParams struct {
+	CaseRef    pgtype.Text
+	MerchantID string
+	Staff      bool
+}
+
+type GetDisputeByCaseRefRow struct {
+	Dispute           Dispute
+	CreditID          pgtype.Text
+	CreditAmountCents pgtype.Int8
+	CreditCurrency    pgtype.Text
+	CreditGivenAt     pgtype.Timestamptz
+}
+
+// Looks up a dispute by the card network's case number, respecting caller visibility.
+func (q *Queries) GetDisputeByCaseRef(ctx context.Context, arg GetDisputeByCaseRefParams) ([]GetDisputeByCaseRefRow, error) {
+	rows, err := q.db.Query(ctx, getDisputeByCaseRef, arg.CaseRef, arg.MerchantID, arg.Staff)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var items []GetDisputeByCaseRefRow
+	for rows.Next() {
+		var i GetDisputeByCaseRefRow
+		if err := rows.Scan(
+			&i.Dispute.ID,
+			&i.Dispute.MerchantID,
+			&i.Dispute.PaymentID,
+			&i.Dispute.AmountCents,
+			&i.Dispute.Currency,
+			&i.Dispute.Reason,
+			&i.Dispute.Status,
+			&i.Dispute.OpenedAt,
+			&i.Dispute.EvidenceDueAt,
+			&i.Dispute.Evidence,
+			&i.Dispute.Version,
+			&i.Dispute.ClosedAt,
+			&i.Dispute.CaseOpenedAt,
+			&i.Dispute.RulesFrom,
+			&i.Dispute.AnswerBy,
+			&i.Dispute.SecondOpenedAt,
+			&i.Dispute.FirstDueAt,
+			&i.Dispute.FirstEvidence,
+			&i.Dispute.FirstClosedAt,
+			&i.Dispute.CaseRef,
 			&i.CreditID,
 			&i.CreditAmountCents,
 			&i.CreditCurrency,
@@ -90,13 +162,13 @@ const insertDispute = `-- name: InsertDispute :one
 INSERT INTO disputes (
     merchant_id, payment_id, amount_cents, currency, reason, status,
     opened_at, case_opened_at, rules_from, answer_by, evidence_due_at, evidence,
-    second_opened_at, first_due_at, first_evidence, first_closed_at
+    second_opened_at, first_due_at, first_evidence, first_closed_at, case_ref
 ) VALUES (
     $1, $2, $3, $4, $5, $6,
     $7, $8, $9, $10, $11, $12,
-    $13, $14, $15, $16
+    $13, $14, $15, $16, $17
 )
-RETURNING id, merchant_id, payment_id, amount_cents, currency, reason, status, opened_at, evidence_due_at, evidence, version, closed_at, case_opened_at, rules_from, answer_by, second_opened_at, first_due_at, first_evidence, first_closed_at
+RETURNING id, merchant_id, payment_id, amount_cents, currency, reason, status, opened_at, evidence_due_at, evidence, version, closed_at, case_opened_at, rules_from, answer_by, second_opened_at, first_due_at, first_evidence, first_closed_at, case_ref
 `
 
 type InsertDisputeParams struct {
@@ -116,6 +188,7 @@ type InsertDisputeParams struct {
 	FirstDueAt     pgtype.Timestamptz
 	FirstEvidence  pgtype.Text
 	FirstClosedAt  pgtype.Timestamptz
+	CaseRef        pgtype.Text
 }
 
 func (q *Queries) InsertDispute(ctx context.Context, arg InsertDisputeParams) (Dispute, error) {
@@ -136,6 +209,7 @@ func (q *Queries) InsertDispute(ctx context.Context, arg InsertDisputeParams) (D
 		arg.FirstDueAt,
 		arg.FirstEvidence,
 		arg.FirstClosedAt,
+		arg.CaseRef,
 	)
 	var i Dispute
 	err := row.Scan(
@@ -158,6 +232,7 @@ func (q *Queries) InsertDispute(ctx context.Context, arg InsertDisputeParams) (D
 		&i.FirstDueAt,
 		&i.FirstEvidence,
 		&i.FirstClosedAt,
+		&i.CaseRef,
 	)
 	return i, err
 }
@@ -233,7 +308,7 @@ func (q *Queries) ListEarlyCredits(ctx context.Context, disputeID string) ([]Ear
 }
 
 const lockDispute = `-- name: LockDispute :one
-SELECT id, merchant_id, payment_id, amount_cents, currency, reason, status, opened_at, evidence_due_at, evidence, version, closed_at, case_opened_at, rules_from, answer_by, second_opened_at, first_due_at, first_evidence, first_closed_at FROM disputes
+SELECT id, merchant_id, payment_id, amount_cents, currency, reason, status, opened_at, evidence_due_at, evidence, version, closed_at, case_opened_at, rules_from, answer_by, second_opened_at, first_due_at, first_evidence, first_closed_at, case_ref FROM disputes
 WHERE id = $1 AND (merchant_id = $2 OR $3::boolean)
 FOR UPDATE
 `
@@ -269,6 +344,7 @@ func (q *Queries) LockDispute(ctx context.Context, arg LockDisputeParams) (Dispu
 		&i.FirstDueAt,
 		&i.FirstEvidence,
 		&i.FirstClosedAt,
+		&i.CaseRef,
 	)
 	return i, err
 }
@@ -292,9 +368,10 @@ UPDATE disputes SET
     first_due_at     = $15,
     first_evidence   = $16,
     first_closed_at  = $17,
+    case_ref         = $18,
     version          = version + 1
-WHERE id = $18
-RETURNING id, merchant_id, payment_id, amount_cents, currency, reason, status, opened_at, evidence_due_at, evidence, version, closed_at, case_opened_at, rules_from, answer_by, second_opened_at, first_due_at, first_evidence, first_closed_at
+WHERE id = $19
+RETURNING id, merchant_id, payment_id, amount_cents, currency, reason, status, opened_at, evidence_due_at, evidence, version, closed_at, case_opened_at, rules_from, answer_by, second_opened_at, first_due_at, first_evidence, first_closed_at, case_ref
 `
 
 type UpdateDisputeParams struct {
@@ -315,6 +392,7 @@ type UpdateDisputeParams struct {
 	FirstDueAt     pgtype.Timestamptz
 	FirstEvidence  pgtype.Text
 	FirstClosedAt  pgtype.Timestamptz
+	CaseRef        pgtype.Text
 	ID             string
 }
 
@@ -338,6 +416,7 @@ func (q *Queries) UpdateDispute(ctx context.Context, arg UpdateDisputeParams) (D
 		arg.FirstDueAt,
 		arg.FirstEvidence,
 		arg.FirstClosedAt,
+		arg.CaseRef,
 		arg.ID,
 	)
 	var i Dispute
@@ -361,6 +440,7 @@ func (q *Queries) UpdateDispute(ctx context.Context, arg UpdateDisputeParams) (D
 		&i.FirstDueAt,
 		&i.FirstEvidence,
 		&i.FirstClosedAt,
+		&i.CaseRef,
 	)
 	return i, err
 }

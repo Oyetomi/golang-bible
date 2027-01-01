@@ -10,7 +10,7 @@ import (
 func book(news network.News) string {
 	switch n := news.(type) {
 	case network.Opened:
-		return fmt.Sprintf("%s: hold %s %s of %s", n.Case, money(n.AmountCents), n.Currency, n.MerchantID)
+		return fmt.Sprintf("%s: hold %s %s of %s", n.Case, money(n.Amount.Minor()), n.Amount.Currency(), n.MerchantID)
 	case network.Decided:
 		if !n.Won {
 			return n.Case + ": take the hold"
