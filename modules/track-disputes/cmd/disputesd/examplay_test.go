@@ -43,8 +43,9 @@ type paper struct {
 	Archive                                 string // only one copy keeps the archive
 	Hasty                                   bool   // see hasty
 
-	Began time.Time     // when the exam began
+	Began time.Time     // when the exam began. Before that, the clock stands still
 	Calm  time.Duration // how long after that nothing dies any more
+	Slow  float64       // how much longer everything takes on this computer. See setClock
 }
 
 // While parts die, a day of the exam takes a second and a half. So a database that needs
@@ -60,7 +61,7 @@ var firstDay = time.Date(2027, time.May, 3, 9, 0, 0, 0, time.UTC)
 
 // now is the exam's clock. It's the same in every process.
 func (p paper) now() time.Time {
-	real := time.Since(p.Began)
+	real := time.Duration(max(0, float64(time.Since(p.Began))/p.Slow))
 	rough, calm := min(real, p.Calm), max(real-p.Calm, 0)
 	days := float64(rough)/float64(roughDay) + float64(calm)/float64(calmDay)
 	return firstDay.Add(time.Duration(days * float64(24*time.Hour)))
@@ -101,6 +102,11 @@ func leaveWithExam(first func()) {
 }
 
 // playProgram is what main does, with a fast clock and short pauses.
+// real is how long something takes here that takes d on a quick computer.
+func (p paper) real(d time.Duration) time.Duration {
+	return time.Duration(float64(d) * p.Slow)
+}
+
 func (p paper) playProgram() error {
 	tokens, err := httpapi.ParseTokens(p.Tokens)
 	if err != nil {
@@ -119,7 +125,7 @@ func (p paper) playProgram() error {
 		archiveDir:   p.Archive,
 		archivePause: 20 * time.Millisecond, archiveEvery: 50 * time.Millisecond,
 		networkEvery: 50 * time.Millisecond, boardEvery: 50 * time.Millisecond, chaseEvery: 50 * time.Millisecond,
-		brokerOpts: messaging.Options{AckWait: time.Second, RetryAfter: 50 * time.Millisecond, LongestPause: 500 * time.Millisecond},
+		brokerOpts: messaging.Options{AckWait: p.real(time.Second), RetryAfter: 50 * time.Millisecond, LongestPause: 500 * time.Millisecond},
 		outbox:     outbox.Options{Every: 50 * time.Millisecond, RetryAfter: 20 * time.Millisecond, LongestPause: 200 * time.Millisecond},
 	}
 	if p.Hasty {
@@ -255,7 +261,9 @@ func (v *victim) keepAlive(ctx context.Context) {
 }
 
 func (v *victim) start() (*exec.Cmd, error) {
+	v.mu.Lock()
 	text, err := json.Marshal(v.paper)
+	v.mu.Unlock()
 	if err != nil {
 		return nil, err
 	}
@@ -284,6 +292,13 @@ func (v *victim) start() (*exec.Cmd, error) {
 	v.cmd, v.pipe, v.said = cmd, pipe, said
 	v.starts++
 	return cmd, nil
+}
+
+// setClock takes over the clock of p. The part reads it when it starts the next time.
+func (v *victim) setClock(p paper) {
+	v.mu.Lock()
+	defer v.mu.Unlock()
+	v.paper.Began, v.paper.Slow = p.Began, p.Slow
 }
 
 // started counts how often this part was started.

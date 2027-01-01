@@ -67,7 +67,7 @@ func TestExam(t *testing.T) {
 	lives.Go(func() {
 		for i := range disputes {
 			lives.Go(func() { x.life(i) })
-			time.Sleep(length / time.Duration(disputes))
+			time.Sleep(x.paper.real(length) / time.Duration(disputes))
 		}
 	})
 	kills := x.killInTurn(length)
@@ -91,13 +91,13 @@ func TestExam(t *testing.T) {
 
 func newExamination(t *testing.T, length time.Duration, seed uint64, broken bool) *examination {
 	t.Helper()
-	ctx, stop := context.WithTimeout(context.Background(), 5*time.Minute+*examFor)
+	ctx, stop := context.WithTimeout(context.Background(), 9*time.Minute+*examFor)
 	// Not t.TempDir: a killed database needs a moment until the last of it is gone.
 	place, err := os.MkdirTemp("", "exam-")
 	if err != nil {
 		t.Fatal(err)
 	}
-	base := paper{Began: time.Now(), Calm: length + 4*time.Second}
+	base := paper{Began: time.Now().Add(time.Hour), Calm: length + 4*time.Second, Slow: 1} // setClock lets it begin
 	x := &examination{
 		ctx: ctx, paper: base, seed: seed, merchants: []string{"M-1", "M-2", "M-3", "M-4"},
 		callers: map[string][2]*api.ClientWithResponses{}, net: newCardNetwork(base), mail: &mailServer{}, seen: map[string]exam.Dispute{},
@@ -141,10 +141,6 @@ func newExamination(t *testing.T, length time.Duration, seed uint64, broken bool
 		t.Fatal(err)
 	}
 	x.pool = pool
-	alive.Go(x.watch)
-	for _, v := range x.victims[2:] {
-		alive.Go(func() { x.feelPulse(v) })
-	}
 	t.Cleanup(func() {
 		stop()
 		for _, v := range x.victims {
@@ -169,7 +165,31 @@ func newExamination(t *testing.T, length time.Duration, seed uint64, broken bool
 		}
 		return nil
 	})
+	x.setClock(t)
+	alive.Go(x.watch)
+	for _, v := range x.victims[2:] {
+		alive.Go(func() { x.feelPulse(v) })
+	}
 	return x
+}
+
+// setClock lets the exam begin. First it kills everything once, to see how long this
+// computer needs until all is back, and a slow one gets longer days. Otherwise, it would
+// miss deadlines that no program could keep here.
+func (x *examination) setClock(t *testing.T) {
+	const usual = 500 * time.Millisecond
+	k := x.kill(x.victims...)
+	took := k.to.Sub(k.from)
+	x.paper.Slow = min(max(1, float64(took)/float64(usual)), 8)
+	if x.paper.Slow > 1 {
+		t.Logf("everything was back after %v, so the exam takes %.1f times as long as on a quick computer", took.Round(time.Millisecond), x.paper.Slow)
+	}
+	x.paper.Began = time.Now()
+	x.net.setClock(x.paper)
+	for _, v := range x.victims {
+		v.setClock(x.paper)
+	}
+	x.kill(x.victims[2:]...) // they get their clock when they start
 }
 
 var quickClient = http.Client{Timeout: 200 * time.Millisecond}
@@ -192,8 +212,8 @@ func answers(address string) error {
 func (x *examination) killInTurn(length time.Duration) (kills []kill) {
 	draw := rand.New(rand.NewPCG(x.seed, 1<<32))
 	began := time.Now()
-	for i := 0; time.Since(began) < length; i++ {
-		time.Sleep(200*time.Millisecond + draw.N(400*time.Millisecond))
+	for i := 0; time.Since(began) < x.paper.real(length); i++ {
+		time.Sleep(x.paper.real(200*time.Millisecond + draw.N(400*time.Millisecond)))
 		if i%5 == 1 { // now and then, the card network does the work, and its answer gets lost
 			x.net.Next(fakenet.LoseAnswer())
 		}

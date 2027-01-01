@@ -14,6 +14,7 @@ import (
 	"slices"
 	"strings"
 	"sync"
+	"time"
 )
 
 // goTestSaved runs the same tests as goTest and gives the same answer. Only
@@ -114,6 +115,7 @@ func goTestSaved(ctx context.Context, dir, bins string, race bool, cpu string) (
 			}
 			cmd := exec.CommandContext(ctx, "go", args...)
 			cmd.Dir = p.Dir
+			cmd.WaitDelay = 30 * time.Second // a server that a test left behind mustn't hold us up for ever
 			cmd.Env = append(os.Environ(), "GOWORK=off", "PATH="+path, "PWD="+p.Dir)
 			out, err := cmd.Output()
 			if exit := (*exec.ExitError)(nil); err != nil && !errors.As(err, &exit) {

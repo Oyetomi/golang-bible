@@ -251,12 +251,11 @@ func explain(output []string, dir string) (details []string, panicked bool) {
 		if m := logLine.FindStringSubmatch(line); m != nil {
 			trimmed = m[2] + "  (" + m[1] + ")"
 		}
-		if len(details) == maxDetails {
-			details = append(details, "… more output hidden")
-		}
-		if len(details) < maxDetails {
-			details = append(details, trimmed)
-		}
+		details = append(details, trimmed)
+	}
+	// A test that logs a lot says what's wrong at the end.
+	if first, last := maxDetails/3, len(details)-maxDetails*2/3; len(details) > maxDetails {
+		details = slices.Concat(details[:first], []string{"… more output hidden"}, details[last:])
 	}
 	return details, false
 }

@@ -10,8 +10,10 @@ import (
 	"path/filepath"
 	"regexp"
 	"slices"
+	"strconv"
 	"strings"
 	"sync"
+	"time"
 )
 
 // verifyAll is for maintainers and CI. It walks every exercise the way a reader
@@ -21,9 +23,14 @@ import (
 //   - the reference passes under the race detector, on one CPU and on several;
 //   - the text is complete and the lesson exists.
 //
-// only limits it to a track ("basics") or to the steps of one chapter
-// ("disputes/03"). Without it, everything is checked.
-func verifyAll(ctx context.Context, c *Catalog, root string, only []string, out io.Writer) error {
+// args limits it to a track ("basics") or to the steps of one chapter
+// ("disputes/03"). Without that, everything is checked. "-share 3/10" takes the
+// third of ten shares, so that ten machines can divide the work.
+func verifyAll(ctx context.Context, c *Catalog, root string, args []string, out io.Writer) error {
+	only, share, err := cutShare(args)
+	if err != nil {
+		return err
+	}
 	lessons, err := loadLessons(filepath.Join(root, "content", "_manifest.json"))
 	if err != nil {
 		return err
@@ -32,24 +39,36 @@ func verifyAll(ctx context.Context, c *Catalog, root string, only []string, out 
 		part     part
 		problems []error
 	}
-	var jobs []*job
+	var parts []part
 	for _, t := range c.Tracks {
 		for _, part := range t.parts() {
 			if len(only) == 0 || slices.ContainsFunc(only, func(name string) bool { return part.is(name) }) {
-				jobs = append(jobs, &job{part: part})
+				parts = append(parts, part)
 			}
 		}
 	}
-	if len(jobs) == 0 {
+	if len(parts) == 0 {
 		return fmt.Errorf("there is no track or chapter called %s", strings.Join(only, ", "))
 	}
+	var jobs []*job
+	for _, part := range share.of(parts) {
+		jobs = append(jobs, &job{part: part})
+	}
+	if len(jobs) == 0 {
+		fmt.Fprintln(out, "There's nothing to check in this share.")
+	}
 	var wg sync.WaitGroup
+	var printing sync.Mutex
 	slots := make(chan struct{}, 3) // go test already uses every CPU
 	for _, j := range jobs {
 		wg.Go(func() {
 			slots <- struct{}{}
 			defer func() { <-slots }()
+			started := time.Now()
 			j.problems = verifyPart(ctx, j.part, lessons)
+			printing.Lock()
+			defer printing.Unlock()
+			fmt.Fprintf(out, "  %s: %d steps, %d problems, %s\n", j.part.name(), len(j.part), len(j.problems), time.Since(started).Round(time.Second))
 		})
 	}
 	wg.Wait()
@@ -124,9 +143,48 @@ func (t *Track) parts() []part {
 	return all
 }
 
+// name is "basics" for a whole track, and "disputes/03" for one chapter.
+func (p part) name() string {
+	if c := p[0].chapter(); c != "" {
+		return p[0].Track.ID + "/" + c
+	}
+	return p[0].Track.ID
+}
+
 func (p part) is(name string) bool {
-	id := p[0].Track.ID
-	return name == id || p[0].chapter() != "" && name == id+"/"+p[0].chapter()
+	return name == p[0].Track.ID || name == p.name()
+}
+
+// A share is the work of one machine: {3, 10} is the third of ten.
+type share struct{ n, all int }
+
+// of deals the parts out like cards. In a long project, late chapters take much
+// longer than early ones, so neighbours have to go to different machines.
+func (s share) of(parts []part) []part {
+	var mine []part
+	for i, p := range parts {
+		if i%s.all == s.n-1 {
+			mine = append(mine, p)
+		}
+	}
+	return mine
+}
+
+// cutShare takes "-share 3/10" out of args.
+func cutShare(args []string) (rest []string, s share, err error) {
+	i := slices.Index(args, "-share")
+	if i < 0 {
+		return args, share{1, 1}, nil
+	}
+	if i+1 < len(args) {
+		n, all, _ := strings.Cut(args[i+1], "/")
+		s.n, _ = strconv.Atoi(n)
+		s.all, _ = strconv.Atoi(all)
+	}
+	if s.n < 1 || s.n > s.all {
+		return nil, s, errors.New("-share needs a number such as 3/10, for the third of ten shares")
+	}
+	return slices.Delete(slices.Clone(args), i, i+2), s, nil
 }
 
 func verifyPart(ctx context.Context, p part, lessons map[string]bool) []error {

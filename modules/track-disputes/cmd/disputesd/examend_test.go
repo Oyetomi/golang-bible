@@ -107,14 +107,15 @@ func (x *examination) rest(t *testing.T) exam.End {
 	}
 	defer broker.Close()
 	var before exam.Look
-	limit := time.Now().Add(30 * time.Second)
+	patience := x.paper.real(30 * time.Second)
+	limit := time.Now().Add(patience)
 	for {
 		now, err := x.look(ctx, js, broker)
 		if err == nil && exam.Quiet(before, now) {
 			break
 		}
 		if time.Now().After(limit) {
-			t.Errorf("30 seconds after the last request, the system hasn't come to rest: %+v, %v", now, err)
+			t.Errorf("%v after the last request, the system hasn't come to rest: %+v, %v", patience.Round(time.Second), now, err)
 			break
 		}
 		before = now

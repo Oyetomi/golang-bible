@@ -32,7 +32,8 @@ exercises/<track>/<nn-slug>/reference/       one correct version of the files th
   take away. And `tests/` may hold a new version of an earlier test. The runner saves the
   reader's files before it replaces any of their code.
 - In a long project, name steps `<chapter>-<step>-<name>`, such as `02-1-the-contract`.
-  `verify disputes/02` then checks one chapter's steps only.
+  `verify disputes/02` then checks one chapter's steps only. `verify -share 3/10` takes the third of ten shares,
+  which is how GitHub divides the work among ten machines.
 - `lesson` is a chapter link from `content/_manifest.json`.
 - `edit` lists the files to change. The reference must contain each of them.
 

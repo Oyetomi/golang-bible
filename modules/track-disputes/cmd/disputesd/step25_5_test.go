@@ -1,13 +1,20 @@
 package main
 
 import (
+	"errors"
 	"flag"
 	"fmt"
+	"log/slog"
+	"net/http/httptest"
 	"sync"
 	"testing"
 	"time"
 
+	"meridian/internal/disputes"
+	"meridian/internal/disputes/memstore"
 	"meridian/internal/exam"
+	"meridian/internal/network"
+	"meridian/internal/network/fakenet"
 	"meridian/internal/outbox"
 )
 
@@ -25,17 +32,17 @@ func TestLostDisk(t *testing.T) {
 	lives.Go(func() {
 		for i := range 40 {
 			lives.Go(func() { x.life(i) })
-			time.Sleep(150 * time.Millisecond)
+			time.Sleep(x.paper.real(150 * time.Millisecond))
 		}
 	})
 	// The mail server takes no letters for a while. So they wait at the broker, and that's
 	// when it loses its disk.
-	time.Sleep(4 * time.Second)
+	time.Sleep(x.paper.real(4 * time.Second))
 	x.mail.close(true)
-	time.Sleep(3 * time.Second)
+	time.Sleep(x.paper.real(3 * time.Second))
 	x.victims[1].loseDisk()
 	x.mail.close(false)
-	time.Sleep(2 * time.Second)
+	time.Sleep(x.paper.real(2 * time.Second))
 	x.tell(t, "Two seconds after the broker lost its disk")
 
 	// While the broker has no streams, nothing leaves the outbox. So whatever we mark now
@@ -84,4 +91,52 @@ func (x *examination) tell(t *testing.T, when string) {
 func (x *examination) outbox() (waiting, left int, err error) {
 	err = x.pool.QueryRow(x.ctx, `SELECT count(*) FILTER (WHERE sent_at IS NULL), count(sent_at) FROM outbox`).Scan(&waiting, &left)
 	return waiting, left, err
+}
+
+// TestOldOrder sends the network's listener an order that was done a round ago. That's
+// what happens when Again goes back far enough.
+func TestOldOrder(t *testing.T) {
+	t.Parallel()
+	clk := &clock{at: time.Date(2027, time.March, 1, 9, 0, 0, 0, time.UTC)}
+	svc, records, fake := disputes.NewService(memstore.New(), clk.now), network.NewMemoryRecords(), fakenet.New(clk.now)
+	srv := httptest.NewServer(fake)
+	defer srv.Close()
+	b := &networkBridge{svc: svc, records: records, now: clk.now, log: slog.New(slog.DiscardHandler)}
+	b.layer = network.NewLayer(network.NewClient(srv.URL, "test-key", srv.Client()), b.hear, records)
+	collect := func() disputes.Dispute {
+		t.Helper()
+		if left, err := b.layer.Collect(t.Context()); err != nil || len(left) > 0 {
+			t.Fatalf("the network's mailbox: %d notices left, %v; want none", len(left), err)
+		}
+		d, err := svc.GetByCaseRef(t.Context(), disputes.Network, fakenet.Example.Ref)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return d
+	}
+
+	fake.Chargeback(fakenet.Example)
+	d := collect()
+	if err := b.passEvidenceOn(t.Context(), d.ID()); !errors.Is(err, disputes.ErrNoEvidence) {
+		t.Errorf("round 1, and nobody has sent evidence: passing it on gives %v; want %v", err, disputes.ErrNoEvidence)
+	}
+	clk.set(time.Date(2027, time.March, 5, 9, 0, 0, 0, time.UTC))
+	if _, err := svc.SendEvidence(t.Context(), disputes.Caller{MerchantID: "M-4"}, d.ID(), "courier record"); err != nil {
+		t.Fatal(err)
+	}
+	if err := b.passEvidenceOn(t.Context(), d.ID()); err != nil {
+		t.Fatal(err)
+	}
+	fake.Close(fakenet.Example.Ref, "1", "ACQ")
+	collect()
+	clk.set(time.Date(2027, time.April, 2, 9, 0, 0, 0, time.UTC))
+	second := fakenet.Example
+	second.Stage, second.RspBy = "2", "270412"
+	fake.Chargeback(second)
+	if d = collect(); d.Round() != 2 || d.Status() != disputes.NeedsEvidence {
+		t.Fatalf("the dispute is %s in round %d; want it to need evidence in round 2", d.Status(), d.Round())
+	}
+	if err := b.passEvidenceOn(t.Context(), d.ID()); err != nil {
+		t.Errorf("round 2 has begun, and the order from round 1 comes once more: %v; want nil, because it's done", err)
+	}
 }

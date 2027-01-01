@@ -69,6 +69,12 @@ func (n *cardNetwork) now() time.Time {
 	return n.paper.now()
 }
 
+func (n *cardNetwork) setClock(p paper) {
+	n.mu.Lock()
+	defer n.mu.Unlock()
+	n.paper = p
+}
+
 func (n *cardNetwork) stand(at time.Time) {
 	n.mu.Lock()
 	defer n.mu.Unlock()
@@ -93,7 +99,7 @@ func (x *examination) openCase(c fakenet.Case, days int) {
 // no, or a second try could do the same thing twice.
 func (x *examination) ask(n exam.Note, merchant string, send func(context.Context, *api.ClientWithResponses) (answer, error)) (answer, exam.Answer) {
 	for try := 0; ; try++ {
-		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+		ctx, cancel := context.WithTimeout(context.Background(), x.paper.real(2*time.Second))
 		got, err := send(ctx, x.callers[merchant][try%2])
 		cancel()
 		status := 0
@@ -115,7 +121,7 @@ func (x *examination) ask(n exam.Note, merchant string, send func(context.Contex
 // wait returns when a dispute is as somebody expects it. After ten seconds of a calm
 // system, they stop waiting: something is lost, and the check at the end finds out what.
 func (x *examination) wait(payment string, ok func(exam.Dispute) bool) (exam.Dispute, bool) {
-	for end := x.paper.Began.Add(x.paper.Calm + 10*time.Second); time.Now().Before(end) && x.ctx.Err() == nil; {
+	for end := x.paper.Began.Add(x.paper.real(x.paper.Calm + 10*time.Second)); time.Now().Before(end) && x.ctx.Err() == nil; {
 		if d, there := x.dispute(payment); there && ok(d) {
 			return d, true
 		}

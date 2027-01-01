@@ -16,6 +16,7 @@ import (
 	"github.com/jackc/pgx/v5/pgxpool"
 
 	"meridian/api"
+	"meridian/internal/await"
 	"meridian/internal/disputes"
 	"meridian/internal/disputes/pgstore"
 	"meridian/internal/inbox"
@@ -155,22 +156,23 @@ func TestBrokerAway(t *testing.T) {
 	var box notifytest.Mailbox
 	s := startService(t, quickly, func(with *setup) { with.natsURL, with.mail = broker.URL, &box })
 	s.open(t)
-	letters := func(want int, when string) {
-		t.Helper()
-		soon(t, func() error {
+	letters := func(want int, when string) func() error {
+		return func() error {
 			if n := len(box.Letters()); n != want {
 				return fmt.Errorf("%s, and %d letters have left; want %d", when, n, want)
 			}
 			return nil
-		})
+		}
 	}
-	letters(1, "one dispute was opened")
+	soon(t, letters(1, "one dispute was opened"))
 	broker.Stop()
 	for range 3 {
 		s.open(t) // a merchant's dispute doesn't have to wait for our broker
 	}
 	broker.Restart()
-	letters(4, "three more were opened while the broker was away. It's back")
+	// After a reconnect, nats.go asks for messages once. If that gets lost, it notices only
+	// after 30 seconds. So the letters can be late, and that's fine.
+	await.NoError(t, 40*time.Second, letters(4, "three more were opened while the broker was away. It's back"))
 }
 
 func TestSendOnce(t *testing.T) {

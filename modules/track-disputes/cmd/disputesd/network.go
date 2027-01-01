@@ -219,6 +219,11 @@ func (b *networkBridge) passEvidenceOn(ctx context.Context, id disputes.ID) erro
 		return err
 	}
 	if d.Status() == disputes.NeedsEvidence {
+		if d.Round() > 1 {
+			// An order from the first round that comes once more. It was done long ago,
+			// or the network wouldn't have opened the second one.
+			return nil
+		}
 		return disputes.ErrNoEvidence
 	}
 	if d.Status() != disputes.EvidenceSent || d.CaseRef() == "" {

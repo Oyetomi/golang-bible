@@ -27,3 +27,5 @@ the parcel station are invented. The code, the drawings and the lab are ours.
 | The same with `Again`: nothing broken, 264 messages sent once more, no letter twice | `repaired.txt` |
 | "In our first try" (a day of one second, 2.4 seconds without a database, one notice left) | seed 13 with the first version of the exam, 2.364 s; the output wasn't kept in the repo |
 | "At first, nothing happened" (disk lost, mail server up) | first version of `TestLostDisk` with `-norepair`, all eight kept; not kept in the repo |
+| "On a slow one … the same exam failed again" | GitHub's machine, 1 January 2027 (`TestLostDisk` with days of a fixed length), and five of five runs here on the efficiency cores (`taskpolicy -b`) |
+| "in four runs of eight" (an old order from round 1), and none after the correction | `TestLostDisk` with the seeds 3 to 10 on 1 January 2027, before and after `d.Round() > 1` in `passEvidenceOn`; a fifth run failed because files of the archive were being merged, and the reader now waits between its tries |

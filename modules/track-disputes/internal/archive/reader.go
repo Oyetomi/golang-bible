@@ -89,8 +89,10 @@ func (a *Archive) read(ctx context.Context, folder string, subjects []string) da
 			return day{err: err}
 		}
 		records, err := a.readFiles(ctx, names, subjects)
-		if errors.Is(err, fs.ErrNotExist) && try < 5 {
-			continue // Merge has just put these files together, so look again
+		if errors.Is(err, fs.ErrNotExist) && try < 10 {
+			// Merge is putting these files together, so give it a moment and look again.
+			time.Sleep(time.Duration(try) * 10 * time.Millisecond)
+			continue
 		}
 		if err != nil {
 			return day{err: err}
