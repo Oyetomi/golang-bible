@@ -40,6 +40,7 @@ decision that others don't have to know" are our own summary. The code and the d
 | No hold, one transaction, a second one: 2.69, 3.90, 5.31 ms (1 writer) and 2.35, 3.63, 5.16 ms (10 writers); 3,818 and 2,468 disputes a second | price.txt, with at least 0.5 ms added to each question; load 18. Without the 0.5 ms the ranges overlap (same file), so the text doesn't use them |
 | 100 kills: 50 disputes without a hold (43 to 57), and 0 (0 to 0), medians of 5 rounds | gap.txt, load 25. No speed is measured there |
 | The messages of `go build` and of the map | compiler.txt, map.txt |
+| A full pool makes another part wait (0.2 ms, 456.7 ms, 0.2 ms: medians of 500 reads), and the limit of a role | `out/ch12/pools.txt`, `_measure/ch12/pools`, on a busy machine: the slowest reads vary a lot, so the chapter quotes only the medians. PostgreSQL 17 docs, CREATE ROLE, read 2027-01-01 |
 
 ## Not checked
 How often a program dies between two transactions in production. Whether "ten minutes" and "an afternoon" are true for others: they
