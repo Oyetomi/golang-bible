@@ -17,14 +17,21 @@ var ErrBusy = &Error{Kind: KindConflict, Code: "busy", Text: "somebody else is c
 // The same request will never work, because the version only goes up.
 var ErrOutdated = &Error{Kind: KindConflict, Code: "outdated", Text: "this dispute has changed since you looked at it; look again, and decide again"}
 
+// ErrCaseExists means a dispute with this card network case number is already stored.
+// Service.Open turns it into returning the existing dispute so repeated CHARGEBACK notices are harmless.
+var ErrCaseExists = &Error{Kind: KindConflict, Code: "case_exists", Text: "a dispute for this card network case already exists"}
+
 // A Store keeps disputes. The service says here what it needs. It doesn't know
 // whether that is memory or a database. Package storetest checks every promise.
 type Store interface {
 	// Add keeps a new dispute and returns it with its id and with version 1.
+	// When d has a non-empty CaseRef that is already kept, Add returns ErrCaseExists.
 	Add(ctx context.Context, d Dispute) (Dispute, error)
 	// Get returns ErrNotFound when this caller has no dispute with this id. It never
 	// says whether somebody else has one.
 	Get(ctx context.Context, caller Caller, id ID) (Dispute, error)
+	// GetByCaseRef returns the dispute for this card network case number, or ErrNotFound.
+	GetByCaseRef(ctx context.Context, caller Caller, caseRef string) (Dispute, error)
 	// Update finds the same disputes as Get. It reads one, lets change decide about it
 	// as it is now, and keeps what change made of it. Nobody else can change it in
 	// between. When change returns an error, nothing is kept, and Update returns that
@@ -52,23 +59,33 @@ func NewService(store Store, now func() time.Time) *Service {
 	return &Service{store: store, now: now}
 }
 
-// Open starts a dispute. Only staff can, because disputes come from the card
-// network, and never from a merchant. Holding the money and telling the merchant is
-// other people's work, and cmd/disputesd brings them together.
+// Open starts a dispute. Only staff or the card network layer can, never a merchant.
+// Holding the money and telling the merchant is other people's work, and cmd/disputesd
+// brings them together. When in.CaseRef is already stored, Open returns that dispute
+// without creating a second one.
 func (s *Service) Open(ctx context.Context, caller Caller, in Details) (Dispute, error) {
-	if !caller.Staff {
+	if !caller.Staff && !caller.Network {
 		return Dispute{}, ErrNotAllowed
 	}
 	d, err := Open(in, s.now())
 	if err != nil {
 		return Dispute{}, err
 	}
-	return s.store.Add(ctx, d)
+	kept, err := s.store.Add(ctx, d)
+	if errors.Is(err, ErrCaseExists) && d.CaseRef() != "" {
+		return s.store.GetByCaseRef(ctx, caller, d.CaseRef())
+	}
+	return kept, err
 }
 
 // Get returns one dispute.
 func (s *Service) Get(ctx context.Context, caller Caller, id ID) (Dispute, error) {
 	return s.store.Get(ctx, caller, id)
+}
+
+// GetByCaseRef returns the dispute opened for one card network case number.
+func (s *Service) GetByCaseRef(ctx context.Context, caller Caller, caseRef string) (Dispute, error) {
+	return s.store.GetByCaseRef(ctx, caller, caseRef)
 }
 
 // SendEvidence records the merchant's evidence and returns the dispute with it.
@@ -86,9 +103,8 @@ func (s *Service) Accept(ctx context.Context, caller Caller, id ID) (Dispute, er
 }
 
 // RecordOutcome ends a dispute the way the card network decided: "won" or "lost".
-// Staff type it in until chapter 11, when the network tells us itself.
 func (s *Service) RecordOutcome(ctx context.Context, caller Caller, id ID, outcome string) (Dispute, error) {
-	if !caller.Staff {
+	if !caller.Staff && !caller.Network {
 		return Dispute{}, ErrNotAllowed
 	}
 	var end func(*Dispute, time.Time) error
@@ -103,13 +119,24 @@ func (s *Service) RecordOutcome(ctx context.Context, caller Caller, id ID, outco
 	return s.store.Update(ctx, caller, id, func(d *Dispute) error { return end(d, s.now()) })
 }
 
+// Withdraw ends a dispute as won because the cardholder withdrew the claim. It works
+// both before and after the merchant sends evidence.
+func (s *Service) Withdraw(ctx context.Context, caller Caller, id ID) (Dispute, error) {
+	if !caller.Staff && !caller.Network {
+		return Dispute{}, ErrNotAllowed
+	}
+	return s.store.Update(ctx, caller, id, func(d *Dispute) error {
+		return d.Withdraw(s.now())
+	})
+}
+
 // OpenSecondRound opens a won dispute again, because the card network says so. opened is
-// the network's moment. Staff type it in until chapter 11's messages do it.
+// the network's moment.
 //
 // The same request can be sent again. The second one changes nothing, and gets the
 // dispute as it is by then.
 func (s *Service) OpenSecondRound(ctx context.Context, caller Caller, id ID, opened time.Time) (Dispute, error) {
-	if !caller.Staff {
+	if !caller.Staff && !caller.Network {
 		return Dispute{}, ErrNotAllowed
 	}
 	var found Dispute
@@ -124,7 +151,7 @@ func (s *Service) OpenSecondRound(ctx context.Context, caller Caller, id ID, ope
 }
 
 // GiveEarlyCredit gives the merchant a part of the money back before the outcome. Only
-// staff can.
+// staff can (never the card network layer).
 //
 // seen is the version of the dispute that the caller looked at before deciding, or nil
 // when they don't say.

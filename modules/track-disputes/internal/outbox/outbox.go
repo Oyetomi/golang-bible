@@ -4,6 +4,7 @@
 package outbox
 
 import (
+	"cmp"
 	"context"
 	"embed"
 	"fmt"
@@ -14,6 +15,7 @@ import (
 
 	"meridian/internal/messaging"
 	"meridian/internal/migrate"
+	"meridian/internal/ops"
 )
 
 //go:embed migrations/*.sql
@@ -32,10 +34,11 @@ func Migrate(ctx context.Context, pool *pgxpool.Pool) error {
 // commits, and never when it doesn't. About names what m is about, such as "D-17".
 // Messages about the same thing leave in the order in which they were written.
 func Write(ctx context.Context, tx pgx.Tx, about string, m messaging.Message) error {
+	tp := cmp.Or(m.TraceParent, ops.InjectTrace(ctx))
 	if _, err := tx.Exec(ctx, `
-		INSERT INTO outbox (about, id, subject, happened_at, correlation_id, causation_id, data)
-		VALUES ($1, $2, $3, $4, $5, $6, $7)`,
-		about, m.ID, m.Subject, m.Time, m.CorrelationID, m.CausationID, m.Data); err != nil {
+		INSERT INTO outbox (about, id, subject, happened_at, correlation_id, causation_id, data, traceparent)
+		VALUES ($1, $2, $3, $4, $5, $6, $7, $8)`,
+		about, m.ID, m.Subject, m.Time, m.CorrelationID, m.CausationID, m.Data, tp); err != nil {
 		return fmt.Errorf("write %s about %s into the outbox: %w", m.Subject, about, err)
 	}
 	// The doorbell. PostgreSQL rings it when tx commits, and not before.

@@ -15,7 +15,11 @@ import (
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
 
+	"meridian/internal/disputes"
+	"meridian/internal/disputes/pgstore"
+	"meridian/internal/money"
 	"meridian/internal/pgtest"
+	"meridian/internal/rulebook"
 	"meridian/internal/sourced"
 )
 
@@ -59,8 +63,8 @@ func (s *story) then(wait time.Duration, who string, c sourced.Command) bool {
 	return true
 }
 
-func usd(cents int64) sourced.Money {
-	m, err := sourced.NewMoney(cents, "USD")
+func usd(cents int64) money.Money {
+	m, err := money.New(cents, "USD")
 	if err != nil {
 		panic(err)
 	}
@@ -79,7 +83,7 @@ func Story(n int) []Moment {
 
 	amount := 500 + r.Int64N(50_000)
 	reason := []string{"goods_not_received", "goods_not_received", "not_as_described", "not_authorised", "charged_twice"}[r.IntN(5)]
-	s.then(0, "network", sourced.OpenDispute{Merchant: sourced.MerchantID(merchant), Payment: fmt.Sprintf("P-%d", n), Amount: usd(amount), Reason: reason})
+	s.then(0, "network", sourced.OpenDispute{Merchant: disputes.MerchantID(merchant), Payment: disputes.PaymentID(fmt.Sprintf("P-%d", n)), Amount: usd(amount), Reason: reason})
 	if r.Float64() < 0.1 && !s.then(between(0, 6*time.Hour), "farah", sourced.GiveEarlyCredit{Amount: usd(amount / 2)}) {
 		return s.moments
 	}
@@ -134,28 +138,8 @@ func acme() []Moment {
 	return s.moments
 }
 
-// Rows is the normal design: one row for each dispute, overwritten by every change.
-// It has the columns that chapters 1 to 10 need.
-const Rows = `
-CREATE TABLE dispute_rows (
-    id              text        PRIMARY KEY,
-    merchant_id     text        NOT NULL,
-    payment_id      text        NOT NULL,
-    amount_cents    bigint      NOT NULL,
-    currency        text        NOT NULL,
-    reason          text        NOT NULL,
-    status          text        NOT NULL,
-    round           integer     NOT NULL,
-    opened_at       timestamptz NOT NULL,
-    evidence_due_at timestamptz NOT NULL,
-    evidence        text,
-    credited_cents  bigint      NOT NULL,
-    version         integer     NOT NULL,
-    updated_at      timestamptz NOT NULL
-);
-CREATE INDEX dispute_rows_waiting ON dispute_rows (evidence_due_at) WHERE status = 'needs_evidence';`
-
-// Database starts a private PostgreSQL with the tables of both designs.
+// Database starts a private PostgreSQL with the real disputes tables and the
+// event-sourced tables side by side.
 func Database(ctx context.Context) (pool *pgxpool.Pool, remove func(), err error) {
 	address, drop, err := pgtest.Open(ctx)
 	if err != nil {
@@ -165,14 +149,23 @@ func Database(ctx context.Context) (pool *pgxpool.Pool, remove func(), err error
 		return nil, nil, errors.Join(err, drop())
 	}
 	remove = func() { pool.Close(); _ = drop() }
-	if err := errors.Join(sourced.Create(ctx, pool), second(pool.Exec(ctx, Rows))); err != nil {
+	if err := errors.Join(sourced.Create(ctx, pool), pgstore.Migrate(ctx, pool)); err != nil {
 		remove()
 		return nil, nil, err
 	}
 	return pool, remove, nil
 }
 
-func second[T any](_ T, err error) error { return err }
+// DisputeColumns are the columns of the real disputes table from internal/disputes/pgstore.
+var DisputeColumns = []string{
+	"id", "merchant_id", "payment_id", "amount_cents", "currency", "reason", "status",
+	"opened_at", "evidence_due_at", "evidence", "version", "closed_at",
+	"case_opened_at", "rules_from", "answer_by",
+	"second_opened_at", "first_due_at", "first_evidence", "first_closed_at", "case_ref",
+}
+
+// CreditColumns are the columns of the real early_credits table.
+var CreditColumns = []string{"dispute_id", "id", "amount_cents", "currency", "given_at"}
 
 // Fill puts disputes 1 to n into both designs, and returns the number of events.
 // The events go through Append one by one, the way they'd come in real life.
@@ -181,12 +174,13 @@ func Fill(ctx context.Context, pool *pgxpool.Pool, n int) (events int, err error
 	const workers = 8
 	counts, errs := make([]int, workers), make([]error, workers)
 	rows := make([][][]any, workers)
+	credits := make([][][]any, workers)
 	for w := range workers {
 		wg.Go(func() {
 			var now time.Time
 			store := sourced.New(pool, func() time.Time { return now })
 			for i := w + 1; i <= n && errs[w] == nil; i += workers {
-				id := sourced.ID(fmt.Sprintf("D-%d", i))
+				id := disputes.ID(fmt.Sprintf("D-%d", i))
 				story := Story(i)
 				var d sourced.Dispute
 				for _, m := range story {
@@ -197,7 +191,9 @@ func Fill(ctx context.Context, pool *pgxpool.Pool, n int) (events int, err error
 					d = sourced.Apply(d, m.Event)
 				}
 				counts[w] += len(story)
-				rows[w] = append(rows[w], Row(id, story[0].At, story[len(story)-1].At, d))
+				row, cs := RowsFor(id, story, d)
+				rows[w] = append(rows[w], row)
+				credits[w] = append(credits[w], cs...)
 			}
 		})
 	}
@@ -208,27 +204,79 @@ func Fill(ctx context.Context, pool *pgxpool.Pool, n int) (events int, err error
 	for _, c := range counts {
 		events += c
 	}
-	_, err = pool.CopyFrom(ctx, pgx.Identifier{"dispute_rows"}, []string{
-		"id", "merchant_id", "payment_id", "amount_cents", "currency", "reason", "status", "round",
-		"opened_at", "evidence_due_at", "evidence", "credited_cents", "version", "updated_at",
-	}, pgx.CopyFromRows(slices.Concat(rows...)))
-	if err != nil {
+	if _, err = pool.CopyFrom(ctx, pgx.Identifier{"disputes"}, DisputeColumns, pgx.CopyFromRows(slices.Concat(rows...))); err != nil {
 		return 0, err
+	}
+	if allCredits := slices.Concat(credits...); len(allCredits) > 0 {
+		if _, err = pool.CopyFrom(ctx, pgx.Identifier{"early_credits"}, CreditColumns, pgx.CopyFromRows(allCredits)); err != nil {
+			return 0, err
+		}
 	}
 	_, err = pool.Exec(ctx, "VACUUM ANALYZE")
 	return events, err
 }
 
-// Row is what the normal design keeps of d.
-func Row(id sourced.ID, opened, updated time.Time, d sourced.Dispute) []any {
+// RowsFor builds one real disputes row and its early_credits rows from a story.
+func RowsFor(id disputes.ID, story []Moment, d sourced.Dispute) ([]any, [][]any) {
+	openedAt := story[0].At
+	edition, ok := rulebook.Network.On(openedAt)
+	rulesDay := time.Date(2026, time.January, 1, 0, 0, 0, 0, time.UTC)
+	if ok {
+		if parsed, err := time.Parse(time.DateOnly, edition.Name()); err == nil {
+			rulesDay = parsed
+		}
+	}
+	answerBy := d.EvidenceDueAt.Add(3 * day)
+
 	var evidence any
 	if d.Evidence != "" {
 		evidence = d.Evidence
 	}
-	return []any{
-		string(id), string(d.Merchant), d.Payment, d.Amount.Minor(), d.Amount.Currency(), d.Reason, string(d.Status), d.Round,
-		opened, d.EvidenceDueAt, evidence, d.Credited, d.Version, updated,
+	var closedAt any
+	switch d.Status {
+	case sourced.StatusAccepted, sourced.StatusExpired, sourced.StatusWon, sourced.StatusLost:
+		closedAt = story[len(story)-1].At
 	}
+
+	var (
+		secondOpenedAt any
+		firstDueAt     any
+		firstEvidence  any
+		firstClosedAt  any
+		creditRows     [][]any
+		creditNum      int
+	)
+	for _, m := range story {
+		switch e := m.Event.(type) {
+		case sourced.EarlyCreditGiven:
+			creditNum++
+			creditRows = append(creditRows, []any{
+				string(id), fmt.Sprintf("F-%s-%d", id, creditNum), e.Amount.Minor(), e.Amount.Currency(), m.At,
+			})
+		case sourced.DisputeOpened:
+			if d.Round == 2 {
+				firstDueAt = e.EvidenceDueAt
+			}
+		case sourced.EvidenceSent:
+			if d.Round == 2 && firstEvidence == nil {
+				firstEvidence = e.Text
+			}
+		case sourced.DisputeWon:
+			if d.Round == 2 && firstClosedAt == nil {
+				firstClosedAt = m.At
+			}
+		case sourced.SecondRoundOpened:
+			secondOpenedAt = m.At
+		}
+	}
+
+	row := []any{
+		string(id), string(d.Merchant), string(d.Payment), d.Amount.Minor(), d.Amount.Currency(), d.Reason, string(d.Status),
+		openedAt, d.EvidenceDueAt, evidence, int64(d.Version), closedAt,
+		openedAt, rulesDay, answerBy,
+		secondOpenedAt, firstDueAt, firstEvidence, firstClosedAt, fmt.Sprintf("NET-%s", id),
+	}
+	return row, creditRows
 }
 
 // Times are how long several runs of one thing took.

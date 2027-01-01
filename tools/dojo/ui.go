@@ -164,16 +164,7 @@ func (a *App) runCheck(ctx context.Context, e *Exercise, fresh bool) (bool, erro
 		}
 	}
 
-	var res *CheckResult
-	if e.Track.Kind == kindLab {
-		res, err = runLabProgram(ctx, a.work.dir(e), e.LabExpect, e.Race, onRule)
-	} else {
-		target := "./..."
-		if e.Track.Kind == kindExercises {
-			target = "./" + e.Slug
-		}
-		res, err = runExerciseTests(ctx, a.work.moduleDir(e), target, e.Race, fresh, onRule)
-	}
+	res, err := a.runRules(ctx, e, fresh, onRule)
 	sp.Stop()
 	if err != nil {
 		return false, err
@@ -220,13 +211,7 @@ func (a *App) runCheck(ctx context.Context, e *Exercise, fresh bool) (bool, erro
 	if a.state.Filled[e.ID()] {
 		a.printf("%s  %s\n", a.p.yellow("REFERENCE PASS"), a.p.dim("(synced from reference — press x to reset and solve it yourself)"))
 	} else {
-		if !a.state.done(e) {
-			a.state.Done[e.ID()] = time.Now()
-		}
-		if e.LabFlag != "" {
-			a.state.Flags[e.ID()] = e.LabFlag
-		}
-		if err := a.work.saveState(a.state); err != nil {
+		if err := a.markDone(e); err != nil {
 			return true, err
 		}
 		a.printf("%s  %s  %s\n",
@@ -246,6 +231,27 @@ func (a *App) runCheck(ctx context.Context, e *Exercise, fresh bool) (bool, erro
 		a.printf("\n%s\n", a.p.dim("You can compare with the reference solution (d) or sync it (s)."))
 	}
 	return true, nil
+}
+
+func (a *App) runRules(ctx context.Context, e *Exercise, fresh bool, onRule func(Rule)) (*CheckResult, error) {
+	switch e.Track.Kind {
+	case kindLab:
+		return runLabProgram(ctx, a.work.dir(e), e.LabExpect, e.Race, onRule)
+	case kindExercises:
+		return runExerciseTests(ctx, a.work.moduleDir(e), "./"+e.Slug, e.Race, fresh, onRule, a.limit)
+	default:
+		return runExerciseTests(ctx, a.work.moduleDir(e), "./...", e.Race, fresh, onRule, a.limit)
+	}
+}
+
+func (a *App) markDone(e *Exercise) error {
+	if !a.state.done(e) {
+		a.state.Done[e.ID()] = time.Now()
+	}
+	if e.LabFlag != "" {
+		a.state.Flags[e.ID()] = e.LabFlag
+	}
+	return a.work.saveState(a.state)
 }
 
 // printStuck says what helps, right where the reader needs it.

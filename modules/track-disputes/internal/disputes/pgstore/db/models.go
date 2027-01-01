@@ -30,6 +30,7 @@ type Dispute struct {
 	FirstDueAt     pgtype.Timestamptz
 	FirstEvidence  pgtype.Text
 	FirstClosedAt  pgtype.Timestamptz
+	CaseRef        pgtype.Text
 }
 
 type EarlyCredit struct {

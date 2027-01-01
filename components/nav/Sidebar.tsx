@@ -17,6 +17,7 @@ function LinkPending() {
 const GROUPS = partGroups();
 const PLACES: { href: string; label: string; icon: IconName }[] = [
   { href: "/", label: "Home", icon: "home" },
+  { href: "/dojo", label: "Dojo", icon: "code" },
   { href: "/practice", label: "Practice", icon: "practice" },
   { href: "/glossary", label: "Glossary", icon: "glossary" },
 ];

@@ -11,6 +11,9 @@ import (
 
 	"github.com/nats-io/nats.go"
 	"github.com/nats-io/nats.go/jetstream"
+	"go.opentelemetry.io/otel/trace"
+
+	"meridian/internal/ops"
 )
 
 // streams are what the broker keeps for us. Events stay for everybody who wants
@@ -54,6 +57,8 @@ type Options struct {
 	Tries int
 	// Log is for what goes wrong. slog.Default() when nil.
 	Log *slog.Logger
+	// TracerProvider records consumer spans when set. Nil means a no-op tracer.
+	TracerProvider trace.TracerProvider
 }
 
 // inHand is how many messages a listener takes at once. The time to answer runs
@@ -63,9 +68,10 @@ const inHand = 10
 // A Broker carries messages through NATS JetStream. It can restart, and so can we,
 // and messages are still there. They may come more than once.
 type Broker struct {
-	nc   *nats.Conn
-	js   jetstream.JetStream
-	opts Options
+	nc     *nats.Conn
+	js     jetstream.JetStream
+	opts   Options
+	tracer trace.Tracer
 
 	mu        sync.Mutex // guards taking
 	taking    []jetstream.MessagesContext
@@ -95,7 +101,7 @@ func Connect(ctx context.Context, url string, o Options) (*Broker, error) {
 			return nil, fmt.Errorf("stream %s: %w", s.Name, err)
 		}
 	}
-	return &Broker{nc: nc, js: js, opts: o}, nil
+	return &Broker{nc: nc, js: js, opts: o, tracer: ops.Tracer(o.TracerProvider)}, nil
 }
 
 // Publish sends m and waits for the broker's receipt. A nil error means that the
@@ -103,6 +109,9 @@ func Connect(ctx context.Context, url string, o Options) (*Broker, error) {
 // message again: the broker keeps a second one with the same ID out for two
 // minutes.
 func (b *Broker) Publish(ctx context.Context, m Message) error {
+	if m.TraceParent == "" {
+		m.TraceParent = ops.InjectTrace(ctx)
+	}
 	if _, err := b.js.PublishMsg(ctx, toNATS(m)); err != nil {
 		return fmt.Errorf("no receipt for %s %s: %w", m.Subject, m.ID, err)
 	}
@@ -198,7 +207,16 @@ func (b *Broker) deliver(name string, msg jetstream.Msg, handle Handler) {
 		// so it isn't handled again. Only the broker's count survives that.
 		err = Permanent(fmt.Errorf("%d tries, and no answer after the last one", tries-1))
 	default:
-		err = handle(Follow(context.Background(), m), m)
+		baseCtx := ops.ExtractTrace(context.Background(), m.TraceParent)
+		spanCtx, span := b.tracer.Start(baseCtx, "handle "+m.Subject,
+			trace.WithSpanKind(trace.SpanKindConsumer),
+			trace.WithAttributes(ops.SafeAttrs(m.About, name, tries)...),
+		)
+		err = handle(Follow(spanCtx, m), m)
+		if err != nil {
+			ops.MarkFailed(span, err)
+		}
+		span.End()
 	}
 	switch {
 	case err == nil:
@@ -244,6 +262,7 @@ const (
 	timeHeader        = "Meridian-Time"
 	correlationHeader = "Meridian-Correlation-Id"
 	causationHeader   = "Meridian-Causation-Id"
+	traceParentHeader = "traceparent"
 )
 
 func toNATS(m Message) *nats.Msg {
@@ -254,6 +273,9 @@ func toNATS(m Message) *nats.Msg {
 	msg.Header.Set(timeHeader, m.Time.Format(time.RFC3339Nano))
 	msg.Header.Set(correlationHeader, m.CorrelationID)
 	msg.Header.Set(causationHeader, m.CausationID)
+	if m.TraceParent != "" {
+		msg.Header.Set(traceParentHeader, m.TraceParent)
+	}
 	return msg
 }
 
@@ -265,6 +287,7 @@ func fromNATS(msg jetstream.Msg) (Message, error) {
 		About:         h.Get(aboutHeader),
 		CorrelationID: h.Get(correlationHeader),
 		CausationID:   h.Get(causationHeader),
+		TraceParent:   h.Get(traceParentHeader),
 		Data:          msg.Data(),
 	}
 	at, err := time.Parse(time.RFC3339Nano, h.Get(timeHeader))

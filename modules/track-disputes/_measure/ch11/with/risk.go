@@ -7,7 +7,7 @@ func risk(all []network.News) map[string]int {
 	count := map[string]int{}
 	for _, news := range all {
 		if n, ok := news.(network.Opened); ok && n.Reason == "goods_not_received" {
-			count[n.MerchantID]++
+			count[string(n.MerchantID)]++
 		}
 	}
 	return count

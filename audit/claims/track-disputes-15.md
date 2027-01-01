@@ -56,7 +56,8 @@ CloudEvents requires `id`, `source`, `specversion`, `type`: spec.md on GitHub, m
 | Bus: 4,611 opened, 2,795 never mailed, 0 twice. Broker: 4,212, 0, 20 | killed.txt |
 | One publish: 83 ns, 70 µs, 3.96 ms with fsync; 99 of 100 within 2.5 µs, 247 µs, 6.20 ms | cost.txt |
 | 357 against 200 jobs | inhand.txt |
-| 0.27 ms, 5.72 ms, 150 failed answers | Part 3 chapter 6, its own measurement |
+| Direct calls 8.82 ms/open (8.69–9.34 ms) vs broker 0.93 ms/open (0.71–1.63 ms); 50 saved / 50 errors direct vs 50 saved / 0 errors / 50 caught up via broker (2026-12-31, load 68.69) | opening.txt |
+| 1,000 kills save-then-publish (Postgres + NATS JetStream): 7,870 saved, 7,612 published, 258 lost with no event (2026-12-31, load 61.10) | gap.txt |
 
 The amount lost by the bus depends on our setting: news every 1 ms, 3 ms for each mail. The chapter says so.
 

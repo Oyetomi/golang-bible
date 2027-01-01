@@ -1,0 +1,1224 @@
+---
+title: "Finding a Dispute: Search, Filters and Archives"
+part: "disputes"
+order: 28
+type: "course"
+description: "How to find a dispute by words instead of an ID without scanning a million rows, without leaking another merchant's data in results, counts or suggestions, with safe sorting, stable cursor pages and soft archives that every query respects."
+prerequisites: ["repositories-transactions", "cqrs"]
+---
+
+<HeroCard label="Disputes Track · Chapter 28" title="Finding a Dispute: Search, Filters and Archives">
+
+"The coffee machine one, from around March."
+
+Acme Coffee calls Meridian support. Nobody remembers `D-17` or payment `P-88`. Ana opens the disputes screen and types `coffee machine`. A year of growth has left a million rows in the database, three-quarters of them closed and archived. The quick `ILIKE '%coffee machine%'` query that worked with fifty disputes now scans hundreds of megabytes on every keystroke.
+
+Worse, the fixes teams bolt on first break quieter things: a typo finds nothing, a sidebar counter reveals Harbour's disputes, a dynamic `ORDER BY` opens SQL injection, `OFFSET` repeats rows while new disputes arrive, and one forgotten query resurrects archived records.
+
+Six stops. If you get lost, come back here:
+
+1. **The coffee machine one.** What `LIKE '%coffee%'` makes PostgreSQL do on a million disputes, and why a B-tree index cannot help.
+2. **Turn the text around.** Inverted indexes (`tsvector` + GIN), ranking, typing mistakes with `pg_trgm`, and what stemming gets wrong in other languages.
+3. **Only your own.** Stopping cross-merchant leaks in rows, counts, autocomplete suggestions, and response timing.
+4. **Filters, sorting and pages.** Allowlisted `ORDER BY`, combining filters safely, and keyset cursors against `OFFSET` on page 5,000 and under live writes.
+5. **Archive, don't delete.** Soft archiving with `archived_at`, and a live SQL view that makes forgetting the filter hard.
+6. **When PostgreSQL is enough.** The measured disk and write cost of GIN, the signs that you have outgrown PostgreSQL, and what a search server costs in return.
+
+</HeroCard>
+
+<Narrator>
+I once built a filing cabinet where the folders were numbered from 1 to 1,000,000. When somebody asked for "the coffee machine receipt", I opened drawer 1, then drawer 2, then drawer 3. I am now on drawer 412,000 and I have forgotten why I wanted coffee.
+</Narrator>
+
+<ChapterTabs tabs={["The Coffee Machine One", "Turn the Text Around", "Only Your Own", "Filters, Sorting and Pages", "Archive, Don't Delete", "When PostgreSQL Is Enough"]} />
+
+<Callout kind="note" title="Before you start">
+
+You need merchant scoping and transactions from [chapter 4](/track-disputes/repositories-transactions), and partial indexes and keyset cursors from [chapter 13](/track-disputes/cqrs). Everything here lives in a package of its own, `internal/search`, with its own table (`search_disputes`) and migrations, importing no other business package. The disputes program doesn't call it yet: you build and test the search by itself, and a screen can use it later.
+
+**Build along.** Chapter 28 is four steps in the practice download (`28-1` through `28-4`). Continue with `go run . start disputes`.
+
+</Callout>
+
+## The Coffee Machine One
+
+*Stop 1 of 6.*
+
+### Step 1: nobody remembers an ID
+
+Every screen we built so far expects a key. `GET /disputes/D-17` asks for an exact ID. The worklist from [chapter 13](/track-disputes/cqrs) lists open disputes in deadline order.
+
+Real people work differently. A merchant phones Ana and says: *"You know the coffee machine one, from around March, maybe forty dollars?"* Or Ben in operations wants every open dispute mentioning `"DHL"` from the past two weeks, sorted by largest amount first, without seeing last year's archived cases.
+
+When a developer adds a search box in an afternoon, the first query almost always looks like this:
+
+```sql
+SELECT id, summary, opened_at
+FROM search_disputes
+WHERE summary ILIKE '%coffee machine%'
+   OR evidence ILIKE '%coffee machine%'
+ORDER BY opened_at DESC, id COLLATE "C" DESC
+LIMIT 20;
+```
+
+On a laptop with 40 test rows, it finishes in less than a millisecond and ships to production.
+
+### Step 2: what happens at 1,000,000 disputes
+
+We seeded 1,000,000 realistic disputes in PostgreSQL 17.6 (250,000 live and 750,000 archived across 500 merchants, 558 MB on disk) with coffee-machine disputes sitting back in the older half of the live window — around March — and ran that exact `ILIKE` query seven times (`modules/track-disputes/out/ch28/search.txt`):
+
+```text
+ILIKE '%coffee machine%' (all 1,000,000 rows):
+  median 179.71 ms  (range 168.88–208.32 ms)
+ILIKE '%coffee machine%' (250,000 live rows):
+  median  75.38 ms  (range  64.67–83.98 ms)
+```
+
+One user typing into a search box that fires on every pause burns 180 ms of CPU reading through hundreds of megabytes of rows. Ten staff members searching at once saturate the database that also commits live disputes and ledger holds.
+
+### Step 3: why a normal index cannot help
+
+The first reflex is: *"Add an index on `summary`!"*
+
+```sql
+CREATE INDEX bad_summary_idx ON search_disputes (summary);
+```
+
+Run the query again and PostgreSQL ignores the new index completely. Why? A standard **B-tree** index keeps values in alphabetical order, like a paper phone book:
+
+```text
+B-tree on summary (sorted A -> Z):
+  "Ceramic mug box damaged"
+  "Coffee machine delivery"
+  "Commercial coffee machine"
+  "Damaged ceramic cookware"
+  "Standard online order"
+```
+
+A phone book helps when you know the **start** of the string (`summary LIKE 'Coffee%'`), because all entries beginning with `Coffee` sit together in one contiguous slice. (In PostgreSQL, that needs an index in byte order, with `COLLATE "C"` or `text_pattern_ops`, and `LIKE` instead of `ILIKE`.)
+
+The moment you put a leading wildcard `%` in front (`'%coffee%'`), `"Commercial coffee machine"` sits under `C-o-m`, `"Broken coffee machine"` sits under `B`, and `"Urgent: coffee machine"` sits under `U`. The matching rows are scattered across the entire alphabet. PostgreSQL has no choice except to read every single row and check each string character by character.
+
+And even if you tolerated the slow scan, `ILIKE '%coffee machine%'` fails four real human queries immediately:
+
+1. **Plurals and word forms.** Searching `"coffee machines"` misses `"Coffee machine delivery"`.
+2. **Word order.** Searching `"machine coffee"` misses `"Coffee machine"`.
+3. **Relevance.** A dispute titled `"Coffee machine delivery"` and a ceramic-mug dispute whose courier note mentions `"coffee machine"` in passing look equally good.
+4. **Typing mistakes.** Searching `"cofee mashine"` returns zero rows.
+
+<QuickCheck
+  question="A developer adds a B-tree index on summary to speed up WHERE summary ILIKE '%coffee%'. Why does PostgreSQL still scan the table?"
+  options={[
+    "PostgreSQL never uses B-tree indexes on text columns",
+    "A B-tree sorts strings from their first character, so a leading wildcard '%' matches strings scattered anywhere in the index",
+    "ILIKE disables every index in PostgreSQL, including GIN",
+    "A B-tree index only works on tables with fewer than 100,000 rows"
+  ]}
+  answer={1}
+  explain="A B-tree narrows a search by prefix. Without a known starting prefix (because of the leading '%'), matching rows can sit under any letter, so reading the index is no narrower than scanning the rows."
+/>
+
+## Turn the Text Around
+
+*Stop 2 of 6. In the practice download, this is step 1.*
+
+### Step 1: the index at the back of a book
+
+Think of a textbook. You do not read pages 1 through 500 to find every mention of `"coffee"`. You flip to the index at the back, look up `"coffee"`, and read the short list of page numbers beside it: `17, 18, 41`.
+
+Databases use the exact same idea. Instead of storing *document → words*, we turn the table around and store *word → list of documents*.
+
+<Define term="Inverted index">
+An index keyed by normalized words (lexemes) rather than by row ID. Each word points to the list of rows that contain it, so looking up "coffee" and "machine" intersects two short lists instead of scanning the table.
+</Define>
+
+In PostgreSQL, a preprocessed document has the data type **`tsvector`**, a parsed user search has the data type **`tsquery`**, and the inverted index structure is called **GIN** (Generalized Inverted Index).
+
+Step through how PostgreSQL builds that index and answers `"coffee machines"`:
+
+<RuntimeStage
+  title="How an inverted index turns text around"
+  kicker="tsvector + GIN · live"
+  width={500}
+  height={300}
+  zones={[
+    { id: "docs", label: "Disputes", sub: "raw text", x: 10, y: 10, w: 235, h: 135, kind: "plain" },
+    { id: "norm", label: "Split and stem", sub: "to_tsvector", x: 255, y: 10, w: 235, h: 135, kind: "cpu" },
+    { id: "idx", label: "Inverted index (GIN)", sub: "word -> rows", x: 10, y: 155, w: 235, h: 135, kind: "queue" },
+    { id: "hits", label: "Ranked hits", sub: "ts_rank", x: 255, y: 155, w: 235, h: 135, kind: "exit" }
+  ]}
+  actors={[
+    { id: "d17", label: "D-17 coffee", kind: "value" },
+    { id: "d18", label: "D-18 mug", kind: "value" },
+    { id: "tok1", label: "coffe:17,18", kind: "value" },
+    { id: "tok2", label: "machin:17", kind: "value" },
+    { id: "q", label: "q: coffee", kind: "g", tag: "Q" },
+    { id: "win", label: "#1 D-17", kind: "value" }
+  ]}
+  events={[
+    { at: 0, id: "d17", to: "docs", hot: ["docs"], note: "Two disputes arrive among a million rows. D-17 mentions coffee machine in its summary; D-18 mentions coffee in evidence." },
+    { at: 0, id: "d18", to: "docs" },
+    { at: 0, id: "tok1", to: "" },
+    { at: 0, id: "tok2", to: "" },
+    { at: 0, id: "q", to: "" },
+    { at: 0, id: "win", to: "" },
+    { at: 2.2, id: "d17", to: "norm", hot: ["norm"], note: "On insert, to_tsvector splits text into words, drops stop words ('the', 'of'), and stems 'machine' to 'machin'." },
+    { at: 4.4, id: "d17", to: "", hot: ["idx"], note: "GIN flips the map around: each stem points directly to the dispute IDs that hold it, together with field weights." },
+    { at: 4.4, id: "d18", to: "" },
+    { at: 4.4, id: "tok1", to: "idx" },
+    { at: 4.4, id: "tok2", to: "idx" },
+    { at: 6.8, id: "q", to: "norm", state: "running", hot: ["norm"], note: "Later, Acme searches 'coffee machines'. websearch_to_tsquery stems the query the same way: 'coffe' & 'machin'." },
+    { at: 9.2, id: "q", to: "idx", state: "running", hot: ["idx"], note: "PostgreSQL jumps straight to the two word lists in GIN and intersects them. The other 999,998 rows are never touched." },
+    { at: 11.6, id: "q", to: "hits", state: "done", hot: ["hits"], beat: "solution", note: "ts_rank scores only the tiny matching set, placing summary weight A (D-17) ahead of passing mentions." },
+    { at: 11.6, id: "win", to: "hits" }
+  ]}
+  caption="Turning text around moves the work from search time to write time. At query time, PostgreSQL reads only the lists for the words you asked for."
+/>
+
+### Step 2: weighted vectors and the generated column
+
+In `internal/search/migrations/0001_search.sql`, PostgreSQL builds and maintains the `search_vec` column automatically whenever a row is inserted or updated, using a `GENERATED ALWAYS AS (...) STORED` column:
+
+```sql
+-- internal/search/migrations/0001_search.sql
+    -- Summary and reason carry weight A; exact tokens/IDs/non-English words carry B;
+    -- longer evidence text carries C so a summary match ranks above a passing mention.
+    search_vec   tsvector GENERATED ALWAYS AS (
+        setweight(to_tsvector('english', coalesce(summary, '') || ' ' || coalesce(reason, '')), 'A') ||
+        setweight(to_tsvector('simple', coalesce(id, '') || ' ' || coalesce(payment_id, '') || ' ' || coalesce(summary, '')), 'B') ||
+        setweight(to_tsvector('english', coalesce(evidence, '')), 'C')
+    ) STORED,
+
+    -- Combined text for trigram typo fallback.
+    trgm_text    text GENERATED ALWAYS AS (
+        coalesce(summary, '') || ' ' || coalesce(reason, '') || ' ' || coalesce(evidence, '')
+    ) STORED
+);
+
+-- Inverted index for word search.
+CREATE INDEX search_disputes_fts_idx
+    ON search_disputes USING GIN (search_vec);
+
+-- Trigram index for typo-tolerant fallback.
+CREATE INDEX search_disputes_trgm_idx
+    ON search_disputes USING GIN (trgm_text public.gin_trgm_ops);
+```
+
+Look closely at three deliberate choices in that schema:
+
+1. **Weights `A`, `B`, `C`.** PostgreSQL lets you tag each piece of a `tsvector` with a label from `A` (highest) to `D` (lowest). By giving `summary` and `reason` weight `A` and `evidence` weight `C`, `ts_rank` puts D-17 (`summary: "Coffee machine delivery dispute"`) ahead of D-18 (`summary: "Ceramic mug box damaged"`, `evidence: "...coffee machine warranty..."`) every time.
+2. **Stored generated column.** Computing `to_tsvector` inside the query would force PostgreSQL to tokenize text on the fly or repeat the exact expression in both the index and every `WHERE` clause. A `STORED` generated column keeps the vector in sync automatically — you cannot update `summary` and forget to refresh `search_vec`.
+3. **Both `'english'` AND `'simple'`.** Why index `summary` with *two* dictionaries? The next step shows what goes wrong when you use `'english'` alone.
+
+### Step 3: stemming, other languages, and where stemming fails
+
+PostgreSQL's `'english'` configuration uses a **Snowball stemmer**. Stemming chops off endings so `"machines"`, `"machine"`, and `"machining"` collapse to `'machin'`, and removes common stop words (`"the"`, `"and"`, `"to"`).
+
+That helps English prose, and breaks in three real cases at an international payment company:
+
+- **Other languages.** Harbour's Berlin merchant writes `"Kaffeemaschine Versand"`. The English stemmer does not know German compounds or French accents (`"café"`), and can chop endings off German, Spanish, or Japanese loanwords into nonsense stems that do not match what another person types.
+- **Over-stemming and stop words.** Stemmers use suffix rules, not meaning. In English, `"university"` and `"universe"` both reduce to `'univers'`; `"organization"` and `"organ"` collapse together. And searching for an acronym like `"IT"` or `"OR"` gets dropped as an English stop word!
+- **Codes and proper nouns.** A merchant name like `"Running Man Roasters"` is stemmed as if it were a sentence. And PostgreSQL cuts `P-88` into two pieces, `p` and `-88`, with either configuration.
+
+Combining `'english'` (for English word-form recall) with `'simple'` (which only lowercases and splits on whitespace/punctuation, with zero stemming and zero stop words) solves the worst of both worlds. `"coffee machines"` matches through `'english'`, while `"Kaffeemaschine"` matches unchanged through `'simple'`. `"P-88"` and `"D-17"` are found too, because the search is cut into the same two pieces, and they have to stand next to each other. But a search for `88` alone finds nothing: the piece in the index is `-88`.
+
+When a system serves serious multilingual search across dozens of languages — German compounds like `"Kaffeemaschine"` matching `"Maschine"`, or Japanese/Chinese text with no spaces between words — PostgreSQL's built-in Snowball dictionaries are no longer enough. Stop 6 covers that boundary honestly.
+
+### Step 4: typing mistakes with trigrams (`pg_trgm`)
+
+Inverted word indexes only match exact lexemes. If a merchant types `"cofee mashine"` (two typos), neither `'cofe'` nor `'mashin'` exists in `search_vec`. Full-text search returns zero rows.
+
+PostgreSQL ships a standard extension, **`pg_trgm`**, that breaks strings into overlapping three-character slices called **trigrams**:
+
+```text
+"coffee" -> {"  c", " co", "cof", "off", "ffe", "fee", "ee "}
+"cofee"  -> {"  c", " co", "cof", "ofe", "fee", "ee "}
+shared: 5 of 8 trigrams -> similarity = 0.625
+```
+
+Because a single missing or swapped letter only breaks two or three trigrams while leaving the rest intact, `public.word_similarity('cofee mashine', trgm_text)` still scores `0.53` against `"Coffee machine delivery dispute"`. With a GIN index using `public.gin_trgm_ops`, PostgreSQL looks up those shared trigrams directly in the index instead of scanning every row.
+
+Notice we run `pg_trgm` only as a **fallback** when full-text finds zero hits — never on every query — because trigram lookups are dramatically slower than word lookups, as our measurement proves right below.
+
+### Step 5: `SearchWords` in Go
+
+<CodeWalk title="internal/search/words.go" steps={[
+  { lines: "5-10", note: "Guard the boundary: a zero Caller or blank text returns an empty slice immediately without touching PostgreSQL." },
+  { lines: "13-15", note: "websearch_to_tsquery parses natural search syntax ('quotes', -exclude, OR) safely. Unmatched quotes or punctuation never throw a SQL syntax error." },
+  { lines: "16-22", note: "Read from live disputes scoped by caller, check the GIN index with @@, and rank summary matches (A) above evidence matches (C)." },
+  { lines: "26-29", note: "Fast path: if full-text found any rows, return at once — never pay the trigram cost on normal queries." },
+  { lines: "31-41", note: "Typo fallback inside a read-only transaction: SET LOCAL scopes the threshold to this call only, and the exact same caller and live predicates stay enforced." }
+]}>
+
+```go
+// internal/search/words.go
+// SearchWords finds live disputes matching text for caller, ranked by relevance.
+// It reads from tableFor(false) so archived disputes are hidden automatically.
+func (s *Store) SearchWords(ctx context.Context, caller Caller, text string, limit int) ([]Hit, error) {
+	text = strings.TrimSpace(text)
+	if !caller.valid() || text == "" {
+		return []Hit{}, nil
+	}
+	limit = clampLimit(limit)
+	live := tableFor(false)
+
+	rows, err := s.pool.Query(ctx, `
+		WITH q AS (
+			SELECT websearch_to_tsquery('english', $3) || websearch_to_tsquery('simple', $3) AS tsq
+		)
+		SELECT `+docColumns+`, ts_rank(search_vec, q.tsq)::float8 AS rank
+		FROM `+live+`, q
+		WHERE (merchant_id = $1 OR $2::boolean)
+		  AND q.tsq <> ''::tsquery
+		  AND search_vec @@ q.tsq
+		ORDER BY rank DESC, opened_at DESC, id COLLATE "C" DESC
+		LIMIT $4`, caller.MerchantID, caller.Staff, text, limit)
+	if err != nil {
+		return nil, err
+	}
+	hits, err := collectHits(rows, false)
+	if err != nil || len(hits) > 0 {
+		return hits, err
+	}
+
+	err = pgx.BeginTxFunc(ctx, s.pool, pgx.TxOptions{AccessMode: pgx.ReadOnly}, func(tx pgx.Tx) error {
+		if _, err := tx.Exec(ctx, `SELECT set_config('pg_trgm.word_similarity_threshold', $1, true)`, typoThreshold); err != nil {
+			return err
+		}
+		rows, err := tx.Query(ctx, `
+			SELECT `+docColumns+`, public.word_similarity($3, trgm_text)::float8 AS rank
+			FROM `+live+`
+			WHERE (merchant_id = $1 OR $2::boolean)
+			  AND $3 OPERATOR(public.<%) trgm_text
+			ORDER BY public.word_similarity($3, summary) DESC, rank DESC, opened_at DESC, id COLLATE "C" DESC
+			LIMIT $4`, caller.MerchantID, caller.Staff, text, limit)
+		if err != nil {
+			return err
+		}
+		hits, err = collectHits(rows, true)
+		return err
+	})
+	return hits, err
+}
+```
+
+</CodeWalk>
+
+Why **`websearch_to_tsquery`** instead of `to_tsquery`? `to_tsquery` expects strict boolean operators (`coffee & machine`). Hand it raw user input like `"coffee & (machine | !!"` and PostgreSQL rejects the query with a syntax error. `websearch_to_tsquery` accepts everyday search-box text, supports `"quoted phrases"` and `-exclusions`, and never fails on malformed punctuation.
+
+You build `SearchWords` in step `28-1-words-not-wildcards`.
+
+### Step 6: measured on 1,000,000 disputes
+
+Here is every search method on the same 1,000,000-row table (250,000 live, 750,000 archived), returning 20 hits each:
+
+<MeasuredChart
+  title="Word search on 1,000,000 disputes"
+  unit="ms per query (median of 7 runs)"
+  better="lower"
+  xLabel="Query path"
+  categories={["ILIKE (all 1M)", "ILIKE (250k live)", "GIN pg_trgm typo", "GIN FTS (staff)", "GIN FTS (M-4)"]}
+  series={[{ name: "median ms", values: [179.71, 75.38, 33.46, 0.38, 0.36] }]}
+  source="go run ./measure/searchbench on 1,000,000 rows (250,000 live, 750,000 archived, 500 merchants), Apple M1, 8 cores, macOS 26.3.1, go1.27.4, PostgreSQL 17.6, 2026-12-31, load 12.22. Medians of 7 runs. Ranges: 168.88–208.32 ms, 64.67–83.98 ms, 29.82–35.46 ms, 0.35–0.80 ms, 0.33–0.72 ms."
+  caption="GIN full-text runs in 0.38 ms — 473x faster than scanning 1M rows with ILIKE, and 88x faster than trigram fallback."
+/>
+
+Look at the two takeaways side by side:
+
+- **GIN full-text is 473× faster** than scanning 1,000,000 rows with `ILIKE` (`0.38 ms` vs `179.71 ms`), and **198× faster** than scanning the 250,000 live rows (`75.38 ms`).
+- **Trigram fallback costs `33.46 ms`** (about 88× slower than exact full-text), because trigrams match far more candidate rows before computing `word_similarity`. Calling it only when full-text finds zero hits keeps normal searches under a millisecond while still rescuing typos.
+
+<QuickCheck
+  question="Why does SearchWords run pg_trgm only when full-text search returns zero hits instead of running both on every request?"
+  options={[
+    "PostgreSQL cannot hold both a tsvector GIN index and a pg_trgm GIN index on the same table",
+    "pg_trgm does not work with WHERE merchant_id = $1",
+    "Full-text runs in under 1 ms (0.38 ms on 1M rows) while trigram matching costs ~33 ms; paying the trigram cost only on zero-hit typos keeps everyday searches fast",
+    "pg_trgm ignores archived_at IS NULL"
+  ]}
+  answer={2}
+  explain="Both GIN indexes coexist cleanly, and both take the merchant predicate. Trigrams produce far more candidate entries per query than whole words, so reserving them for the zero-hit fallback gives typo tolerance without slowing down normal searches."
+/>
+
+## Only Your Own
+
+*Stop 3 of 6. In the practice download, this is step 2.*
+
+### Step 1: rows are not the only place data leaks
+
+[Chapter 4](/track-disputes/repositories-transactions) taught the golden rule for multi-tenant data: name the merchant inside every SQL query, and return identical not-found results for missing and foreign IDs.
+
+Search screens add **three quieter leak channels** that teams forget even when the main dispute list is properly scoped:
+
+1. **Sidebar counts.** A developer writes `SELECT status, count(*) FROM search_disputes GROUP BY status` and puts a badge on each tab. Now Acme Coffee (`M-4`) sees `"won (14)"` when Acme has never won a dispute — revealing Harbour's outcomes. Even returning `"won": 0` when `won` only exists because another merchant has a row leaks information.
+2. **Autocomplete suggestions.** An autocomplete dropdown that runs `SELECT DISTINCT summary FROM search_disputes WHERE summary ILIKE 'Esp%'` suggests `"Espresso secret VIP client"` — Harbour's dispute summary — directly into Acme's search box. Worse, if the handler forgets to escape `%` and `_`, typing `%` dumps every merchant's summaries.
+3. **Timing differences.** Suppose a search handler runs an unscoped full-text query across all 1,000,000 rows, fetches 5,000 matching rows belonging to Harbour, and then drops them in a Go `for` loop (`if d.MerchantID == caller.MerchantID`). Even though Acme gets `[]` back, searching for a rare competitor brand name takes 45 ms while a nonexistent word takes 0.3 ms — and a `LIMIT 20` before the Go filter would silently hide Acme's own disputes behind Harbour's 20 newer ones!
+
+Watch the difference between filtering late (or forgetting the scope) and scoping every lookup in SQL:
+
+<IdorScopeAnim
+  title="Merchant isolation across search, counts and suggestions"
+  frames={[
+    {
+      note: "Acme Coffee (M-4) searches for 'coffee'. An unscoped query returns Harbour's (M-9) commercial coffee order right alongside Acme's.",
+      beat: "problem",
+      caller: "merchant: M-4 (Acme Coffee)",
+      query: "SELECT id, summary FROM search_disputes_live\nWHERE search_vec @@ websearch_to_tsquery('coffee');",
+      rows: [
+        { id: "D-17", tenant: "M-4", owner: "Acme Coffee", memo: "Coffee machine delivery", state: "returned" },
+        { id: "D-20", tenant: "M-9", owner: "Harbour", memo: "Commercial coffee order ($890)", state: "returned" }
+      ],
+      result: "leak"
+    },
+    {
+      note: "Even if the main list is scoped, an unscoped Suggest('Esp') or Counts() query leaks Harbour's summaries and status counts.",
+      beat: "problem",
+      caller: "merchant: M-4 (Acme Coffee)",
+      query: "SELECT summary FROM search_disputes_live\nWHERE summary ILIKE 'Esp%' GROUP BY summary;",
+      rows: [
+        { id: "D-1", tenant: "M-4", owner: "Acme Coffee", memo: "Espresso cup order", state: "returned" },
+        { id: "D-5", tenant: "M-9", owner: "Harbour", memo: "Espresso secret VIP client", state: "returned" }
+      ],
+      result: "leak"
+    },
+    {
+      note: "When every query — SearchWords, Counts, Suggest, Find, Get — puts (merchant_id = $1 OR $2::boolean) in SQL, Harbour's rows never leave the database.",
+      beat: "solution",
+      caller: "merchant: M-4 (Acme Coffee)",
+      query: "SELECT id, summary FROM search_disputes_live\nWHERE (merchant_id = 'M-4' OR false)\n  AND search_vec @@ ...;",
+      rows: [
+        { id: "D-17", tenant: "M-4", owner: "Acme Coffee", memo: "Coffee machine delivery", state: "own" },
+        { id: "D-20", tenant: "M-9", owner: "Harbour", memo: "Commercial coffee order ($890)", state: "foreign" }
+      ],
+      result: "scoped"
+    },
+    {
+      note: "If M-4 asks directly for Harbour's D-20 or tries to archive it, the predicate matches zero rows — identical to a dispute that does not exist.",
+      beat: "solution",
+      caller: "merchant: M-4 (Acme Coffee)",
+      query: "SELECT * FROM search_disputes_live\nWHERE id = 'D-20'\n  AND (merchant_id = 'M-4' OR false);",
+      rows: [
+        { id: "D-20", tenant: "M-9", owner: "Harbour", memo: "Commercial coffee order ($890)", state: "denied" }
+      ],
+      result: "denied"
+    }
+  ]}
+  caption="Tenant scope lives in SQL, never in a Go loop."
+/>
+
+### Step 2: scoping `Counts` and `Suggest`, and escaping `LIKE` wildcards
+
+Look at `internal/search/scope.go`:
+
+```go
+// internal/search/scope.go
+// Counts returns how many live disputes caller has in each status.
+func (s *Store) Counts(ctx context.Context, caller Caller) (map[string]int, error) {
+	out := map[string]int{}
+	if !caller.valid() {
+		return out, nil
+	}
+	rows, err := s.pool.Query(ctx, `
+		SELECT status, count(*)::int
+		FROM `+tableFor(false)+`
+		WHERE (merchant_id = $1 OR $2::boolean)
+		GROUP BY status`, caller.MerchantID, caller.Staff)
+	// ...
+	return out, rows.Err()
+}
+
+// Suggest returns distinct summaries starting with prefix from caller's live disputes.
+func (s *Store) Suggest(ctx context.Context, caller Caller, prefix string, limit int) ([]string, error) {
+	out := []string{}
+	prefix = strings.TrimSpace(prefix)
+	if !caller.valid() || prefix == "" {
+		return out, nil
+	}
+	rows, err := s.pool.Query(ctx, `
+		SELECT summary
+		FROM `+tableFor(false)+`
+		WHERE (merchant_id = $1 OR $2::boolean)
+		  AND summary <> ''
+		  AND summary ILIKE $3 ESCAPE '\'
+		GROUP BY summary
+		ORDER BY summary COLLATE "C"
+		LIMIT $4`, caller.MerchantID, caller.Staff, escapeLike(prefix)+"%", clampLimit(limit))
+	// ...
+	return out, rows.Err()
+}
+
+var likeEscaper = strings.NewReplacer(`\`, `\\`, `%`, `\%`, `_`, `\_`)
+
+func escapeLike(s string) string { return likeEscaper.Replace(s) }
+```
+
+Three small details protect you here:
+
+1. **Zero `Caller` sees nothing.** Both functions check `if !caller.valid()` before running SQL. If a middleware bug forgets to populate `Caller`, it returns an empty result instead of accidentally treating `MerchantID == ""` as "all merchants".
+2. **`escapeLike(prefix) + "%"` with `ESCAPE '\'`.** Parameterized queries (`$3`) stop SQL injection, not `LIKE` wildcard injection. Without escaping `%`, `_`, and `\`, a caller passing `"%"` turns a prefix lookup into a full wildcard scan.
+3. **Merchant-first indexes limit timing exposure.** For browsing and counting, `(merchant_id, status)` and `(merchant_id, opened_at DESC, id COLLATE "C" DESC)` touch only that merchant's own index slice. When timing isolation matters even on full-text queries (for instance, against an attacker probing whether a rival has disputes for a sensitive brand), a **PostgreSQL Row-Level Security (RLS)** policy or a combined `btree_gin` index on `(merchant_id, search_vec)` restricts the index scan itself to the caller's tenant.
+
+You build `Counts` and `Suggest` in step `28-2-only-your-own`.
+
+<QuickCheck
+  question="A developer filters search results in Go: PostgreSQL returns LIMIT 20 rows matching 'coffee', and Go drops any row whose MerchantID != caller.MerchantID. Name two bugs in this approach."
+  options={[
+    "PostgreSQL cannot run LIMIT 20 with ORDER BY, and Go slices cannot filter structs",
+    "The caller can miss their own matching disputes (pushed past row 20 by other merchants), and response time or empty pages leak that other merchants hold matching disputes",
+    "It breaks JSON encoding and disables the GIN index",
+    "There is no bug as long as the foreign rows are not returned in HTTP"
+  ]}
+  answer={1}
+  explain="Filtering after LIMIT 20 silently truncates or empties a merchant's own results whenever another merchant has 20 newer matches, and scanning another tenant's rows leaks timing and wastes work."
+/>
+
+## Filters, Sorting and Pages
+
+*Stop 4 of 6. In the practice download, this is step 3.*
+
+### Step 1: why `ORDER BY` cannot be a `$1` parameter
+
+Merchants and staff want to combine filters — words, status, date window, amount range — and pick how to sort: newest first, oldest first, largest amount first, smallest amount first.
+
+You can pass filter **values** as SQL parameters (`WHERE status = $3 AND amount_minor >= $4`). PostgreSQL's wire protocol never lets a parameter carry a **column name** or **`ASC`/`DESC` direction**. Write `ORDER BY $5` and PostgreSQL sorts every row by the literal string `"opened_desc"` — doing nothing at all!
+
+Because `$5` does not work, beginners reach for `fmt.Sprintf`:
+
+```go title="never do this" noverify
+// DANGEROUS: caller controls the SQL text of ORDER BY!
+sql := fmt.Sprintf("SELECT ... FROM search_disputes WHERE ... ORDER BY %s LIMIT 20", r.URL.Query().Get("sort"))
+```
+
+Look what happens when an attacker sends:
+
+```text
+GET /disputes?sort=opened_at;DELETE+FROM+search_disputes;--
+```
+
+`pgx` refuses that one, because its normal protocol allows only one statement in a query. So the attacker leaves out the semicolon and sends an expression that fits into the one statement:
+
+```text
+GET /disputes?sort=(CASE+WHEN+(SELECT+count(*)+FROM+search_disputes+WHERE+merchant_id='M-9')>0+THEN+opened_at+ELSE+archived_at+END)
+```
+
+That single `ORDER BY` expression runs a subquery against another merchant's rows and uses the resulting row order as a 1-bit oracle to extract secrets one character at a time!
+
+The cure is short and airtight: **an allowlist `switch` in Go.** No caller byte ever enters the SQL string. Every allowed `Sort` constant maps to a hardcoded SQL fragment, and anything else returns `ErrBadSort` before touching the database:
+
+```go
+// internal/search/query.go
+// allowSort maps a caller's Sort to hardcoded SQL fragments. No caller string
+// ever enters the query text.
+func allowSort(s Sort) (Sort, sortSpec, error) {
+	if s == "" {
+		s = SortNewest
+	}
+	switch s {
+	case SortNewest:
+		return s, sortSpec{orderBy: `opened_at DESC, id COLLATE "C" DESC`, byDate: true, op: "<"}, nil
+	case SortOldest:
+		return s, sortSpec{orderBy: `opened_at ASC, id COLLATE "C" ASC`, byDate: true, op: ">"}, nil
+	case SortAmountDesc:
+		return s, sortSpec{orderBy: `amount_minor DESC, id COLLATE "C" DESC`, byDate: false, op: "<"}, nil
+	case SortAmountAsc:
+		return s, sortSpec{orderBy: `amount_minor ASC, id COLLATE "C" ASC`, byDate: false, op: ">"}, nil
+	default:
+		return "", sortSpec{}, fmt.Errorf("%w: %q", ErrBadSort, s)
+	}
+}
+```
+
+### Step 2: why `OFFSET` breaks under live writes and deep pages
+
+[Chapter 13](/track-disputes/cqrs) introduced keyset cursors for the open worklist. On a full search screen with 250,000 live disputes, `OFFSET` breaks in **two** separate ways:
+
+1. **Speed collapses on deep pages.** `LIMIT 20 OFFSET 99980` does not jump to row 99,980. PostgreSQL has to walk and discard all 99,980 earlier rows in order before returning 20.
+2. **Pages shift under your feet.** While Ana reads page 1, three new disputes open at the top — or three disputes get archived. `OFFSET` counts rows from the top *again*, so it either shows rows Ana already saw (on inserts) or skips rows completely (on archives)!
+
+Watch both happen side by side:
+
+<RuntimeStage
+  title="OFFSET repeats a row; a cursor moves on"
+  kicker="live insert between page 1 and page 2"
+  width={500}
+  height={300}
+  zones={[
+    { id: "live", label: "Live disputes (newest first)", sub: "D-20, D-19, D-18, D-17", x: 10, y: 10, w: 235, h: 135, kind: "queue" },
+    { id: "p1", label: "Page 1 seen", sub: "2 rows", x: 255, y: 10, w: 235, h: 135, kind: "exit" },
+    { id: "p2", label: "Page 2 returned", sub: "next 2 rows", x: 10, y: 155, w: 235, h: 135, kind: "cpu" },
+    { id: "res", label: "Result for Ana", sub: "OFFSET vs cursor", x: 255, y: 155, w: 235, h: 135, kind: "wait" }
+  ]}
+  actors={[
+    { id: "d20", label: "D-20", kind: "value" },
+    { id: "d19", label: "D-19", kind: "value" },
+    { id: "d18", label: "D-18", kind: "value" },
+    { id: "d21", label: "D-21 (new!)", kind: "value" },
+    { id: "dup", label: "D-19 AGAIN!", kind: "value" },
+    { id: "ok", label: "D-18, D-17", kind: "value" }
+  ]}
+  events={[
+    { at: 0, id: "d20", to: "p1", hot: ["p1"], note: "Ana loads page 1 (2 per page). She sees D-20 and D-19. D-18 waits below." },
+    { at: 0, id: "d19", to: "p1" },
+    { at: 0, id: "d18", to: "live" },
+    { at: 0, id: "d21", to: "" },
+    { at: 0, id: "dup", to: "" },
+    { at: 0, id: "ok", to: "" },
+    { at: 2.5, id: "d21", to: "live", hot: ["live"], beat: "problem", note: "Before Ana clicks Next, a brand-new dispute D-21 opens at the top of the list." },
+    { at: 5.0, id: "dup", to: "p2", hot: ["p2"], beat: "problem", note: "First try: OFFSET 2 skips D-21 and D-20, then returns D-19 a SECOND time! (If a row was archived above, OFFSET skips D-18 instead.)" },
+    { at: 7.5, id: "dup", to: "res", hot: ["res"], beat: "problem", note: "Ana sees D-19 twice. On an export job, that double-counts or misses disputes silently." },
+    { at: 10.0, id: "dup", to: "", hot: ["p2"], note: "Now try a keyset cursor: page 1 ended at (opened_at, id) = D-19. Page 2 asks WHERE (opened_at, id) < D-19." },
+    { at: 10.0, id: "ok", to: "p2" },
+    { at: 12.4, id: "ok", to: "res", hot: ["res"], beat: "solution", note: "D-21 sits above D-19 so the index skips straight past it and lands on D-18 and D-17. Zero duplicates, zero skipped rows." }
+  ]}
+  caption="OFFSET counts from the top of a moving list. A keyset cursor anchors to the last row you actually saw."
+/>
+
+### Step 3: measured on 250,000 live disputes (inside 1,000,000 rows)
+
+We benchmarked both ways of paging on our 1,000,000-row table (250,000 live disputes, 20 rows per page, 7 runs) AND walked 10 pages while inserting 3 disputes per page at the top (and separately archiving 3 disputes per page above):
+
+<MeasuredChart
+  title="Page 1 vs Page 5,000 on 250,000 live disputes"
+  unit="ms per page (median of 7 runs)"
+  better="lower"
+  xLabel="Paging method and depth"
+  categories={["Page 1 OFFSET", "Page 1 cursor", "Page 5,000 OFFSET", "Page 5,000 cursor"]}
+  series={[{ name: "median ms", values: [0.11, 0.15, 15.77, 0.21] }]}
+  source="go run ./measure/searchbench on 1,000,000 rows (250,000 live, 20/page), Apple M1, go1.27.4, PostgreSQL 17.6, 2026-12-31, load 12.22. Ranges: 0.10–0.14 ms, 0.13–0.19 ms, 14.99–22.11 ms, 0.14–0.30 ms."
+  caption="Page 5,000 takes 15.77 ms with OFFSET and 0.21 ms with a keyset cursor — 75x faster, and flat at any depth."
+/>
+
+And here is the drift test across 10 pages (20 rows/page, 3 changes between each page, `out/ch28/search.txt`):
+
+| Live change while paging (3/page) | `OFFSET` | Keyset cursor (`Find`) |
+|---|---|---|
+| New disputes inserted at top | **27 duplicates** | **0 duplicates** |
+| Disputes archived above | **24 rows skipped** | **0 rows skipped** |
+
+### Step 4: building `Find` safely in Go
+
+<CodeWalk title="internal/search/query.go" steps={[
+  { lines: "3-20", note: "Validate Sort via allowSort, validate date/amount ranges, and validate the cursor against sortKey before touching Postgres." },
+  { lines: "21-23", note: "Zero Caller sees nothing — returns an empty Page without running SQL." },
+  { lines: "31-50", note: "Every optional filter appends a parameterized predicate ($3, $4, ...). Merchant isolation is always $1/$2." },
+  { lines: "51-59", note: "Keyset cursor uses a row-value comparison matching the exact ORDER BY columns and COLLATE \"C\" tie-breaker." },
+  { lines: "61-66", note: "Read limit + 1 rows from tableFor(q.IncludeArchived): if row limit+1 exists, trim to limit and encode NextCursor without a separate COUNT(*)." }
+]}>
+
+```go
+// internal/search/query.go
+func (s *Store) Find(ctx context.Context, caller Caller, q Query) (Page, error) {
+	sortKey, spec, err := allowSort(q.Sort)
+	if err != nil {
+		return Page{}, err
+	}
+	if !q.From.IsZero() && !q.To.IsZero() && q.From.After(q.To) {
+		return Page{}, fmt.Errorf("%w: from is after to", ErrBadRange)
+	}
+	if q.MinAmount < 0 || q.MaxAmount < 0 || (q.MaxAmount > 0 && q.MinAmount > q.MaxAmount) {
+		return Page{}, fmt.Errorf("%w: invalid amount bounds", ErrBadRange)
+	}
+	var cur Cursor
+	hasCur := q.Cursor != ""
+	if hasCur {
+		cur, err = DecodeCursor(q.Cursor, sortKey)
+		if err != nil {
+			return Page{}, err
+		}
+	}
+	if !caller.valid() {
+		return Page{Items: []Document{}}, nil
+	}
+
+	args := []any{caller.MerchantID, caller.Staff}
+	addArg := func(v any) string {
+		args = append(args, v)
+		return fmt.Sprintf("$%d", len(args))
+	}
+
+	where := []string{`(merchant_id = $1 OR $2::boolean)`}
+	if status := strings.TrimSpace(q.Status); status != "" {
+		where = append(where, `status = `+addArg(status))
+	}
+	if !q.From.IsZero() {
+		where = append(where, `opened_at >= `+addArg(whole(q.From)))
+	}
+	if !q.To.IsZero() {
+		where = append(where, `opened_at < `+addArg(whole(q.To)))
+	}
+	if q.MinAmount > 0 {
+		where = append(where, `amount_minor >= `+addArg(q.MinAmount))
+	}
+	if q.MaxAmount > 0 {
+		where = append(where, `amount_minor <= `+addArg(q.MaxAmount))
+	}
+	if text := strings.TrimSpace(q.Text); text != "" {
+		p := addArg(text)
+		where = append(where, `search_vec @@ (websearch_to_tsquery('english', `+p+`) || websearch_to_tsquery('simple', `+p+`))`)
+	}
+	if hasCur {
+		if spec.byDate {
+			p1, p2 := addArg(cur.OpenedAt), addArg(cur.ID)
+			where = append(where, fmt.Sprintf(`(opened_at, id COLLATE "C") %s (%s, %s)`, spec.op, p1, p2))
+		} else {
+			p1, p2 := addArg(cur.Amount), addArg(cur.ID)
+			where = append(where, fmt.Sprintf(`(amount_minor, id COLLATE "C") %s (%s, %s)`, spec.op, p1, p2))
+		}
+	}
+
+	limit := clampLimit(q.Limit)
+	limArg := addArg(limit + 1)
+
+	sql := `SELECT ` + docColumns + ` FROM ` + tableFor(q.IncludeArchived) + ` WHERE ` +
+		strings.Join(where, " AND ") +
+		` ORDER BY ` + spec.orderBy + ` LIMIT ` + limArg
+	// ...
+}
+```
+
+</CodeWalk>
+
+Notice why **`id COLLATE "C"`** sits in both `ORDER BY` and the cursor predicate, and why **`DecodeCursor` rejects a cursor from a different sort**:
+
+- Equal `amount_minor` values (say, fifty $42.50 disputes) need a deterministic tie-breaker (`id`). Using `COLLATE "C"` guarantees the index order matches byte order across every Linux and macOS host.
+- If a caller pages with `amount_desc`, then switches to `opened_desc` while keeping the old `cursor` query param in the URL, `DecodeCursor` returns `ErrBadCursor` cleanly instead of silently producing wrong pages.
+
+**When `OFFSET` is still acceptable:** a tiny admin table of 150 rows where someone genuinely wants to click "Page 4 of 8" and nobody exports it under concurrent writes. For anything that grows without bound — disputes, statements, audit logs — use keyset cursors.
+
+You build `Find`, `EncodeCursor`, and `DecodeCursor` in step `28-3-filters-sort-pages`.
+
+<QuickCheck
+  question="A caller passes sort='amount_desc' on page 1, gets NextCursor, and then calls Find with sort='opened_desc' and that same NextCursor. What should Find do?"
+  options={[
+    "Ignore the cursor and return page 1",
+    "Reuse the cursor's ID with opened_at = zero time",
+    "Return ErrBadCursor, because a cursor is only valid for the exact Sort order that created it",
+    "Switch the sort order back to amount_desc silently"
+  ]}
+  answer={2}
+  explain="A keyset cursor holds the last row's sort-key value for one specific ordering. Mixing sorts would compare the wrong column or wrong direction; rejecting it explicitly lets the UI reset to page 1 cleanly."
+/>
+
+## Archive, Don't Delete
+
+*Stop 5 of 6. In the practice download, this is step 4.*
+
+### Step 1: why Meridian archives instead of running `DELETE`
+
+Disputes touch money, ledger entries, and monthly statements ([chapter 26](/track-disputes/issued-documents)). If Ben ran `DELETE FROM disputes WHERE id = 'D-17'` six months after a dispute closed:
+
+- An auditor checking last March's statement finds a ledger entry pointing to a dispute that no longer exists.
+- A cardholder's bank can occasionally ask about an old case months later, or a staff member can archive the wrong dispute by mistake and need to undo it.
+
+So instead of deleting rows, we record a fact: **`archived_at timestamptz`**. `NULL` means live; a timestamp means archived since that moment.
+
+<Define term="Soft archive">
+Hiding a record from everyday queries by setting a timestamp such as `archived_at` instead of running `DELETE`. The row stays on disk for audits, references and undo, while active screens skip it.
+</Define>
+
+### Step 2: the hidden tax of soft archiving
+
+Soft archiving looks effortless on day one — add one nullable column! — and creates a bug that bites teams for years:
+
+**Every single query in the codebase now has to remember `AND archived_at IS NULL`.**
+
+Forget it in `SearchWords`, and archived disputes clutter the search box. Forget it in `Counts`, and Acme's badge says `42 needs_evidence` when 40 were archived last year. Forget it in `Suggest`, and deleted draft titles haunt autocomplete. Forget it in a partial index, and your index bloats to four times its size holding 750,000 dead rows nobody browses.
+
+Here is how you make forgetting it hard in PostgreSQL and Go:
+
+1. **A live view in PostgreSQL.** Create a view that bakes the predicate into the relation itself (`internal/search/migrations/0002_live_view.sql`):
+
+```sql
+-- internal/search/migrations/0002_live_view.sql
+-- Live view: every query that should hide archived disputes reads this view instead
+-- of the base table. PostgreSQL merges archived_at IS NULL into the query plan and
+-- keeps using the partial indexes.
+CREATE VIEW search_disputes_live AS
+SELECT *
+FROM search_disputes
+WHERE archived_at IS NULL;
+```
+
+   One thing to remember: PostgreSQL turns that `*` into a fixed list of columns when it creates the view. A column that you add to the table later isn't in the view until a migration creates the view again.
+
+2. **One Go gatekeeper (`tableFor`).** Every read path asks `tableFor(includeArchived)` which relation to query (`internal/search/archive.go`). Live queries pass `false` and automatically hit `search_disputes_live`. Only an explicit opt-in (`IncludeArchived: true`) reads the base table `search_disputes`:
+
+```go
+// internal/search/archive.go
+// tableFor picks the live view by default and the full base table only when the caller
+// explicitly asks for archived disputes.
+func tableFor(includeArchived bool) string {
+	if includeArchived {
+		return "search_disputes"
+	}
+	return "search_disputes_live"
+}
+
+// Archive marks a dispute as archived at the given time without deleting its row.
+// Calling Archive twice keeps the original timestamp. Missing and foreign IDs both return ErrNotFound.
+func (s *Store) Archive(ctx context.Context, caller Caller, id string, at time.Time) error {
+	if !caller.valid() || id == "" {
+		return ErrNotFound
+	}
+	tag, err := s.pool.Exec(ctx, `
+		UPDATE search_disputes
+		SET archived_at = coalesce(archived_at, $4)
+		WHERE id = $1 AND (merchant_id = $2 OR $3::boolean)`,
+		id, caller.MerchantID, caller.Staff, whole(at))
+	if err != nil {
+		return err
+	}
+	if tag.RowsAffected() == 0 {
+		return ErrNotFound
+	}
+	return nil
+}
+```
+
+3. **Partial indexes `WHERE archived_at IS NULL`.** Remember our disk-size measurement on 1,000,000 rows (`out/ch28/search.txt`): the base table is **558 MB**, while `search_disputes_all_live_opened_idx` is only **9.7 MB** (`9,912 kB`) because it indexes only the 250,000 live rows! Because PostgreSQL expands the view `search_disputes_live` during planning, every query against `search_disputes_live` automatically matches the partial `WHERE archived_at IS NULL` indexes with zero view overhead.
+4. **Idempotent `coalesce(archived_at, $4)`.** Archiving D-17 twice keeps the original archive timestamp instead of rewriting history.
+
+### Step 3: when soft archiving is NOT enough
+
+Soft archiving keeps personal data on disk. If a customer exercises a legal right to erasure (such as GDPR's right to be forgotten), hiding a row behind `archived_at` does **not** erase their name or home address from `evidence` or `search_vec`.
+
+That is why [chapter 21](/track-disputes/event-archive) encrypts a cardholder's text with a key for each dispute, and throws the key away to erase it. It's also why real production search tables either scrub `evidence` and `summary` on erasure (`UPDATE search_disputes SET summary = '[erased]', evidence = ''`) or avoid indexing personal addresses in the first place.
+
+You build `tableFor`, `Archive`, `Restore`, and `Get` in step `28-4-archive-not-delete`.
+
+<Narrator>
+I put a curtain over my old paperwork and called it "archived". It worked brilliantly until my accountant asked for the total and I accidentally counted everything behind the curtain too. Now the curtain has a door labeled `search_disputes_live`, and you have to show a badge to walk behind it.
+</Narrator>
+
+<QuickCheck
+  question="Does querying the view search_disputes_live (WHERE archived_at IS NULL) prevent PostgreSQL from using the partial index ON search_disputes (opened_at DESC, id COLLATE 'C' DESC) WHERE archived_at IS NULL?"
+  options={[
+    "Yes — views always force a sequential scan in PostgreSQL",
+    "No — PostgreSQL rewrites a plain view into the underlying query during planning, sees archived_at IS NULL, and uses the partial index directly",
+    "Only if the view is MATERIALIZED",
+    "Yes, unless you also repeat AND archived_at IS NULL in the outer query"
+  ]}
+  answer={1}
+  explain="A standard PostgreSQL view is a stored query rewrite rule, not a materialized copy. The planner merges its WHERE archived_at IS NULL clause into the query and matches partial indexes identically."
+/>
+
+## When PostgreSQL Is Enough
+
+*Stop 6 of 6.*
+
+### Step 1: what GIN really costs you
+
+Our 1,000,000-row benchmark showed the upside (`0.38 ms` full-text search). Now look honestly at the bill from the exact same run (`out/ch28/search.txt`):
+
+| Component (1,000,000 rows, 250,000 live) | Size on disk | Bulk build time |
+|---|---|---|
+| `search_disputes` table (with `search_vec` + `trgm_text`) | **558 MB** | 18.44 s (insert) |
+| `search_disputes_fts_idx` (GIN `tsvector`) | **198 MB** | 16.86 s |
+| `search_disputes_trgm_idx` (GIN `pg_trgm`) | **105 MB** | 12.63 s |
+| `search_disputes_live_opened_idx` (partial B-tree) | **12 MB** | 1.72 s (all 5 B-trees) |
+| `search_disputes_all_live_opened_idx` (partial B-tree) | **9.7 MB** | (included above) |
+
+Notice what those two GIN indexes cost:
+
+- **303 MB of extra index storage** (more than half the size of the 558 MB table itself), plus the stored `search_vec` and `trgm_text` columns inside the table.
+- **29.5 seconds to build** (17× slower than building all five B-tree indexes combined).
+- **Write amplification.** Updating one word in a dispute touches dozens of word-posting lists in `search_disputes_fts_idx` and dozens of trigram lists in `search_disputes_trgm_idx`. PostgreSQL's GIN `fastupdate` setting buffers new entries in a pending list and flushes them in batches — which keeps normal writes fast, but causes periodic latency spikes when a flush or `VACUUM` runs on a write-heavy table.
+
+For Meridian — thousands of disputes a day, a few million rows over several years — **PostgreSQL handles this easily on a single modest server**, with zero extra infrastructure to deploy, back up, monitor, or keep in sync.
+
+<UnderTheHood title="Why GIN uses a pending list, and when it stalls a write">
+
+Unlike a B-tree (where inserting one row updates one leaf page), inserting one dispute into a GIN index can touch fifty different word lists and eighty trigram lists scattered across the index file.
+
+To keep single-row inserts fast, PostgreSQL's GIN index enables `fastupdate = on` by default. New entries are appended to an unsorted **pending list** instead of updating every word's posting tree immediately. Every search scans both the main GIN tree and that small pending list.
+
+When the pending list reaches `gin_pending_list_limit` (4 MB by default), **the unlucky write that crosses the threshold moves the entire pending list into the main tree**, causing a sudden latency spike. On write-heavy tables, teams either run `VACUUM` frequently (which flushes pending entries in the background) or set `fastupdate = off` so every write pays a steady, predictable cost instead of periodic spikes.
+
+</UnderTheHood>
+
+### Step 2: five concrete signs you have outgrown PostgreSQL search
+
+Do not add Elasticsearch, OpenSearch, or Meilisearch because a blog post told you to. Move to a dedicated search engine only when you actually hit one of these measurable walls:
+
+1. **Ranking over huge hit sets.** When a broad term like `"delivery"` matches 200,000 rows, PostgreSQL has to fetch every matching heap row to compute `ts_rank` before taking `LIMIT 20`. Dedicated search engines store BM25 term frequencies inside the inverted index itself and skip low-scoring documents using block-max algorithms without touching the stored document.
+2. **Real multilingual linguistics.** Compound splitting in German (`"Kaffeemaschine"` matching `"Maschine"`), morphological analyzers for Arabic/Turkish/Japanese/Chinese (where words are not separated by spaces), and per-language synonym dictionaries.
+3. **Faceted counts across arbitrary word queries.** Showing live sidebar counts (*"Coffee machine: 14 open, 82 won, 19 EUR, 77 USD"*) recalculated for every free-text search across tens of millions of rows.
+4. **High-volume typo tolerance and "did you mean" highlighting.** Our `pg_trgm` fallback took `33.46 ms` on 1,000,000 short rows; at 50 million long documents, trigram scans saturate PostgreSQL CPU.
+5. **Write load competing with transactions.** Heavy GIN updates and vacuum cycles on the same PostgreSQL primary that commits payment or ledger transactions.
+
+### Step 3: what a search server costs in return
+
+A dedicated search server solves those five problems — and hands you **four brand-new operational jobs** on day one:
+
+```text
+PostgreSQL only                 PostgreSQL + Search server
+----------------                --------------------------
+1 database                      2 stateful clusters
+0 sync lag                      Outbox + indexer worker + lag
+1 backup / restore              2 backups + full reindex tool
+1 schema migration              SQL migration + index mapping
+```
+
+- **A second source of truth.** Every write to Postgres must reach the search cluster through an outbox ([chapter 17](/track-disputes/outbox-inbox)) or change-data-capture worker, so search results are always slightly behind live writes.
+- **Rebuilding from scratch.** Whenever you add a searchable field or change an analyzer, you build a new index beside the old one, backfill millions of documents, and flip an alias — the exact read-model rebuild work of chapter 20, now across a second cluster.
+- **Double the tenant-isolation surface.** Every search query, count aggregation, and autocomplete call in the search cluster must enforce `merchant_id` filters as strictly as SQL does, and tests must verify it there too.
+- **Operational weight.** Another cluster to patch, size for heap/RAM, monitor at 3 AM, and restore after a failure.
+
+Notice the design payoff of keeping `internal/search` behind its own package boundary (`Store.Upsert`, `SearchWords`, `Counts`, `Suggest`, `Find`, `Archive`, `Restore`): **Meridian starts on PostgreSQL today with zero extra servers, and if volume ever crosses those five signs years from now, the rest of the system never has to change its interface to swap the backing engine.**
+
+<QuickCheck
+  question="Meridian has 1.2 million disputes, mostly in English, and staff search 30 times a minute. GIN full-text answers in 0.4 ms. A contractor proposes deploying a 3-node Elasticsearch cluster 'for best practices'. What is the right answer?"
+  options={[
+    "Deploy it immediately because PostgreSQL cannot index over 1 million rows",
+    "Stay on PostgreSQL: GIN answers in sub-millisecond time today, and adding a search cluster introduces sync lag, reindexing pipelines, and a second stateful cluster to operate without solving an active problem",
+    "Drop the GIN index and use ILIKE until Elasticsearch is ready",
+    "Move the ledger and disputes tables into Elasticsearch too"
+  ]}
+  answer={1}
+  explain="Reach for a dedicated search server when you measure one of the real walls (BM25 ranking over huge hit sets, rich CJK/compound analyzers, faceted search at scale, or write contention), not ahead of need."
+/>
+
+## Exercises
+
+Solve them on paper before you open the solution.
+
+<Exercise n={1} title="Which dictionary?" level="easy">
+
+A European merchant uploads four disputes:
+1. `"Espresso machines arrived cracked"` — Ana searches `"espresso machine"`.
+2. `"Rechnung Nr. 4419 — Kaffeemaschine"` — Merchant searches `"Kaffeemaschine"`.
+3. `"Payment P-88 charged twice"` — Ben searches `"P-88"`.
+4. `"Order from IT department"` — Merchant searches `"IT"`.
+
+For each case, say whether `to_tsvector('english', ...)` alone finds it, whether `to_tsvector('simple', ...)` alone finds it, and what our combined `'english' || 'simple'` vector does.
+
+<Solution>
+
+1. **`'english'` alone:** finds it (`"machines"` and `"machine"` both stem to `'machin'`). **`'simple'` alone:** misses it (`'machines' != 'machine'`). **Combined:** finds it via `'english'`.
+2. **`'english'` alone:** stems `"Kaffeemaschine"` to `'kaffeemaschin'`, which happens to match the same query word, *unless* the merchant searches a plural or another form; worse, English stop-word rules can drop short foreign words (like German `"in"` and `"an"`). **`'simple'` alone:** finds exact `"kaffeemaschine"`. **Combined:** finds it reliably.
+3. **Both find it, in the same way.** PostgreSQL cuts `P-88` into `'p'` and `'-88'`, whichever configuration you take, and it cuts the search the same way. **Combined:** finds it too. What none of them finds is `88` alone.
+4. **`'english'` alone:** **misses it!** `"it"` is an English stop word, so `to_tsvector('english', 'IT')` is completely empty! **`'simple'` alone:** keeps `'it'`, so it finds it. **Combined:** finds it via `'simple'`.
+
+</Solution>
+
+</Exercise>
+
+<Exercise n={2} title="Spot the two leaks" level="medium">
+
+Review this HTTP handler for `GET /search/suggest?q=...` written by a new teammate:
+
+```go noverify
+func handleSuggest(w http.ResponseWriter, r *http.Request, caller search.Caller, pool *pgxpool.Pool) {
+	q := r.URL.Query().Get("q")
+	rows, err := pool.Query(r.Context(), `
+		SELECT DISTINCT summary
+		FROM search_disputes
+		WHERE summary ILIKE $1 || '%'
+		ORDER BY summary
+		LIMIT 10`, q)
+	// ... returns JSON list of summaries
+}
+```
+
+Find **three** distinct bugs (two security/isolation leaks and one visibility bug) and write the fixed SQL query.
+
+<Solution>
+
+1. **Cross-merchant leak:** There is no `(merchant_id = $1 OR $2::boolean)` predicate, so Acme sees Harbour's dispute summaries in autocomplete. (And an empty `Caller` is not rejected.)
+2. **`LIKE` wildcard injection:** `q` is not escaped for `%`, `_`, and `\`. Calling `?q=%` matches every summary in the table.
+3. **Archived data leak:** It reads the base table `search_disputes` without filtering `archived_at IS NULL` (instead of reading `search_disputes_live`).
+
+Fixed SQL (after rejecting `!caller.valid()` and blank `q`, and passing `escapeLike(q) + "%"` as `$3`):
+
+```sql
+SELECT summary
+FROM search_disputes_live
+WHERE (merchant_id = $1 OR $2::boolean)
+  AND summary <> ''
+  AND summary ILIKE $3 ESCAPE '\'
+GROUP BY summary
+ORDER BY summary COLLATE "C"
+LIMIT 10;
+```
+
+</Solution>
+
+</Exercise>
+
+<Exercise n={3} title="Break the sort parameter" level="medium">
+
+A teammate argues: *"We already checked that `sort` doesn't contain a semicolon `;` or `--`, so `fmt.Sprintf("... ORDER BY %s", sort)` is safe against SQL injection."*
+
+1. Construct a valid `sort` string with **no semicolon and no `--`** that still breaks the system or leaks another merchant's data.
+2. Explain why a blocklist ("forbid bad characters") always loses to an allowlist (`switch` over fixed `Sort` constants).
+
+<Solution>
+
+1. Any valid PostgreSQL expression works inside `ORDER BY` without a semicolon or comment. For example:
+   - **Boolean data-leak oracle:** `(CASE WHEN (SELECT count(*) FROM search_disputes WHERE merchant_id='M-9' AND summary ILIKE '%VIP%') > 0 THEN amount_minor ELSE -amount_minor END)` — if the caller's own rows flip order, they learn Harbour has a VIP dispute!
+   - **Denial of service:** `(SELECT pg_sleep(10))` — stalls a database connection for 10 seconds per request.
+2. SQL grammar is huge (subqueries, `CASE`, functions, casts, Unicode whitespace, comments `/* */`). A blocklist has to anticipate every legal expression PostgreSQL accepts today and in future releases. An allowlist `switch` accepts only four known constants (`opened_desc`, `opened_asc`, `amount_desc`, `amount_asc`) and never places caller text into SQL.
+
+</Solution>
+
+</Exercise>
+
+<Exercise n={4} title="Equal amounts on a page boundary" level="hard">
+
+Suppose Acme Coffee has 5 disputes of exactly `$42.50` (`amount_minor = 4250`): `D-01`, `D-02`, `D-03`, `D-04`, `D-05`. Page size is `2`, sorted by `amount_desc`.
+
+1. What happens if your cursor predicate only says `WHERE amount_minor < $1` (forgetting the `id` tie-breaker)?
+2. What happens if you try to fix it with `WHERE amount_minor <= $1 AND id <> $2`?
+3. Show the exact tuple predicate that handles all 5 rows across 3 pages without skipping or repeating any row.
+
+<Solution>
+
+1. **Drops 3 rows!** Page 1 returns `D-05` and `D-04` (`amount = 4250`). Page 2 asks `WHERE amount_minor < 4250` — which skips `D-03`, `D-02`, and `D-01` completely!
+2. **Loops or repeats!** Page 2 asks `amount_minor <= 4250 AND id <> 'D-04'`, which still matches `D-05` from page 1!
+3. **Composite row-value comparison with deterministic collation:**
+   ```sql
+   WHERE (amount_minor, id COLLATE "C") < ($1, $2)
+   ORDER BY amount_minor DESC, id COLLATE "C" DESC
+   ```
+   In PostgreSQL, `(a, b) < (x, y)` means `a < x OR (a = x AND b < y)` AND uses the composite B-tree index `(merchant_id, amount_minor DESC, id COLLATE "C" DESC)` directly. Page 1 returns `[D-05, D-04]`; page 2 resumes strictly below `(4250, 'D-04')` -> `[D-03, D-02]`; page 3 returns `[D-01]`.
+
+</Solution>
+
+</Exercise>
+
+<Exercise n={5} title="A hospital clinic's case finder" level="hard">
+
+A multi-clinic dental group (completely separate from Meridian) stores 800,000 patient visit notes across 40 independent clinics in PostgreSQL. Receptionists search notes by keywords (like `"root canal"` or `"crown"`), filter by clinic and date, paginate results, and soft-archive old notes instead of deleting them.
+
+Design the search layer in your own words, answering four questions:
+1. How should the table and indexes be shaped so a receptionist's keyword search stays fast AND typos like `"root cannal"` still work without slowing down exact searches?
+2. How do you guarantee Clinic A never learns whether a patient visited Clinic B — through search results, autocomplete, counts, or error messages?
+3. A receptionist exports 2,000 notes sorted by `visit_date DESC` while new visits are being checked in. Why does `OFFSET` corrupt the export, and what cursor tuple fixes it?
+4. When a patient invokes a legal right to erase their records, why is setting `archived_at = now()` insufficient, and what must happen to the search index row?
+
+<Solution>
+
+1. Add a stored generated `tsvector` column combining weighted fields (visit title/procedure as weight `A`, exact patient/invoice code via `'simple'` as `B`, free-text notes as `C`) backed by a GIN index, plus a `pg_trgm` GIN index used only as a fallback when full-text returns zero rows. Keep partial B-tree indexes `WHERE archived_at IS NULL` on `(clinic_id, visit_date DESC, id COLLATE "C" DESC)` for live browsing.
+2. Put `clinic_id = $1` (never a Go post-filter) inside every query — full-text search, trigram fallback, status counts, autocomplete (with escaped `LIKE` wildcards), archive, and get. Return the exact same not-found response for missing and foreign IDs, and reject an empty `clinic_id` before running SQL.
+3. Each new check-in shifts every `OFFSET` window by one row, duplicating rows across page boundaries (and any archived note skips rows). Use a keyset cursor on `(visit_date, id COLLATE "C") < ($date, $id)` with `ORDER BY visit_date DESC, id COLLATE "C" DESC` and an allowlisted sort `switch`.
+4. Setting `archived_at` hides the row from `notes_live`, but the patient's text stays on disk in the base table and inside both GIN indexes. On legal erasure, scrub or overwrite the personal fields in the row (which also updates the generated `tsvector` and `trgm_text` columns) or delete the search projection row while keeping only anonymized audit accounting elsewhere.
+
+</Solution>
+
+</Exercise>
+
+---
+
+## The Lab
+
+<Lab
+  title="The Case Finder"
+  archetype="fix-it"
+  difficulty="guided"
+  points={100}
+  hintCost={10}
+  verify="self-check"
+  expect="ALL CHECKS PASS"
+  objective="An in-memory search index for disputes has four bugs from this chapter: Search leaks another merchant's disputes and archived rows, Suggest fails to escape wildcards and leaks tenants, and Page uses an OFFSET that duplicates rows when new disputes arrive and accepts an unvalidated sort name. Fix Search, Suggest, and FindPage so every check passes."
+  starter={`package main
+
+import (
+	"errors"
+	"fmt"
+	"slices"
+	"strings"
+)
+
+type Caller struct {
+	Merchant string
+	Staff    bool
+}
+
+type Doc struct {
+	ID       string
+	Merchant string
+	Summary  string
+	Amount   int
+	Seq      int // higher = newer
+	Archived bool
+}
+
+var ErrBadSort = errors.New("unknown sort")
+
+type Index struct {
+	docs []Doc
+}
+
+func (ix *Index) Add(d Doc) { ix.docs = append(ix.docs, d) }
+
+// visible reports whether caller may see d under includeArchived.
+func visible(c Caller, d Doc, includeArchived bool) bool {
+	if !c.Staff && c.Merchant == "" {
+		return false
+	}
+	if !c.Staff && d.Merchant != c.Merchant {
+		return false
+	}
+	if d.Archived && !includeArchived {
+		return false
+	}
+	return true
+}
+
+// Search returns matching live dispute IDs for caller whose summary contains every
+// query word (case-insensitive), sorted by Seq DESC then ID DESC.
+// TODO: enforce visibility (caller scope + live only) and match all words, not raw substring.
+func (ix *Index) Search(c Caller, query string) []string {
+	q := strings.ToLower(strings.TrimSpace(query))
+	if q == "" {
+		return nil
+	}
+	var out []string
+	for _, d := range ix.docs {
+		if strings.Contains(strings.ToLower(d.Summary), q) {
+			out = append(out, d.ID)
+		}
+	}
+	return out
+}
+
+// Suggest returns distinct live summaries for caller starting with prefix (case-insensitive),
+// sorted ascending. Wildcards like '%' must be treated as literal characters, not match-all.
+// TODO: enforce visibility and literal prefix matching.
+func (ix *Index) Suggest(c Caller, prefix string) []string {
+	p := strings.ToLower(strings.TrimSpace(prefix))
+	if p == "" {
+		return nil
+	}
+	seen := map[string]bool{}
+	var out []string
+	for _, d := range ix.docs {
+		if p == "%" || strings.HasPrefix(strings.ToLower(d.Summary), p) {
+			if !seen[d.Summary] {
+				seen[d.Summary] = true
+				out = append(out, d.Summary)
+			}
+		}
+	}
+	slices.Sort(out)
+	return out
+}
+
+// FindPage returns up to limit live disputes for caller sorted by sortKey ("newest" only).
+// When afterSeq > 0, it must resume strictly after (afterSeq, afterID) using keyset logic
+// rather than an integer offset, so newly inserted high-Seq disputes never cause duplicates.
+// TODO: reject unknown sortKey with ErrBadSort, enforce visibility, sort by Seq DESC then ID DESC,
+// and use (d.Seq < afterSeq || (d.Seq == afterSeq && d.ID < afterID)) instead of offset.
+func (ix *Index) FindPage(c Caller, sortKey string, limit, offset, afterSeq int, afterID string) ([]Doc, error) {
+	var all []Doc
+	for _, d := range ix.docs {
+		if visible(c, d, false) {
+			all = append(all, d)
+		}
+	}
+	slices.SortFunc(all, func(a, b Doc) int {
+		if a.Seq != b.Seq {
+			return b.Seq - a.Seq
+		}
+		return strings.Compare(b.ID, a.ID)
+	})
+	if offset >= len(all) {
+		return nil, nil
+	}
+	end := min(offset+limit, len(all))
+	return all[offset:end], nil
+}
+
+// ---- Checks below: do not edit. Run to verify your fix. ----
+
+func main() {
+	ix := &Index{}
+	ix.Add(Doc{ID: "D-1", Merchant: "M-4", Summary: "Coffee machine delivery", Amount: 4250, Seq: 10})
+	ix.Add(Doc{ID: "D-2", Merchant: "M-4", Summary: "Espresso cup box", Amount: 1500, Seq: 20})
+	ix.Add(Doc{ID: "D-3", Merchant: "M-4", Summary: "Coffee grinder parts", Amount: 3000, Seq: 30})
+	ix.Add(Doc{ID: "D-4", Merchant: "M-4", Summary: "Old coffee machine", Amount: 2000, Seq: 40, Archived: true})
+	ix.Add(Doc{ID: "D-9", Merchant: "M-9", Summary: "Coffee machine Harbour", Amount: 9900, Seq: 50})
+
+	acme := Caller{Merchant: "M-4"}
+	ok := true
+	check := func(name string, cond bool) {
+		if !cond {
+			fmt.Println("FAIL:", name)
+			ok = false
+		}
+	}
+
+	got := ix.Search(acme, "machine coffee")
+	check("Search matches words in any order and isolates merchant + live", slices.Equal(got, []string{"D-1"}))
+	check("Search with empty caller returns nothing", len(ix.Search(Caller{}, "coffee")) == 0)
+
+	sugg := ix.Suggest(acme, "cof")
+	check("Suggest returns only M-4 live summaries", slices.Equal(sugg, []string{"Coffee grinder parts", "Coffee machine delivery"}))
+	check("Suggest treats '%' literally", len(ix.Suggest(acme, "%")) == 0)
+
+	_, err := ix.FindPage(acme, "seq; DROP TABLE", 2, 0, 0, "")
+	check("FindPage rejects unknown sort with ErrBadSort", errors.Is(err, ErrBadSort))
+
+	p1, err := ix.FindPage(acme, "newest", 2, 0, 0, "")
+	check("Page 1 succeeds with 2 items", err == nil && len(p1) == 2 && p1[0].ID == "D-3" && p1[1].ID == "D-2")
+
+	// A brand-new dispute arrives at the top between page 1 and page 2!
+	ix.Add(Doc{ID: "D-5", Merchant: "M-4", Summary: "Brand new dispute", Amount: 5000, Seq: 60})
+	last := p1[len(p1)-1]
+	p2, err := ix.FindPage(acme, "newest", 2, 2, last.Seq, last.ID)
+	check("Page 2 via keyset resumes cleanly at D-1 without repeating D-2", err == nil && len(p2) == 1 && p2[0].ID == "D-1")
+
+	if ok {
+		fmt.Println("ALL CHECKS PASS")
+	}
+}`}
+  verifier="Verifies word-order search with merchant and archive isolation, literal Suggest without tenant leaks, allowlisted Sort rejection, and keyset pagination stability after a live insert at the top. Prints ALL CHECKS PASS."
+  hints={[
+    "In Search, call visible(c, d, false) first, split q with strings.Fields(q), require every word to appear in strings.ToLower(d.Summary), and sort matching docs by Seq DESC then ID DESC.",
+    "In Suggest, call visible(c, d, false) and remove the p == \"%\" shortcut so '%' only matches summaries that literally start with '%'.",
+    "In FindPage, check sortKey != \"newest\" -> return nil, ErrBadSort. When afterSeq > 0, keep only docs where d.Seq < afterSeq || (d.Seq == afterSeq && d.ID < afterID), then take up to limit from the front (ignoring offset)."
+  ]}
+  flag="GO{words_scope_cursors_views}"
+>
+
+Every check maps directly to one of the four steps in `internal/search`: word matching, tenant-scoped suggestions, allowlisted sorting, and cursor stability under live writes.
+
+</Lab>
+
+<Recap>
+
+- **Leading wildcards defeat B-tree indexes.** Scanning 1,000,000 disputes with `ILIKE '%coffee machine%'` took **179.71 ms** (and **75.38 ms** on 250,000 live rows).
+- **An inverted index turns text around.** PostgreSQL `tsvector` + GIN answered the exact same search in **0.38 ms** (473× faster), ranking summary weight `A` above evidence weight `C`.
+- **Combine `'english'` and `'simple'`.** Stemming handles plurals and verb forms; `'simple'` preserves exact non-English words, acronyms, and IDs like `P-88`.
+- **Use `pg_trgm` as a zero-hit fallback.** Trigrams rescued `"cofee mashine"` in **33.46 ms** without slowing down normal sub-millisecond searches.
+- **Scope every query in SQL, never in a Go loop.** Enforce `(merchant_id = $1 OR $2::boolean)` across search, counts, suggestions (with escaped `LIKE` wildcards), archive, and get.
+- **Allowlist `ORDER BY` with a `switch`.** Never format caller strings into SQL; reject unknown sorts with `ErrBadSort`.
+- **Keyset cursors beat `OFFSET` in both speed and correctness.** At page 5,000 on 250,000 live rows, cursors took **0.21 ms** vs **15.77 ms** for `OFFSET`, with **0 duplicates** (vs 27) on live inserts and **0 skipped rows** (vs 24) on live archives.
+- **Make soft-archive visibility structural.** Route default reads through the view `search_disputes_live` (`WHERE archived_at IS NULL`) backed by partial indexes (`9.7 MB` vs `558 MB` table).
+- **Know GIN's price and PostgreSQL's ceiling.** Two GIN indexes cost **303 MB** on 1M rows; reach for a dedicated search server only when you hit BM25 ranking over massive hit sets, deep multilingual analysis, faceted search at scale, or write contention.
+
+</Recap>
+
+<Scoreboard
+  streak={28}
+  items={[
+    { label: "Quick check: leading wildcard B-tree", kind: "quiz", points: 10, done: false },
+    { label: "Quick check: trigram fallback cost", kind: "quiz", points: 10, done: false },
+    { label: "Quick check: Go post-filtering bugs", kind: "quiz", points: 10, done: false },
+    { label: "Quick check: mismatched cursor sort", kind: "quiz", points: 10, done: false },
+    { label: "Quick check: live view and partial indexes", kind: "quiz", points: 10, done: false },
+    { label: "Quick check: PostgreSQL vs search server", kind: "quiz", points: 10, done: false },
+    { label: "Exercise 1: which dictionary?", kind: "exercise", points: 10, done: false },
+    { label: "Exercise 2: spot the two leaks", kind: "exercise", points: 15, done: false },
+    { label: "Exercise 3: break the sort parameter", kind: "exercise", points: 15, done: false },
+    { label: "Exercise 4: equal amounts on a boundary", kind: "exercise", points: 20, done: false },
+    { label: "Exercise 5: a hospital clinic's case finder", kind: "exercise", points: 20, done: false }
+  ]}
+  flag={{ label: "Lab: The Case Finder", captured: false, points: 100 }}
+/>
+
+<Narrator>
+My cabinet now has an index at the front, a lock on every merchant's drawer, a bookmark that doesn't drift when new mail arrives, and a proper door to the archive room. "The coffee machine one, from around March" takes less than a millisecond. I finally have time to make coffee.
+</Narrator>
+
+You can now build fast, tenant-isolated full-text search with typo fallback, SQL-injection-proof sorting, stable keyset pagination, and hard-to-forget soft archives in PostgreSQL — and measure honestly when PostgreSQL is enough versus when a dedicated search engine earns its operational cost.

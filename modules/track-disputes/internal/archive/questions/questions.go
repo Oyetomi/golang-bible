@@ -16,8 +16,7 @@ const (
 	evidence    = "event.disputes.evidence_sent"
 	accepted    = "event.disputes.dispute_accepted"
 	expired     = "event.disputes.dispute_expired"
-	won         = "event.disputes.dispute_won"
-	lost        = "event.disputes.dispute_lost"
+	decided     = "event.disputes.dispute_decided" // won or lost, and it says which
 	secondRound = "event.disputes.second_round_opened"
 
 	// imported isn't news. It holds the row of a dispute that's older than the archive.
@@ -34,6 +33,7 @@ type facts struct {
 	DisputeID     string    `json:"dispute_id"`
 	Reason        string    `json:"reason"`
 	Status        string    `json:"status"` // only when it was imported
+	Won           bool      `json:"won"`    // only when it was decided
 	EvidenceDueAt time.Time `json:"evidence_due_at"`
 }
 
@@ -61,14 +61,14 @@ func WonByReason(ctx context.Context, a *archive.Archive, from, to time.Time) (m
 		switch r.Subject {
 		case opened, imported:
 			reasons[f.DisputeID] = f.Reason
-		case won:
-			if !r.Time.Before(from) {
+		case decided:
+			if f.Won && !r.Time.Before(from) {
 				wins[f.DisputeID] = true
 			}
 		case secondRound:
 			delete(wins, f.DisputeID)
 		}
-	}, opened, imported, won, secondRound)
+	}, opened, imported, decided, secondRound)
 	if err != nil {
 		return nil, err
 	}
@@ -103,7 +103,7 @@ func WaitingAt(ctx context.Context, a *archive.Archive, at time.Time) (int, erro
 		} else {
 			delete(waiting, f.DisputeID)
 		}
-	}, opened, imported, secondRound, evidence, accepted, expired, won, lost)
+	}, opened, imported, secondRound, evidence, accepted, expired, decided)
 	return len(waiting), err
 }
 
@@ -126,7 +126,7 @@ func LastDay(ctx context.Context, a *archive.Archive, from, to time.Time) (earli
 			if end, ok := due[id]; ok {
 				last[id] = end.Sub(r.Time) <= 24*time.Hour
 			}
-		case won, lost:
+		case decided:
 			onLast, ok := last[id]
 			if !ok {
 				return // opened outside the span, or lost without an answer
@@ -135,7 +135,7 @@ func LastDay(ctx context.Context, a *archive.Archive, from, to time.Time) (earli
 			if onLast {
 				count = &lastDay
 			}
-			if r.Subject == won {
+			if f.Won {
 				count.Won++
 			} else {
 				count.Lost++
@@ -143,6 +143,6 @@ func LastDay(ctx context.Context, a *archive.Archive, from, to time.Time) (earli
 			delete(due, id) // a second round is another story
 			delete(last, id)
 		}
-	}, opened, evidence, won, lost)
+	}, opened, evidence, decided)
 	return earlier, lastDay, err
 }

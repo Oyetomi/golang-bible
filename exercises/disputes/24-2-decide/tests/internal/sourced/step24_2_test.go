@@ -5,6 +5,8 @@ import (
 	"reflect"
 	"testing"
 	"time"
+
+	"meridian/internal/money"
 )
 
 // Each story has three parts: what has happened, what somebody wants, and what
@@ -73,8 +75,8 @@ func TestDecide(t *testing.T) {
 	}
 }
 
-func euros(cents int64) Money {
-	m, err := NewMoney(cents, "EUR")
+func euros(cents int64) money.Money {
+	m, err := money.New(cents, "EUR")
 	if err != nil {
 		panic(err)
 	}

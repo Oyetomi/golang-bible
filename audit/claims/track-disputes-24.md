@@ -53,23 +53,26 @@ searched by script for the exact words that the chapter puts in quotation marks.
 - A partial unique index on `data->>'payment_id'`: `out/ch24/unique.txt`.
 - The solutions of exercises 2 and 4 and the table of exercise 5 were run in a copy of the system. Exercise 5's `DELETE` too, not its form 2 of the event.
 
-## Numbers: `sh modules/track-disputes/measure.sh 24`, 24 December 2026
+## Numbers: `sh modules/track-disputes/measure.sh 24`, 1 January 2027 (second pass)
 
 Apple M1, 8 cores, 16 GB, macOS 26.3.1, go1.27.4, PostgreSQL 17.6 from `internal/pgtest` (it doesn't wait for the disk, so nothing here says how
-fast a safe write is). Load between 8 and 12, because other programs were running.
+fast a safe write is). Load between 3.7 and 8.3, because other programs were running. All row comparisons now run against the real `disputes` and
+`early_credits` tables from `internal/disputes/pgstore` (all 15 migrations) and `pgstore.Store.Get`, plus chapter 21's compressed archive.
 
 | In the chapter | File | Runs |
 |---|---|---|
-| 8,948 of 10,000 twice, or 0; 9,480 conflicts | `race.txt` | 5 of 2,000 disputes for each way |
-| loading: 42, 136, 605, 7,220 µs; 80, 70, 71, 71; 37, 34, 36, 33 | `load.txt` | 7, each the median of 30 to 400 loads |
-| the worklist: 95, 107,590, 94 µs; rebuilt in 9.3 s | `size.txt` | 7, and 5 for the rebuild |
-| 24.2, 64.9 and 13.9 MB; 280,902 events; 2.8 for each dispute | `size.txt` | counted once; the data is the same on every run |
-| 1,455 waiting; 50.1 and 65.4 percent; 56 ms | `questions.txt` | 5 |
+| 9,594 of 10,000 twice, or 0; 9,855 conflicts | `race.txt` | 5 of 2,000 disputes for each way |
+| loading: 50, 137, 660, 6,960 µs; 83, 71, 71, 72; 48, 47, 47, 47 (`pgstore.Get`) | `load.txt` | 7, each the median of 30 to 400 loads |
+| the worklist: 823 µs (real `disputes`), 104.56 ms (SQL on events), 131 µs (worklist); rebuilt in 9.11 s | `size.txt` | 7, and 5 for the rebuild |
+| 32.6 MB `disputes` + 1.4 MB `early_credits` = 34.0 MB; 64.8 MB events; 13.9 MB worklist; 280,902 events; 2.81 each | `size.txt` | counted once; the data is the same on every run |
+| 1,460 waiting (`59.26 ms`, explicit UTC); 50.1% and 65.4% (`293.40 ms`); D-17 `105 µs` | `questions.txt` | 5 |
+| archive size: 13.2 MB (`disputes.*` + `ledger.money_moved`, 480,403 events, 367 `.jsonl.gz` files; 9.4 MB `disputes.*` only); Q1 `71.59 ms` (59-day row span) / `489.55 ms` (full year), Q2 `130.45 ms` (`1,460`), Q3 `397.45 ms` (`50.1%` vs `65.4%`) | `archive.txt` | 5 (`archive.New(files, 8)`) |
+| non-test Go + SQL lines: `internal/sourced` 776 lines (725 Go + 51 SQL) vs finished `internal/disputes` (1,318 Go) + `internal/disputes/pgstore` (574 Go + 251 SQL) = 2,143 handwritten (+ 521 sqlc-generated in `pgstore/db/`) | `wc -l` on assembled module | counted once on 2027-01-01 |
 
 What these numbers don't show: the year of disputes is invented (`made/made.go`), and "last day loses more often" was built in, which the chapter
 says. The rows were written once, so they have no dead versions from updates. The old answer in `stale.txt` was put into the snapshot by hand.
 
-## Not checked
+## Second-pass cross-chapter checks (1 January 2027)
 
-- Young's book on versioning: only its table of contents was readable, so it isn't cited. Kafka's ticket about expected offsets didn't load, so it isn't mentioned.
-- What the chapter says about chapters 15 to 23 follows the shared design, because they aren't written yet. The second pass has to compare.
+- Checked directly against finished code and MDX of chapters 4, 10, 11, 13, 15, 17, 19, 20, 21, 22 (`internal/disputes`, `internal/messaging/broker.go`, `internal/outbox`, `internal/public`, `internal/archive`, `cmd/disputesd/{events,tellmoney}.go`).
+- Fixed: stream retention is 90 days (`MaxAge: 90 * 24 * time.Hour`); chapter 21 uses one key per dispute (`archive/keys.go`), not per person; `disputes` publishes `second_round_opened` and `dispute_decided` (`won`), while early credits appear via `ledger.money_moved`; chapter 19 upcasting bridges `v1`/`v2` while old messages live in the stream/archive.

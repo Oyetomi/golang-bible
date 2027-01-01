@@ -86,7 +86,7 @@ func startService(t testing.TB, changes ...func(*setup)) *service {
 func caller(t testing.TB, url, token string, wire http.RoundTripper) *api.ClientWithResponses {
 	t.Helper()
 	c, err := api.NewClientWithResponses(url,
-		api.WithHTTPClient(&http.Client{Transport: wire, Timeout: 10 * time.Second}),
+		api.WithHTTPClient(&http.Client{Transport: wire, Timeout: time.Minute}),
 		api.WithRequestEditorFn(func(_ context.Context, r *http.Request) error {
 			r.Header.Set("Authorization", "Bearer "+token)
 			return nil

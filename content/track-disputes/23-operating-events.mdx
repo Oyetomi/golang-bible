@@ -1,0 +1,1424 @@
+---
+title: "Operating an Event-Driven System"
+part: "disputes"
+order: 23
+type: "course"
+description: "Answer the four 3:00 AM questions with low-cardinality Prometheus metrics, carry one OpenTelemetry trace across HTTP, PostgreSQL, the outbox row, and NATS, stop cascading failures with a circuit breaker and slow-down switch, and operate the dead-letter stream safely."
+prerequisites: ["process-managers"]
+---
+
+<HeroCard label="Disputes Track · Chapter 23" title="Operating an Event-Driven System">
+
+It is three in the morning on Friday, 5 March 2027. Acme Coffee submitted evidence for D-17 ten minutes ago. **HTTP returned 200 OK in twelve milliseconds, yet the card network still does not have the evidence, the staff board is frozen, and nobody knows whether a message is sitting in PostgreSQL, stalled in NATS, failing in a handler, or sitting in `DEAD`.**
+
+By [chapter 22](/track-disputes/process-managers), Meridian has an HTTP API, a PostgreSQL outbox and inbox, a NATS JetStream broker with partitioned lines, a staff board, an event archive, and a deadline process manager. Each piece works when everything goes right. At three in the morning, things do not go right. In this chapter you wire every operational hook left behind by chapters 5, 16, 17, 18, 20, 21, and 22 into four night-shift questions, carry one OpenTelemetry trace straight across the outbox table, stop retry storms with a circuit breaker and a runtime slow-down switch, and build a safe dead-letter tool.
+
+Six stops. If you get lost, come back here:
+
+1. **Four Night-Shift Questions.** Is something stuck, since when, where, and what do I do? Every metric earns its place or stays off the page.
+2. **One Trace Across the Gap.** W3C `traceparent` in the outbox row, PostgreSQL queries as spans, safe versus forbidden attributes, and an in-memory span test that catches broken traces at build time.
+3. **Alerts That Mean Something.** Replacing noisy per-error pages with symptom-based alerts tied to merchant-visible harm, and measuring lag during and after an outage.
+4. **What Makes It Worse.** Retry storms, cascading slowness on a 10-connection pool, a circuit breaker around the card network, and a runtime slow-down switch.
+5. **What Do I Do?** A concrete 3:00 AM runbook and a dead-letter CLI that insists on a dry-run and a canary limit before bulk replay.
+6. **Putting It Together — and When You Need None of This.** Wiring `GET /metrics`, `POST /ops/slowdown`, and the stale banner on `GET /board`, what it costs, and what one Go program with one database can do with logs alone.
+
+</HeroCard>
+
+<Narrator>
+My alarm panel used to have forty blinking red bulbs, including one that flashed whenever a squirrel crossed the garden. After three sleepless weeks I unplugged the whole panel. Then the boiler leaked and nobody noticed until the carpet floated. Today the panel has four bulbs, and every single one comes with a wrench hanging underneath it.
+</Narrator>
+
+<ChapterTabs tabs={["Four Night-Shift Questions", "One Trace Across the Gap", "Alerts That Mean Something", "What Makes It Worse", "What Do I Do?", "Putting It Together"]} />
+
+<Callout kind="note" title="Before you start">
+
+You need the program from [chapter 22](/track-disputes/process-managers), with PostgreSQL 15 or later and Go 1.27. This chapter adds two libraries from our shared plan: OpenTelemetry (`go.opentelemetry.io/otel` v1.46.0) and Prometheus (`github.com/prometheus/client_golang` v1.24.1).
+
+**Build along.** Chapter 23 has five steps in the practice download (`23-1` to `23-5`). Continue with `go run . start disputes`.
+
+</Callout>
+
+## Four Night-Shift Questions
+
+*Stop 1 of 6.*
+
+### Step 1: why an event-driven failure hides at three in the morning
+
+In a single request-response program, a failure shouts at you immediately. The merchant clicks **Send evidence**, the card network fails, and HTTP returns 500. One log line names the error, the request path, and the exact line of code.
+
+In Meridian's event-driven system, **a 200 OK only means the dispute row and its outbox row committed in PostgreSQL.** Between that commit and the card network receiving D-17's courier record, six separate moving parts take turns:
+
+1. The `outbox` table holds the row until `Forwarder` claims and publishes it ([chapter 17](/track-disputes/outbox-inbox)).
+2. The `Forwarder` publishes to NATS JetStream (`EVENTS` or `COMMANDS`) and marks `sent_at`.
+3. NATS JetStream delivers the message to durable consumers — eight separate lines for ordered listeners ([chapter 18](/track-disputes/ordering)).
+4. Each listener handles the message inside `Router`'s middleware, marking `inbox.done_at` ([chapter 16](/track-disputes/message-handlers) and [chapter 17](/track-disputes/outbox-inbox)), or moving poisoned messages to `DEAD`.
+5. The staff board (`board-<edition>`, [chapter 20](/track-disputes/event-read-models)) and the event archive (`archive`, [chapter 21](/track-disputes/event-archive)) follow `EVENTS` independently.
+6. The deadline process manager (`chases`, [chapter 22](/track-disputes/process-managers)) wakes overdue rounds from its table.
+
+When one of those six places stops moving, `POST /disputes/D-17/evidence` keeps returning `200 OK`. `GET /readyz` keeps returning `200 OK` (on purpose, because chapter 16 decided a broker blip must not block merchants from beating their deadline). Everything looks green from the outside while D-17 sits silently behind a broken gear.
+
+### Step 2: what most teams try first — and where it breaks
+
+When teams first hit that silence, they usually try two fixes right away:
+
+1. **Print a log line for every event and grep the logs at 3:00 AM.** Logs tell you what happened to one message *if you already know which message broke*. They cannot tell you how old the oldest stuck row in `outbox` is, whether one partition line is frozen while seven others fly, or how many letters are piling up in `DEAD`.
+2. **Add a single listener-wide counter or average pending count, plus a Prometheus label for `dispute_id`.** Both choices backfire hard:
+   - **A listener-wide average hides one stuck line.** Look at our real measurement on Meridian's eight ordered partition lines (`notify-p0` through `notify-p7`): D-17 gets stuck on line `notify-p2` with four more messages queued behind it, while 80 healthy disputes finish cleanly across the other seven lines. The listener is processing dozens of events per second, and average pending per line is `0.625`. Only **oldest message age per individual line** (`notify-p2` = `180.0 s`, all other seven lines = `0.0 s`) exposes the jam immediately.
+   - **Putting `dispute_id` or `merchant_id` in a Prometheus label blows up memory.** Prometheus stores a separate time series in RAM and on disk for every unique combination of metric name and label values. Prometheus's official instrumentation guide advises keeping metric cardinality low — generally under 10 label combinations per metric, and investigating alternatives above 100. Put 200,000 dispute IDs into a label, multiply by eight listeners and four outcomes, and that's 6.4 million series for one metric, with more every day. The monitoring server gets slower and needs more memory until it falls over, often right when you need it. Dispute IDs belong in traces and structured logs, never in Prometheus labels.
+
+Watch what happens when D-17 jams `notify-p2` while the other seven lines stay healthy:
+
+<RuntimeStage
+  title="One stuck partition line hidden behind seven healthy ones"
+  kicker="per-line age vs listener average"
+  width={500}
+  height={300}
+  zones={[
+    { id: "p0", label: "Lines p0,p1,p3..p7", sub: "7 healthy partitions", x: 10, y: 10, w: 235, h: 135, kind: "exit" },
+    { id: "p2", label: "Line notify-p2", sub: "D-17 partition · MaxAck=1", x: 255, y: 10, w: 235, h: 135, kind: "wait" },
+    { id: "avg", label: "Listener average", sub: "hides the jam", x: 10, y: 155, w: 235, h: 135, kind: "queue" },
+    { id: "per", label: "Per-line oldest age", sub: "answers 'where?'", x: 255, y: 155, w: 235, h: 135, kind: "cpu" }
+  ]}
+  actors={[
+    { id: "ok", label: "80 events", kind: "value" },
+    { id: "d17", label: "D-17 stuck", kind: "value" },
+    { id: "q4", label: "+4 queued", kind: "value" },
+    { id: "avgv", label: "avg 0.625", kind: "value" },
+    { id: "p2age", label: "p2: 180s!", kind: "value" },
+    { id: "okage", label: "others: 0s", kind: "value" }
+  ]}
+  events={[
+    { at: 0, id: "ok", to: "p0", hot: ["p0"], note: "Eighty healthy events flow smoothly across seven partition lines. Throughput looks completely normal." },
+    { at: 0, id: "d17", to: "" },
+    { at: 0, id: "q4", to: "" },
+    { at: 0, id: "avgv", to: "" },
+    { at: 0, id: "p2age", to: "" },
+    { at: 0, id: "okage", to: "" },
+    { at: 2.5, id: "d17", to: "p2", hot: ["p2"], beat: "problem", note: "On line notify-p2, D-17 hangs in hand. Because MaxAckPending is 1 on each ordered line, four later disputes queue behind it." },
+    { at: 2.5, id: "q4", to: "p2" },
+    { at: 5.2, id: "avgv", to: "avg", hot: ["avg"], beat: "problem", note: "A listener-wide average sees 5 waiting messages across 8 lines (0.625 each) and dozens of acks per second. Nothing looks alarming." },
+    { at: 8.0, id: "p2age", to: "per", hot: ["per", "p2"], beat: "solution", note: "Per-line oldest-message age exposes notify-p2 at 180.0 seconds immediately while the other seven lines read 0.0 seconds." },
+    { at: 8.0, id: "okage", to: "per" }
+  ]}
+  caption="Measured on Meridian's real NATS JetStream broker: broker.Lag inspects all eight lines in 1.16 ms median and isolates notify-p2 immediately."
+/>
+
+### Step 3: the four questions, and nothing else
+
+An operator woken at three in the morning is half-asleep and under pressure. A dashboard with sixty charts slows them down instead of helping. Design every single metric around **four questions**, and cut every number that does not answer one of them:
+
+1. **Is something stuck?** Counts of waiting or broken items that should normally be zero (refused outbox rows, letters in `DEAD`, unfinished `inbox` rows, overdue or `stuck` chases, archive `missing` lines, open circuit breaker).
+2. **Since when?** Age in seconds of the *oldest* waiting item at every handoff — oldest waiting outbox row, oldest message on each individual broker line, board lag, archive write delay (`kept_at` minus event time), oldest overdue chase timer.
+3. **Where?** Handler turn counters by `(listener, outcome)` from chapter 16's `Router.Count`, handler turn duration histograms by `listener`, HTTP refusal counters by `(kind, code)` from chapter 5's `refuse`, free bytes on the archive disk, and distributed traces.
+4. **What do I do?** Breaker state and rejection count, runtime slow-down delay, the warning banner at the top of `GET /board` promised in chapter 20, and a safe CLI for `DEAD`.
+
+<Define term="Metric types (Counter, Gauge, Histogram)">
+Prometheus exposes three everyday shapes. A **counter** only goes up (and resets to zero on process restart), so you query its rate of change — for example `meridian_handler_turns_total`. A **gauge** moves up and down to show a current measurement — for example `meridian_outbox_oldest_waiting_seconds`. A **histogram** counts observations in buckets so you can estimate tail latency such as p95 handler duration.
+</Define>
+
+Notice how every chapter from 5 to 22 left a clean hook ready for this table — and notice that **module boundaries from [chapter 12](/track-disputes/module-boundaries) still hold**. `internal/ops` never queries another package's database tables directly (chapter 12's `TestMeridian` would immediately fail if it did!). Instead, each owning package exposes a tiny read-only `Check` or `Lag` function. The names of the metrics all start with `meridian_`, which the table leaves out:
+
+| Left ready by chapter | Who answers | Metrics | Question |
+|---|---|---|---|
+| 5, refusals | `httpapi.WithRefuseCount` | `http_refusals_total`, by kind and code | Where? |
+| 16, handlers and `DEAD` | `router.Count`, `broker.DeadCounts` | `handler_turns_total`, `handler_duration_seconds`, `dead_letters`, by listener | Stuck? / Where? |
+| 17, outbox and inbox | `outbox.Check`, `inbox.Check` | `outbox_waiting_rows`, `outbox_oldest_waiting_seconds`, `outbox_refused_rows`, `inbox_unfinished_rows`, `inbox_oldest_unfinished_seconds` | Stuck? / Since when? |
+| 18, a line for each dispute | `broker.Lag` | `broker_line_pending`, `broker_line_oldest_seconds`, by listener and line | Stuck? / Since when? / Where? |
+| 20, the board | `board.Listener`, `ops.BoardNotice` | `board_lag_seconds` + `X-Board-Notice` | Since when? / What do I do? |
+| 21, the archive | `Writer.OnKept`, `archivist.missingLines`, `archive.FreeBytes` | `archive_delay_seconds`, `archive_missing_lines`, `archive_disk_free_bytes` | Stuck? / Since when? / Where? |
+| 22, deadlines | `chase.Check` | `chase_overdue`, `chase_oldest_overdue_seconds`, `chase_stuck` | Stuck? / Since when? |
+| 23, breaker and slow-down | `CircuitBreaker`, `Slowdown` | `network_breaker_state`, `network_breaker_rejected_total`, `slowdown_delay_seconds` | Stuck? / What do I do? |
+
+### Step 4: measuring per-line lag and subsystem checks in real code
+
+Here is how `internal/messaging/lag.go` computes the age of the oldest waiting message on each individual consumer line by starting at `AckFloor.Stream + 1` and looking up the first matching message across that consumer's filter subjects:
+
+```go
+// internal/messaging/lag.go
+// Lag inspects every durable consumer in EVENTS and COMMANDS and computes the age of the
+// oldest waiting message on each individual line.
+func (b *Broker) Lag(ctx context.Context, now time.Time) ([]LineLag, error) {
+	var out []LineLag
+	for _, streamName := range []string{"EVENTS", "COMMANDS"} {
+		stream, err := b.js.Stream(ctx, streamName)
+		if err != nil {
+			return nil, err
+		}
+		lister := stream.ListConsumers(ctx)
+		for info := range lister.Info() {
+			if info == nil || info.Name == "" {
+				continue
+			}
+			lag := LineLag{
+				Stream:     streamName,
+				Listener:   listenerOf(info.Name),
+				Line:       info.Name,
+				Pending:    info.NumPending,
+				AckPending: info.NumAckPending,
+			}
+			if info.NumPending > 0 || info.NumAckPending > 0 {
+				if oldest, ok, err := oldestWaitingTime(ctx, stream, info); err == nil && ok && now.After(oldest) {
+					lag.OldestAge = now.Sub(oldest)
+				}
+			}
+			out = append(out, lag)
+		}
+		if err := lister.Err(); err != nil {
+			return nil, err
+		}
+	}
+	// ...
+	return out, nil
+}
+```
+
+And notice one subtle Prometheus trap we solve inside `internal/ops/metrics.go`: when a listener's last letter in `DEAD` is sent back, `DeadCounts` no longer contains that listener's key in the map. If `Apply` only looped over the keys currently in `s.DeadLetters`, Prometheus would keep reporting `meridian_dead_letters{listener="notify"} 1` forever and your alert would never clear! Tracking `seenDead` and `seenLines` lets `Apply` explicitly set cleared entries back to `0`:
+
+```go
+// internal/ops/metrics.go
+	activeDead := map[string]bool{}
+	for listener, count := range s.DeadLetters {
+		m.seenDead[listener] = true
+		activeDead[listener] = true
+		m.deadLetters.WithLabelValues(listener).Set(float64(count))
+	}
+	for listener := range m.seenDead {
+		if !activeDead[listener] {
+			m.deadLetters.WithLabelValues(listener).Set(0)
+		}
+	}
+```
+
+We also keep a private `prometheus.NewRegistry()` inside each `*ops.Metrics` instead of registering on Prometheus's global `DefaultRegisterer`, and serve it with `promhttp.HandlerFor(m.reg, promhttp.HandlerOpts{})`. That keeps parallel component tests completely isolated — twenty tests can run `disputesd` at once without ever panicking on duplicate metric registration.
+
+We planted two of our three 3:00 AM faults in `measure/nightshift` on real PostgreSQL 17.6 and NATS JetStream v2.15.4 and measured five runs of each:
+
+```text
+=== Fault 1: One stuck partition line (notify-p<k>) among 8 lines (5 runs) ===
+  stuck line: notify-p2  queued+in_hand=5  oldest_age=180.0s
+  other 7 lines (80 events done): max_oldest_age=0.0s
+  broker.Lag inspection time: median 1.16 ms (range 0.69–1.62 ms)
+
+=== Fault 3: Poison letter + refused outbox + unfinished inbox + overdue chase (5 runs) ===
+  outbox: waiting=2 refused>=5=2 oldest=240s
+  inbox:  unfinished=1 oldest=120s
+  chase:  overdue=2 oldest_overdue=240s stuck=0
+  DEAD:   notify=1
+  board:  banner="The board is 45 seconds behind. Open a dispute to see the original."
+  full night-shift snapshot latency: median 0.84 ms (range 0.51–1.40 ms)
+```
+
+Checking all four database tables and the broker's `DEAD` stream takes **0.84 ms median** (`0.51–1.40 ms`), and inspecting all eight partition lines takes **1.16 ms median** (`0.69–1.62 ms`).
+
+<QuickCheck
+  question="Why does Meridian reject adding a dispute_id label to meridian_handler_turns_total even though an operator wants to know which dispute failed?"
+  options={[
+    "Prometheus cannot parse strings with a hyphen like D-17",
+    "Every unique dispute_id creates a brand-new time series in memory and on disk, causing high-cardinality blowup; dispute IDs belong on traces and structured logs instead",
+    "OpenTelemetry forbids sharing IDs with Prometheus",
+    "Counters in Prometheus only accept numeric labels"
+  ]}
+  answer={1}
+  explain="Prometheus stores one time series per unique label combination. Bounded labels like listener and outcome keep series count tiny; unbounded IDs like dispute_id or merchant_id belong in traces and logs."
+/>
+
+## One Trace Across the Gap
+
+*Stop 2 of 6.*
+
+### Step 1: where the trail goes cold
+
+Metrics tell you *that* something is slow or stuck, *since when*, and *which* listener has trouble. They cannot show you why **one specific dispute — D-17 — took 740 ms instead of 40 ms**, or which step inside the chain stalled.
+
+[Chapter 15](/track-disputes/from-calls-to-events) gave every HTTP request an `X-Correlation-Id` and passed it through messages. Correlation IDs let you pull all log lines for one request out of a log aggregator. They do **not** show parent-child causality, exact start and end timestamps on one timeline, or the empty gap where a row sat untouched inside PostgreSQL's `outbox` table waiting for the forwarder.
+
+<Define term="Distributed trace and span">
+A **span** is one timed piece of work with a name, a start time, an end time, optional safe attributes, and an optional parent span ID. A **trace** is the tree of all spans sharing one 16-byte `TraceID` across HTTP handlers, database calls, outbox relays, and message consumers.
+</Define>
+
+The W3C Trace Context recommendation standardizes how a span context crosses process boundaries in one lowercase header called `traceparent`:
+
+```text
+traceparent: 00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01
+             ^^ ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^ ^^^^^^^^^^^^^^^^ ^^
+        version           trace-id (32 hex)       parent-id (16)  flags
+```
+
+When an HTTP server calls another HTTP server directly, middleware copies `traceparent` from request to request. In Meridian, **an event does not travel directly over HTTP.** The HTTP handler writes a row to PostgreSQL's `outbox` table and returns `200 OK`. Milliseconds or minutes later, a separate goroutine (`outbox.Forwarder`, possibly in a different copy of `disputesd`) reads that row in a brand-new `context.Context` and publishes it to NATS.
+
+If the `outbox` table does not store `traceparent`, the forwarder starts a brand-new trace with a different `TraceID`. Looking up D-17's HTTP request at 3:00 AM stops dead at `INSERT INTO outbox`, and the failure inside `network` sits in an unrelated trace with nothing tying them together.
+
+Step through how storing `traceparent` in the outbox row bridges the gap — and watch frame 6 to see what breaks if that column is omitted:
+
+<TraceAnim
+  title="One trace across HTTP, PostgreSQL, outbox, NATS, and network"
+  spans={[
+    { id: "req", label: "POST /disputes/{id}/evidence", service: "disputesd http", start: 0, ms: 95, kind: "request" },
+    { id: "tx", label: "pgx INSERT outbox (+ dispute)", service: "disputesd -> Postgres", parent: "req", start: 25, ms: 50, kind: "db" },
+    { id: "wait", label: "row waits in outbox table", service: "nobody", parent: "tx", start: 75, ms: 285, kind: "wait" },
+    { id: "pub", label: "publish command.network.pass_evidence_on", service: "outbox.Forwarder", parent: "req", start: 360, ms: 40, kind: "publish" },
+    { id: "con", label: "handle command.network.pass_evidence_on", service: "network listener", parent: "pub", start: 425, ms: 165, kind: "consume" },
+    { id: "call", label: "pgx SELECT + PassEvidenceOn", service: "network -> fakenet", parent: "con", start: 455, ms: 115, kind: "call" }
+  ]}
+  frames={[
+    { show: ["req"], hot: ["req"], now: 0, note: "Acme sends evidence for D-17. TraceMiddleware starts the root server span and sends X-Trace-Id back in the response." },
+    { show: ["req", "tx"], hot: ["tx"], now: 75, note: "DBTracer records each PostgreSQL query as a child span. outbox.Write saves the active W3C traceparent string in the outbox row." },
+    { show: ["req", "tx", "wait"], hot: ["wait"], now: 95, note: "HTTP returns 200 OK at 95 ms. The row waits in PostgreSQL for the forwarder. No code runs here, so the wait shows as a clear gap." },
+    { show: ["req", "tx", "wait", "pub"], hot: ["pub"], now: 400, note: "Forwarder reads traceparent from the row, calls ops.ExtractTrace, starts a producer span, and puts the new traceparent in NATS headers." },
+    { show: ["req", "tx", "wait", "pub", "con", "call"], hot: ["con", "call"], now: 590, beat: "solution", note: "Broker.deliver extracts traceparent from NATS and runs a consumer span. Every database query and network call sits under one TraceID." },
+    { show: ["req", "tx", "pub", "con", "call"], split: ["pub", "con", "call"], beat: "problem", note: "Drop traceparent from the outbox row and the forwarder begins a second, disconnected trace. At 3:00 AM the trail ends at the database." }
+  ]}
+  caption="Step 23-1 wires this exact bridge across internal/outbox/migrations/0002_trace.sql, Forwarder, and Broker. Times here are illustrative; TestOneTraceThroughOutboxAndBroker verifies the real linkage in memory."
+/>
+
+### Step 2: writing the bridge and keeping secrets off spans
+
+Trace backends are shared across engineering, indexed for fast search, and retained for weeks. Before attaching a single attribute to a span, draw a hard line between **safe operational attributes** and **forbidden personal or financial data**:
+
+- **Safe on a span:** `meridian.dispute_id` (`D-17`), `meridian.listener` (`network`), `meridian.attempt` (`2`), `db.system.name` (`postgresql`), `db.operation.name` (`INSERT`), `db.query.summary` (`INSERT outbox`), `http.request.method`, `http.response.status_code`.
+- **NEVER on a span:** card numbers, CVVs, cardholder names, delivery addresses, merchant tokens, or raw evidence text (`"signed by Jane Doe, card 4242-9999"`).
+
+Walk through `internal/ops/trace.go` to see how `InjectTrace`, `ExtractTrace`, `SafeAttrs`, and `TraceMiddleware` enforce those rules in under a hundred lines:
+
+<CodeWalk
+  title="W3C propagation, safe attributes, and low-cardinality HTTP spans"
+  steps={[
+    { lines: "2-14", title: "Inject and extract through one W3C propagator", note: "propagation.TraceContext serializes and parses the W3C traceparent header with zero global mutable state, so parallel tests never interfere." },
+    { lines: "16-28", title: "Explicit allowlist for span attributes", note: "SafeAttrs accepts only dispute ID, listener name, and delivery attempt number. Card numbers, names, and evidence text have no parameter to slip in." },
+    { lines: "30-47", title: "Collapse dispute IDs in HTTP span names", note: "cleanPath turns /disputes/D-17/evidence into /disputes/{id}/evidence so span names stay bounded while X-Trace-Id gives callers a lookup key." },
+    { lines: "48-57", title: "Mark only 5xx server failures as span errors", note: "A 409 business refusal is normal API behavior; only status >= 500 sets codes.Error on the server span." }
+  ]}
+>
+
+```go
+// internal/ops/trace.go
+func InjectTrace(ctx context.Context) string {
+	carrier := propagation.MapCarrier{}
+	w3c.Inject(ctx, carrier)
+	return carrier.Get("traceparent")
+}
+// ...
+func ExtractTrace(ctx context.Context, traceparent string) context.Context {
+	if traceparent == "" {
+		return ctx
+	}
+	carrier := propagation.MapCarrier{"traceparent": traceparent}
+	return w3c.Extract(ctx, carrier)
+}
+// ...
+func SafeAttrs(disputeID, listener string, attempt int) []attribute.KeyValue {
+	attrs := make([]attribute.KeyValue, 0, 3)
+	if disputeID != "" {
+		attrs = append(attrs, attribute.String("meridian.dispute_id", disputeID))
+	}
+	if listener != "" {
+		attrs = append(attrs, attribute.String("meridian.listener", listener))
+	}
+	if attempt > 0 {
+		attrs = append(attrs, attribute.Int("meridian.attempt", attempt))
+	}
+	return attrs
+}
+// ...
+func TraceMiddleware(tp trace.TracerProvider) func(http.Handler) http.Handler {
+	tracer := Tracer(tp)
+	return func(next http.Handler) http.Handler {
+		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			ctx := w3c.Extract(r.Context(), propagation.HeaderCarrier(r.Header))
+			name := r.Method + " " + cleanPath(r.URL.Path)
+			ctx, span := tracer.Start(ctx, name,
+				trace.WithSpanKind(trace.SpanKindServer),
+				trace.WithAttributes(
+					attribute.String("http.request.method", r.Method),
+					attribute.String("url.path", cleanPath(r.URL.Path)),
+				),
+			)
+			defer span.End()
+
+			if id := TraceID(ctx); id != "" {
+				w.Header().Set(TraceHeader, id)
+			}
+			rec := &statusRecorder{ResponseWriter: w, status: http.StatusOK}
+			next.ServeHTTP(rec, r.WithContext(ctx))
+
+			span.SetAttributes(attribute.Int("http.response.status_code", rec.status))
+			if rec.status >= http.StatusInternalServerError {
+				span.SetStatus(codes.Error, http.StatusText(rec.status))
+			}
+		})
+	}
+}
+```
+
+</CodeWalk>
+
+### Step 3: PostgreSQL queries as spans — without leaking arguments
+
+`pgx/v5` gives every connection a `pgx.QueryTracer` hook (`TraceQueryStart` and `TraceQueryEnd`). Whenever any package executes `Query`, `QueryRow`, or `Exec` on the pool, `pgx` hands our `DBTracer` the context, the SQL text, and the query arguments (`data.Args`).
+
+`internal/ops/dbtrace.go` pulls out only the SQL verb and table name (`pgx INSERT outbox`, `pgx UPDATE disputes`) and **completely ignores `data.Args`**. It also ignores `pgx.ErrNoRows` when setting span error status, because an empty lookup is a normal domain answer, not a broken database:
+
+```go
+// internal/ops/dbtrace.go
+// TraceQueryStart starts a client span for the SQL statement about to run.
+func (t *DBTracer) TraceQueryStart(ctx context.Context, _ *pgx.Conn, data pgx.TraceQueryStartData) context.Context {
+	op, summary := sqlSummary(data.SQL)
+	ctx, _ = t.tracer.Start(ctx, "pgx "+summary,
+		trace.WithSpanKind(trace.SpanKindClient),
+		trace.WithAttributes(
+			attribute.String("db.system.name", "postgresql"),
+			attribute.String("db.operation.name", op),
+			attribute.String("db.query.summary", summary),
+		),
+	)
+	return ctx
+}
+
+// TraceQueryEnd finishes the active query span and marks it when the query failed.
+// pgx.ErrNoRows is a normal lookup result, not a database failure.
+func (t *DBTracer) TraceQueryEnd(ctx context.Context, _ *pgx.Conn, data pgx.TraceQueryEndData) {
+	span := trace.SpanFromContext(ctx)
+	if !span.IsRecording() {
+		return
+	}
+	if data.Err != nil && !errors.Is(data.Err, pgx.ErrNoRows) {
+		MarkFailed(span, data.Err)
+	}
+	span.End()
+}
+```
+
+Why `MarkFailed`, and not `span.RecordError(data.Err)`, which is what most examples show? Because of what PostgreSQL writes into an error. Send it a text where it expects a number, and it answers:
+
+```text
+ERROR: invalid input syntax for type integer: "signed by Jane Doe" (SQLSTATE 22P02)
+```
+
+There's the customer's name, and `RecordError` would copy it into the trace, although we never touched `data.Args`. `MarkFailed` in `internal/ops/failed.go` keeps only the code, `PostgreSQL error 22P02`. The forwarder and the broker use it too, since a handler's error often has a database error inside. The full text stays in the log, which fewer people can read and which you can delete sooner.
+
+### Step 4: test traces in memory so a broken trace fails `go test`
+
+Most teams discover a broken trace at 3:00 AM during their worst outage of the year. Someone refactored `outbox.Forwarder`, forgot to copy `traceparent` into the NATS header, and nobody noticed for four months because nothing tested it.
+
+OpenTelemetry's `go.opentelemetry.io/otel/sdk/trace/tracetest` package solves that in five lines. You construct an `InMemoryExporter`, attach it with `sdktrace.WithSyncer(exp)` so spans export synchronously when `span.End()` runs, pass that `TracerProvider` into `disputesd` (or `outbox.Forwarder` + `messaging.Broker`), and assert directly on `exp.GetSpans()` inside `go test`:
+
+```go
+// internal/ops/step23_1_test.go
+	httpSpan := findSpan(spans, "POST /disputes/{id}/evidence")
+	pubSpan := findSpan(spans, "publish command.network.pass_evidence_on")
+	conSpan := findSpan(spans, "handle command.network.pass_evidence_on")
+	if httpSpan == nil || pubSpan == nil || conSpan == nil {
+		t.Fatalf("missing required spans; got %v", spanNames(spans))
+	}
+	wantTrace := httpSpan.SpanContext.TraceID()
+	for _, s := range []*tracetest.SpanStub{pubSpan, conSpan} {
+		if s.SpanContext.TraceID() != wantTrace {
+			t.Errorf("span %q has trace %s; want %s (one unbroken trace)", s.Name, s.SpanContext.TraceID(), wantTrace)
+		}
+	}
+	if pubSpan.Parent.SpanID() != httpSpan.SpanContext.SpanID() {
+		t.Errorf("outbox publish span parent is %s; want HTTP span %s", pubSpan.Parent.SpanID(), httpSpan.SpanContext.SpanID())
+	}
+	if conSpan.Parent.SpanID() != pubSpan.SpanContext.SpanID() {
+		t.Errorf("consumer span parent is %s; want publish span %s", conSpan.Parent.SpanID(), pubSpan.SpanContext.SpanID())
+	}
+```
+
+In `cmd/disputesd/step23_5_test.go`, `TestEndToEndTraceInMemory` runs the entire real program — HTTP `POST /disputes/D-1/evidence` with `"signed by Jane Doe, card 4242-9999"`, PostgreSQL `pgx` spans, `outbox`, `Forwarder`, NATS JetStream, `chase`, and the `network` listener — and fails the build immediately if either the `TraceID` splits across the outbox or a single span attribute leaks `"Jane Doe"` or `"4242-9999"`.
+
+And in `internal/disputes/httpapi/refuse.go`, when a 500 `internal` error happens on a traced request, Meridian replaces the random 8-character reference number from [chapter 5](/track-disputes/errors-and-tests) with the real 32-character OpenTelemetry `TraceID` — so when Acme pastes that number into a support ticket, Ana opens the exact waterfall in one search.
+
+<QuickCheck
+  question="Why does outbox.Write save traceparent in a database column instead of relying on the Go context.Context passed to Forwarder.Run?"
+  options={[
+    "PostgreSQL cannot run without a traceparent column",
+    "The HTTP request ends as soon as the transaction commits; Forwarder reads the row later in an unrelated background context (or a different process), so the row itself is the only bridge carrying the parent span context",
+    "NATS strips traceparent headers unless PostgreSQL signs them",
+    "Forwarder.Run cannot accept a context.Context"
+  ]}
+  answer={1}
+  explain="An outbox decouples the request from publishing in time and across processes. Without storing traceparent in the outbox row, Forwarder has no parent context to extract and starts a disconnected trace."
+/>
+
+## Alerts That Mean Something
+
+*Stop 3 of 6.*
+
+### Step 1: the alert that rings for nothing
+
+When teams turn on Prometheus alerts for the first time, the most common mistake is writing an alert on every internal error or non-zero queue count. Here is a real example of an alert that ruins sleep and trains engineers to ignore their phones:
+
+```yaml
+# BAD: wakes a human on every harmless blip or normal retry
+groups:
+  - name: meridian-noisy
+    rules:
+      - alert: AnyHandlerError
+        expr: increase(meridian_handler_turns_total{outcome!="ok"}[1m]) > 0
+        for: 0m
+      - alert: OutboxNotEmpty
+        expr: meridian_outbox_waiting_rows > 0
+        for: 0m
+```
+
+Count how many times those two rules page you on a healthy Tuesday:
+
+- A merchant's mail server hiccups for 400 ms. Chapter 16's `Retry` succeeds on try 2, fifty milliseconds later. No merchant noticed. `AnyHandlerError` paged you anyway.
+- `POST /disputes` commits an outbox row ten milliseconds before `Forwarder` wakes up. `OutboxNotEmpty` caught that 10 ms window and paged you anyway.
+- A partner rate-limit momentarily returns HTTP 429; backoff waits one second and succeeds. Paged again.
+
+Prometheus's own alerting guide (summarizing Rob Ewaschuk's observations at Google) gives the antidote: **alert on symptoms that affect real users, keep alerts few and actionable, allow slack for small blips, and never page when there is nothing to do.**
+
+### Step 2: repairing the alerts around merchant-visible harm
+
+At Meridian, what does a merchant or disputes analyst actually feel?
+
+1. **Evidence does not reach the card network before the deadline** (outbox stuck, network line aging, circuit breaker stuck open, or letters sitting in `DEAD`).
+2. **Deadlines stop firing** (overdue `chases` accumulating past normal polling cadence).
+3. **Ana's staff board goes stale** (`meridian_board_lag_seconds` growing past a minute, or `GET /board` showing the stale banner for minutes).
+4. **The compliance archive falls behind, misses events, or runs out of disk** (`archive_missing_lines > 0` or low free bytes).
+
+Compare the repaired rules with the noisy ones above:
+
+```yaml
+# GOOD: sustained symptoms tied to real merchant or staff impact, each with one action
+groups:
+  - name: meridian-nightshift
+    rules:
+      - alert: OutboxStuck
+        expr: meridian_outbox_oldest_waiting_seconds > 300 or meridian_outbox_refused_rows > 0
+        for: 2m
+        annotations:
+          summary: "Events have waited in PostgreSQL outbox for over 5 minutes (or refused >= 5 times)."
+          action: "Check NATS health and outbox.last_error; verify Forwarder is running."
+
+      - alert: BrokerLineStuck
+        expr: max by (listener, line) (meridian_broker_line_oldest_seconds) > 300
+        for: 2m
+        annotations:
+          summary: "Broker consumer line {{ $labels.line }} has an unacknowledged message older than 5 minutes."
+          action: "Inspect logs/traces for listener={{ $labels.listener }} line={{ $labels.line }}."
+
+      - alert: DeadLettersWaiting
+        expr: sum by (listener) (meridian_dead_letters) > 0
+        for: 1m
+        annotations:
+          summary: "{{ $labels.listener }} has letters waiting in DEAD."
+          action: "Run: disputesctl letters {{ $labels.listener }} 20"
+
+      - alert: DeadlinesOverdue
+        expr: meridian_chase_oldest_overdue_seconds > 300
+        for: 2m
+        annotations:
+          summary: "Deadline timers in chases are more than 5 minutes overdue."
+          action: "Verify keeper.Run is alive and check chases.last_error."
+
+      - alert: BoardStale
+        expr: meridian_board_lag_seconds > 120
+        for: 2m
+        annotations:
+          summary: "Staff board is more than 2 minutes behind EVENTS (banner visible to staff)."
+          action: "Check board listener line age and PostgreSQL locks."
+
+      - alert: ArchiveMismatchOrDiskLow
+        expr: meridian_archive_missing_lines > 0 or meridian_archive_disk_free_bytes < 5368709120
+        for: 5m
+        annotations:
+          summary: "Archive missed events overnight or has less than 5 GiB free."
+          action: "Check archivist logs for missing days and free disk space on ARCHIVE_DIR."
+```
+
+Notice what disappeared: `AnyHandlerError` and `OutboxNotEmpty` are gone. Brief retries heal themselves before the `for: 2m` window expires. Every alert that *does* fire names **what is stuck**, **since when**, **where**, and **the exact command to run**.
+
+### Step 3: watching lag rise during an outage and drain after repair
+
+What does a healthy system actually look like when a handler breaks for two seconds under steady traffic (50 events/second) and then comes back? We ran `measure/nightshift` five times against real NATS JetStream (`board-1` consuming 25 baseline events, failing for 2.0 seconds while 100 events arrive, then recovering):
+
+```text
+=== Lag while handler is broken (2.0s outage at 50 events/sec) and recovery (5 runs) ===
+  healthy baseline lag: median 0.0 ms (range 0.0–0.0 ms)
+  end of 2.0s outage:   pending median 100 (range 100–100), oldest age median 2123 ms (range 2105–2126 ms)
+  recovery drain to 0:  median 394 ms (range 346–398 ms)
+```
+
+<MeasuredChart
+  title="Handler lag before, during, and after a 2-second outage (50 events/s)"
+  unit="ms"
+  better="lower"
+  xLabel="Phase"
+  source="modules/track-disputes/out/ch23/nightshift.txt — Apple M1, Go 1.27.4, NATS JetStream v2.15.4, 5 runs (medians)"
+  categories={[
+    "Healthy baseline lag",
+    "Oldest age at end of 2s outage",
+    "Drain time to 0 after repair"
+  ]}
+  series={[
+    { name: "Median time (ms)", values: [0, 2123, 394] }
+  ]}
+/>
+
+Look at those two numbers together:
+- **Oldest message age grows at 1 second per second** while a handler is down (`2,123 ms` after a `2,000 ms` outage plus delivery spacing). That gives you an instant visual diagnostic at 3:00 AM: a 45-degree climbing line on `meridian_broker_line_oldest_seconds` means **nothing on that line is completing at all**. A flat elevated line means the consumer *is* working, only slower than incoming traffic.
+- Once repaired, draining all 100 queued messages took **394 ms median** (`346–398 ms`) — fast enough that a `for: 2m` symptom alert would never wake anyone for a brief deployment blip, while a real stuck consumer crosses the 2-minute threshold cleanly.
+
+<QuickCheck
+  question="On your dashboard at 3:00 AM, meridian_broker_line_oldest_seconds for notify-p2 rises from 60s to 120s over exactly one minute (a 1:1 slope). What does that slope tell you immediately?"
+  options={[
+    "Traffic doubled while notify-p2 stayed healthy",
+    "The oldest message on notify-p2 has not moved at all during that minute — that line is completely stuck",
+    "Prometheus missed a scrape",
+    "The clock on the NATS server is running twice as fast"
+  ]}
+  answer={1}
+  explain="When the head-of-line message is stuck, its age increases by 1 second for every elapsed second (a 1:1 slope). If the consumer were making progress slower than arrival rate, the slope would be less than 1:1."
+/>
+
+## What Makes It Worse
+
+*Stop 4 of 6.*
+
+### Step 1: how retries and one slow partner turn a hiccup into an outage
+
+The worst part of an outage at 3:00 AM is rarely the first failure. It is how your own system reacts to it. Two failure dynamics amplify small problems into full outages:
+
+1. **Thundering herd (retry amplification).** Imagine the card network drops for 30 seconds while 500 `PassEvidenceOn` commands wait. If every worker retries at the exact same moment when the network comes back — or retries with zero cooldown — all 500 requests slam the recovering server in the same millisecond, knocking it right back down. Chapter 16's exponential backoff with jitter (`Pause`) spreads broker redeliveries out, and **a circuit breaker with a single half-open probe** makes sure only *one* request tests recovery before opening the floodgates.
+2. **Cascading slowness through shared pools.** Look at `cmd/disputesd/main.go`: Meridian's PostgreSQL pool has `cfg.MaxConns = 10`. Now imagine a developer writes a handler (or an HTTP call) that holds a database transaction open while waiting 250 ms on a stalled card network. Ten stalled workers hold all ten PostgreSQL connections. Suddenly **unrelated healthy reads (`GET /disputes/D-17`) stall waiting for a free connection**, even though PostgreSQL itself is completely healthy!
+
+We measured that exact cascade in `measure/nightshift` on a real 10-connection `pgxpool` against PostgreSQL 17.6 (5 runs):
+
+```text
+=== Fault 2: Card network 503 outage — 40 calls across 8 workers (5 runs) ===
+  without breaker: downstream_hits=40  rejected=0   wall_time median 205.1 ms (range 204.4–205.3 ms)
+  with breaker(5): downstream_hits=12  rejected=28  wall_time median 82.1 ms (range 81.3–82.1 ms)
+
+=== Cascading slowness: slow partner inside 10-conn DB pool vs circuit breaker (5 runs) ===
+  unrelated SELECT 1 while 10 workers stall on partner: median 251.26 ms (range 243.34–252.85 ms)
+  unrelated SELECT 1 with open circuit breaker:         median 0.10 ms (range 0.09–0.79 ms)
+```
+
+<MeasuredChart
+  title="Protection against a failing card network (medians over 5 runs)"
+  unit="ms"
+  better="lower"
+  xLabel="Scenario"
+  source="modules/track-disputes/out/ch23/nightshift.txt — Apple M1, Go 1.27.4, PostgreSQL 17.6, 5 runs"
+  categories={[
+    "40 calls, no breaker",
+    "40 calls, breaker(5)",
+    "Unrelated SQL, pool starved",
+    "Unrelated SQL, breaker open"
+  ]}
+  series={[
+    { name: "Median latency / wall time (ms)", values: [205.1, 82.1, 251.26, 0.1] }
+  ]}
+/>
+
+Look at that bottom pair of bars: an unrelated `SELECT 1` went from **0.10 ms** (`0.09–0.79 ms`) to **251.26 ms** (`243.34–252.85 ms`) — **2,500× slower** — because ten stalled partner calls starved the shared 10-connection pool. With an open circuit breaker rejecting failing partner calls in microseconds, the unrelated query never waited at all.
+
+Watch how the circuit breaker cuts off a stalling card network and protects the rest of Meridian:
+
+<RuntimeStage
+  title="One slow partner drags a shared pool down, and the breaker cuts it off"
+  kicker="closed -> open -> single half-open probe"
+  width={500}
+  height={300}
+  zones={[
+    { id: "wrk", label: "Network workers", sub: "PassEvidenceOn", x: 10, y: 10, w: 235, h: 135, kind: "cpu" },
+    { id: "cb", label: "Circuit breaker", sub: "Closed -> Open -> Probe", x: 255, y: 10, w: 235, h: 135, kind: "chan" },
+    { id: "net", label: "Card network", sub: "503 / 250ms stall", x: 10, y: 155, w: 235, h: 135, kind: "wait" },
+    { id: "db", label: "Healthy API & DB", sub: "MaxConns=10 protected", x: 255, y: 155, w: 235, h: 135, kind: "exit" }
+  ]}
+  actors={[
+    { id: "c1", label: "5 fails", kind: "value" },
+    { id: "st", label: "OPEN (2)", kind: "value" },
+    { id: "rej", label: "28 fast-no", kind: "value" },
+    { id: "prb", label: "1 probe", kind: "value" },
+    { id: "api", label: "0.10 ms OK", kind: "value" }
+  ]}
+  events={[
+    { at: 0, id: "c1", to: "net", hot: ["wrk", "net"], beat: "problem", note: "The card network starts returning 503 after 40–250 ms stalls. Five consecutive availability failures return through the breaker." },
+    { at: 0, id: "st", to: "" },
+    { at: 0, id: "rej", to: "" },
+    { at: 0, id: "prb", to: "" },
+    { at: 0, id: "api", to: "db" },
+    { at: 2.6, id: "st", to: "cb", hot: ["cb"], beat: "solution", note: "At threshold=5, the breaker trips to OPEN (gauge = 2) for 30 seconds." },
+    { at: 2.6, id: "c1", to: "" },
+    { at: 5.2, id: "rej", to: "wrk", hot: ["cb", "db"], beat: "solution", note: "The next 28 commands get ErrBreakerOpen in microseconds without calling the network. Broker backoff pauses them while healthy API queries stay at 0.10 ms." },
+    { at: 8.0, id: "rej", to: "" },
+    { at: 8.0, id: "st", to: "" },
+    { at: 8.0, id: "prb", to: "net", hot: ["cb", "net"], note: "Cooldown expires -> HALF-OPEN (gauge = 1). Exactly ONE probe tests the card network; concurrent callers still get ErrBreakerOpen until it answers." },
+    { at: 10.6, id: "prb", to: "cb", hot: ["cb", "db"], beat: "solution", note: "The probe gets 200 OK -> breaker returns to CLOSED (gauge = 0) and normal evidence delivery resumes." }
+  ]}
+  caption="Notice one critical rule: only availability failures (network.TryAgain: 5xx, timeout, connection error) trip the breaker. Permanent business refusals like ErrTooLate never trip it."
+/>
+
+### Step 2: building `CircuitBreaker` cleanly
+
+<Define term="Circuit breaker">
+A three-state wrapper around an unreliable remote dependency: **Closed** (traffic flows normally while counting consecutive availability failures), **Open** (all calls fail immediately with `ErrBreakerOpen` until a cooldown expires), and **Half-Open** (exactly one probe call tests whether the dependency recovered before closing again).
+</Define>
+
+Two design rules separate a production circuit breaker from a toy one:
+
+1. **Never trip on business refusals.** If five merchants happen to send evidence after the deadline, `network.ErrTooLate` is the card network *working properly* and saying no. Tripping the breaker on `ErrTooLate` would block every healthy merchant because five other merchants were late. `BreakerConfig.ShouldTrip` lets the caller pass `network.TryAgain`, so only 5xx responses, timeouts, and network errors count.
+2. **Allow at most ONE probe in `HalfOpen`.** If cooldown expires while 16 workers are hammering `Do`, letting all 16 through simultaneously recreates the exact thundering herd you built the breaker to prevent. Our `probeInFlight` guard lets one goroutine test the water while the other 15 still get `ErrBreakerOpen` until that probe returns — and clears `probeInFlight` inside a `defer` even if `work` panics.
+
+Walk through `internal/ops/breaker.go`:
+
+<CodeWalk
+  title="CircuitBreaker: Closed, Open, and single-probe HalfOpen"
+  steps={[
+    { lines: "1-17", title: "Guard panics so HalfOpen never wedged forever", note: "Do uses a panicked flag in defer: if work panics during a half-open probe, probeInFlight is still cleared and the breaker returns safely to Open." },
+    { lines: "19-40", title: "Exactly one probe enters HalfOpen", note: "When cooldown has elapsed, the first caller flips state to StateHalfOpen and sets probeInFlight=true. Every concurrent caller gets ErrBreakerOpen until that probe finishes." },
+    { lines: "42-55", title: "Probe result decides Closed vs Open", note: "A healthy probe resets failures to 0 and closes the circuit. A failing probe starts a fresh cooldown window immediately." },
+    { lines: "56-65", title: "Only trippable errors count toward Threshold", note: "When ShouldTrip(err) is false (for example network.ErrTooLate), failures resets to 0 because the partner answered normally." }
+  ]}
+>
+
+```go
+// internal/ops/breaker.go
+func (b *CircuitBreaker) Do(work func() error) error {
+	isProbe, err := b.allow()
+	if err != nil {
+		return err
+	}
+	panicked := true
+	defer func() {
+		if panicked {
+			b.record(isProbe, true)
+		}
+	}()
+	err = work()
+	panicked = false
+	b.record(isProbe, err != nil && b.shouldTrip(err))
+	return err
+}
+
+func (b *CircuitBreaker) allow() (isProbe bool, err error) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	switch b.state {
+	case StateClosed:
+		return false, nil
+	case StateOpen:
+		if b.now().Before(b.openUntil) {
+			return false, ErrBreakerOpen
+		}
+		b.state = StateHalfOpen
+		b.probeInFlight = true
+		return true, nil
+	case StateHalfOpen:
+		if b.probeInFlight {
+			return false, ErrBreakerOpen
+		}
+		b.probeInFlight = true
+		return true, nil
+	default:
+		return false, ErrBreakerOpen
+	}
+}
+
+func (b *CircuitBreaker) record(isProbe, tripped bool) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if isProbe {
+		b.probeInFlight = false
+		if tripped {
+			b.state = StateOpen
+			b.openUntil = b.now().Add(b.cooldown)
+			b.failures = b.threshold
+			return
+		}
+		b.state = StateClosed
+		b.failures = 0
+		return
+	}
+	if !tripped {
+		b.failures = 0
+		return
+	}
+	b.failures++
+	if b.failures >= b.threshold {
+		b.state = StateOpen
+		b.openUntil = b.now().Add(b.cooldown)
+	}
+}
+```
+
+</CodeWalk>
+
+### Step 3: the runtime slow-down switch
+
+A circuit breaker is binary: full speed or stopped. Sometimes at 3:00 AM the card network is not completely down — it is limping, answering slowly, and asking partners to ease off before it falls over completely. If your throttle delay is hardcoded in a constant or only read from an environment variable on boot, you have to redeploy to slow down.
+
+`internal/ops/slowdown.go` turns chapter 16's static throttle into a **runtime slow-down switch** (`Slowdown`) that staff can dial up or down live via `POST /ops/slowdown {"delay_ms": 250}` without restarting `disputesd`:
+
+```go
+// internal/ops/slowdown.go
+// Wait reserves the caller's turn and sleeps outside the lock until that turn arrives,
+// returning ctx.Err() immediately if ctx is cancelled.
+func (s *Slowdown) Wait(ctx context.Context) error {
+	s.mu.Lock()
+	delay := s.delay
+	if delay <= 0 {
+		s.mu.Unlock()
+		return ctx.Err()
+	}
+	now := time.Now()
+	slot := s.nextSlot
+	if slot.Before(now) {
+		slot = now
+	}
+	wait := slot.Sub(now)
+	s.nextSlot = slot.Add(delay)
+	s.mu.Unlock()
+
+	if wait <= 0 {
+		return ctx.Err()
+	}
+	timer := time.NewTimer(wait)
+	defer timer.Stop()
+	select {
+	case <-ctx.Done():
+		return ctx.Err()
+	case <-timer.C:
+		return nil
+	}
+}
+```
+
+Notice two crucial details: `Wait` never sleeps while holding `s.mu` (otherwise `Set` and every other caller would have to wait until the sleeper wakes up), and `select` on `<-ctx.Done()` means `router.Stop` and `TimeLimit(3s)` still cancel waiting goroutines immediately.
+
+<UnderTheHood title="Why 8 concurrent workers produced 12 hits on a threshold-5 breaker — and how Prometheus counters survive restarts">
+
+Look back at Fault 2's real output: `with breaker(5): downstream_hits=12 rejected=28`. Why did `12` calls reach the card network instead of `5`?
+
+Because **eight workers entered `cb.Do` concurrently while `state` was still `Closed`**, before the first failure returned 40 ms later. As the first wave finished and incremented `failures` from 1 to 5, four more calls slipped through `allow()` in the microsecond before the fifth completion flipped `state` to `Open`. Once `state == StateOpen`, zero further calls passed (`rejected = 28`). That overshoot (at most `threshold - 1 + concurrency`, here 4 + 8 = 12) is completely normal for a non-blocking closed-state breaker — putting a global lock around `work()` would serialize all healthy traffic to one request at a time!
+
+Second, remember how Prometheus counters behave across process restarts: when `disputesd` restarts, `meridian_handler_turns_total` drops back to `0`. Prometheus's `rate()` and `increase()` functions detect that decrease automatically and treat it as a counter reset rather than a negative rate — **provided you never use a Counter for a value that can legitimately decrease** (like queue depth or dead-letter count, which must always be Gauges).
+
+</UnderTheHood>
+
+<QuickCheck
+  question="In cmd/disputesd/listeners.go, what failure class must ops.ErrBreakerOpen get in classifyNetwork?"
+  options={[
+    "Permanent, so messages move to DEAD immediately",
+    "Malformed, because the command JSON could not be sent",
+    "Temporary (unmarked), so JetStream backs off with NakWithDelay and retries once the circuit breaker closes",
+    "Return nil and drop the command"
+  ]}
+  answer={2}
+  explain="ErrBreakerOpen means the partner is temporarily unavailable right now — the dispute's evidence itself is fine. Returning it as a temporary error lets JetStream pause and retry after cooldown instead of polluting DEAD."
+/>
+
+## What Do I Do?
+
+*Stop 5 of 6.*
+
+### Step 1: a 3:00 AM runbook with one command per symptom
+
+A metric without an action only raises blood pressure. Every night-shift alert should point to one clear procedure (the names leave out `meridian_` again):
+
+| Signal on `/metrics` | What it means | What to do |
+|---|---|---|
+| `outbox_refused_rows` above 0, or the oldest row over 5 minutes | `Forwarder` cannot get receipts from NATS | **First:** check `outbox.last_error` and NATS health. **Then:** restore NATS; `Forwarder` drains automatically without duplicates (inbox catches repeats) |
+| `broker_line_oldest_seconds` over 5 minutes for line X | One partition line (or listener) is stalled | **First:** find the dispute in the listener's log, and look up its trace with `meridian.dispute_id`. **Then:** fix or restart stuck downstream; inspect whether `MaxAckPending` is saturated |
+| `dead_letters` above 0 for listener X | Permanent/malformed error or 15 exhausted tries | **First:** read them with `disputesctl letters`. **Then:** fix root cause (e.g. missing merchant address), `--dry-run`, send **1 canary** letter, verify `DEAD` drops and handler succeeds, then replay in capped batches |
+| `network_breaker_state` is 2 | Card network is failing availability checks | **First:** check `fakenet`/partner status page. **Then:** let breaker hold traffic off; you can also slow the sending down with `POST /ops/slowdown`, so that the recovery stays gentle |
+| `chase_oldest_overdue_seconds` over 5 minutes | Deadline runner is behind or failing | **First:** read `last_error` of the `chases` whose `wake_at` has passed. **Then:** check the database locks and `keeper.Run` logs |
+| `board_lag_seconds` over 120 | Staff board is behind (`GET /board` shows banner) | **First:** check `board-<shown>` line lag and `DEAD`. **Then:** remind staff banner is live; fix blocked board handler; if edition has holes in `DEAD`, build next edition ([chapter 20](/track-disputes/event-read-models)) |
+| `archive_missing_lines` above 0, or the disk is nearly full | Nightly `missing` mismatch or full disk | **First:** read `archivist` ERROR lines (`day=...`), `df -h`. **Then:** free/expand disk; re-import or replay missing window from outbox/broker |
+
+### Step 2: a dead-letter tool that refuses to shoot you in the foot
+
+[Chapter 16](/track-disputes/message-handlers) built `(*Broker).Letters` and `(*Broker).SendBack`, and left the operator CLI for this chapter. Think about what can go wrong at 3:00 AM if someone runs `disputesctl send-back --all` after an outage dumped 2,000 letters into `DEAD`:
+
+- If the bug is **not** actually fixed, all 2,000 letters fail 15 times each and land right back in `DEAD` after burning 30,000 wasted calls.
+- If the bug *is* fixed, replaying 2,000 letters at once triggers a self-inflicted storm against the mail server or card network.
+
+So `internal/ops/deadtool.go` builds two guardrails straight into `ReplayDead`:
+1. **Refuse uncapped bulk replay.** You must pass either one explicit sequence `--number`, OR both a named `Listener` and a positive `Limit` (start with `1` canary letter!).
+2. **Support `--dry-run`.** Preview the exact letter numbers that would move before touching `DEAD`.
+
+```go
+// internal/ops/deadtool.go
+// ReplayDead sends selected letters back to their original listener. Bulk replay without
+// a listener and an explicit positive limit is refused so an operator cannot accidentally
+// flood a recovering service with thousands of dead letters at once.
+func ReplayDead(ctx context.Context, store DeadStore, opts ReplayOptions) ([]uint64, error) {
+	if opts.Number > 0 {
+		if opts.DryRun {
+			return []uint64{opts.Number}, nil
+		}
+		if err := store.SendBack(ctx, opts.Number); err != nil {
+			return nil, err
+		}
+		return []uint64{opts.Number}, nil
+	}
+	if opts.Listener == "" {
+		return nil, errors.New("refusing to replay all listeners at once: name a --number or a --listener with --limit")
+	}
+	if opts.Limit <= 0 {
+		return nil, errors.New("refusing uncapped bulk replay: set a positive --limit (start with 1 canary letter)")
+	}
+	all, err := store.ListDead(ctx)
+	if err != nil {
+		return nil, err
+	}
+	var chosen []uint64
+	for _, l := range all {
+		if l.Listener != opts.Listener {
+			continue
+		}
+		chosen = append(chosen, l.Number)
+		if len(chosen) >= opts.Limit {
+			break
+		}
+	}
+	if opts.DryRun {
+		return chosen, nil
+	}
+	sent := make([]uint64, 0, len(chosen))
+	for _, num := range chosen {
+		if err := store.SendBack(ctx, num); err != nil {
+			return sent, err
+		}
+		sent = append(sent, num)
+	}
+	return sent, nil
+}
+```
+
+And `cmd/disputesctl` wires `InspectDead` and `ReplayDead` directly to `NATS_URL`:
+
+```sh
+NATS_URL=nats://127.0.0.1:4222 disputesctl letters notify 20
+NATS_URL=nats://127.0.0.1:4222 disputesctl send-back notify 1 --dry-run
+NATS_URL=nats://127.0.0.1:4222 disputesctl send-back notify 1
+```
+
+Because `internal/ops` owns the small `DeadStore` interface instead of importing `internal/messaging` (which already imports `internal/ops` for tracing), there is zero import cycle and `deadtool.go` stays testable both with fakes and against a real NATS server.
+
+<QuickCheck
+  question="Forty letters for notify landed in DEAD because a downstream mail template crashed. You deployed a fix. What is the safest way to replay them?"
+  options={[
+    "Delete DEAD so notify starts fresh",
+    "Replay all 40 at once immediately",
+    "Run disputesctl send-back notify 1 --dry-run, then send back 1 canary letter, confirm notify delivers it without re-entering DEAD, and replay the rest in capped batches",
+    "Restart NATS so JetStream re-delivers DEAD automatically"
+  ]}
+  answer={2}
+  explain="Always test a fix against one canary letter first. If your fix missed an edge case, only one letter bounces back instead of forty."
+/>
+
+## Putting It Together
+
+*Stop 6 of 6.*
+
+### Step 1: wiring the night shift into `disputesd` and closing chapter 20's promise
+
+Step `23-5` connects every piece inside `cmd/disputesd/ops.go` and `cmd/disputesd/main.go`:
+
+- `openDatabase` attaches `ops.NewDBTracer(s.traces)` to `pgxpool` so every SQL query emits a sanitized span.
+- `httpapi.NewApp` receives `httpapi.WithRefuseCount` so every HTTP refusal increments `meridian_http_refusals_total{kind,code}` without cluttering logs with normal 4xx refusals.
+- `router.Count` feeds `meridian_handler_turns_total{listener,outcome}` and `meridian_handler_duration_seconds{listener}`.
+- `registerListeners` wraps `bridge.passEvidenceOn` in both `ops.Slowdown` and `ops.CircuitBreaker{ShouldTrip: network.TryAgain}`.
+- `archivist` attaches `writer.OnKept = metrics.RecordArchiveDelay` and updates `missingLines` every night.
+- `GET /metrics` and `POST /ops/slowdown` sit behind `s.tokens.Staff` so merchants can never read internal telemetry or slow down Meridian's network queue.
+- **`GET /board` keeps the promise from chapter 20 Exercise 5.** Every response sets `X-Board-Lag-Seconds` and — whenever the shown board edition is behind by more than `boardLagWarn` (default 10 seconds) — sets `X-Board-Notice: The board is N seconds behind. Open a dispute to see the original.` Existing JSON callers still receive `[]board.Row` unchanged, while `GET /board?format=text` (or `Accept: text/plain`) prints `NOTICE: ...` right on line 1 above the rows:
+
+```go
+// cmd/disputesd/ops.go
+// boardNoticeHeaders computes the shown board's current lag, writes X-Board-Lag-Seconds
+// and (when behind) X-Board-Notice headers, and returns the notice text for plain-text
+// callers.
+func (n *nightShift) boardNoticeHeaders(ctx context.Context, w http.ResponseWriter) string {
+	lagCtx, cancel := context.WithTimeout(ctx, time.Second)
+	defer cancel()
+	snap := n.refresh(lagCtx)
+	secs := int64(math.Round(snap.BoardLag.Seconds()))
+	if secs < 0 {
+		secs = 0
+	}
+	w.Header().Set("X-Board-Lag-Seconds", strconv.FormatInt(secs, 10))
+	notice := ops.BoardNotice(snap.BoardLag, cmp.Or(n.warnAfter, defaultBoardLagWarn))
+	if notice != "" {
+		w.Header().Set("X-Board-Notice", notice)
+	}
+	return notice
+}
+```
+
+### Step 2: what all of this costs
+
+Observability is not free. Measure its real cost before adding it everywhere:
+
+1. **Code and dependencies.** Adding OpenTelemetry and Prometheus brought ~750 lines across `internal/ops`, `cmd/disputesd/ops.go`, `cmd/disputesctl/letters.go`, and the small owner `Check`/`Lag` functions, plus two third-party dependency trees in `go.mod`.
+2. **Runtime overhead.** Scraping a full night-shift snapshot across PostgreSQL (`outbox`, `inbox`, `chases`) and NATS (`DEAD`) took **0.84 ms median** (`0.51–1.40 ms`), and `broker.Lag` across eight partition lines took **1.16 ms median** (`0.69–1.62 ms`). At a 15-second Prometheus scrape interval, that is well under 0.02% of one CPU core. Tracing every DB query and message adds microseconds per span — cheap at Meridian's scale, noticeable at 100,000 queries/second where teams switch to head or tail sampling (for example keeping 100% of error and slow traces and 1–5% of fast healthy ones).
+3. **Alert maintenance.** Every alert rule you write is a promise to wake a human. Unmaintained alerts become noise; noise gets muted; muted alerts miss real outages.
+
+### Step 3: when you need none of this
+
+Stop and ask an honest question: **what if your system is one Go binary talking to one PostgreSQL database, with no broker, no outbox, and no background listeners?**
+
+Then you probably need **none** of OpenTelemetry, distributed `traceparent` propagation, per-line broker lag gauges, or a dead-letter CLI yet. One program with one database gets 90% of operational clarity from three tools already built into Go and PostgreSQL:
+
+1. **Structured `slog` JSON logs with one request ID** (`X-Correlation-Id` from chapter 15, or the 8-character error token from chapter 5): every slow or failing request prints method, route, status, duration, and error on one searchable line.
+2. **PostgreSQL's built-in views**: `pg_stat_activity` shows live blocked queries and idle-in-transaction locks; `log_min_duration_statement` logs slow SQL queries directly; `pg_stat_statements` ranks the slowest queries across the day.
+3. **One health endpoint (`/readyz`) and one simple uptime check** alerting when HTTP 5xx rate or p95 response latency stays high for two minutes.
+
+Reach for distributed traces across storage boundaries, per-line lag gauges, circuit breakers, and dead-letter tools **the moment work leaves the HTTP request** (into an outbox, a broker, a queue, or a slow third-party partner) — not a day before.
+
+<QuickCheck
+  question="Your team runs a single Go service with one PostgreSQL database, no message broker, no background queues, and 15 requests per second. Which operational setup should you start with?"
+  options={[
+    "Deploy Prometheus, Alertmanager, Grafana, an OpenTelemetry Collector, and a circuit breaker on every SQL query on day one",
+    "Structured slog logs with a request ID, PostgreSQL slow-query logging and pg_stat_activity, and a simple 5xx/latency symptom check — adding traces and broker lag only when asynchronous queues enter the architecture",
+    "Zero logs and zero checks until customers complain",
+    "Put user_id and request_id as labels on every Prometheus counter"
+  ]}
+  answer={1}
+  explain="Start with the simplest tools that answer 'what broke and where'. Structured logs and PostgreSQL's own views cover synchronous single-database services cleanly without the operational weight of a tracing stack."
+/>
+
+<QuickCheck
+  question="Why does TestEndToEndTraceInMemory assert that no span attribute contains 'Jane Doe' or '4242-9999'?"
+  options={[
+    "OpenTelemetry rejects strings with spaces or hyphens",
+    "Trace backends are shared broadly and kept for weeks; leaking cardholder names, card numbers, or evidence text into span attributes creates a privacy and compliance breach",
+    "Attributes longer than 8 characters fail to compile",
+    "Prometheus cannot scrape spans with digits"
+  ]}
+  answer={1}
+  explain="A test that fails the build if customer PII enters a span prevents accidental leaks whenever someone adds new instrumentation later."
+/>
+
+<QuickCheck
+  question="During a slow card-network incident, why did unrelated GET /disputes queries slow from 0.10 ms to 251.26 ms in our measurement?"
+  options={[
+    "NATS JetStream locked the disputes table",
+    "Ten workers held PostgreSQL connections from the 10-connection pool while waiting on the stalled partner, starving unrelated reads for a free connection",
+    "Prometheus scraped /metrics too often",
+    "The circuit breaker blocked SELECT 1"
+  ]}
+  answer={1}
+  explain="Holding scarce database connections while waiting on a slow external network call lets one sick partner starve every unrelated endpoint sharing that pool. Never hold DB transactions across external HTTP calls, and protect slow partners with timeouts and a circuit breaker."
+/>
+
+---
+
+## Exercises
+
+Solve each exercise on paper before opening the solution.
+
+<Exercise n={1} title="Four questions, ten metrics" level="easy">
+
+A teammate proposes adding these five Prometheus metrics to Meridian:
+1. `meridian_goroutines_created_total`
+2. `meridian_outbox_oldest_waiting_seconds`
+3. `meridian_dispute_evidence_bytes{dispute_id="D-17"}`
+4. `meridian_dead_letters{listener="network"}`
+5. `meridian_cpu_temperature_celsius`
+
+For each one, say **keep** or **cut** (or **fix**), which of the four night-shift questions it answers (if any), and why.
+
+<Solution>
+
+1. **Cut** `meridian_goroutines_created_total` — does not answer any of the four night-shift questions (Go runtime already exposes current goroutines if you ever profile a leak, and total created over lifetime tells you nothing actionable at 3:00 AM).
+2. **Keep** `meridian_outbox_oldest_waiting_seconds` — answers **Since when?** and **Where?** (PostgreSQL outbox -> Forwarder).
+3. **Cut / Fix** `meridian_dispute_evidence_bytes{dispute_id="D-17"}` — `dispute_id` is an unbounded label that causes Prometheus cardinality explosion. If you care about evidence size distribution, drop `dispute_id` and use a label-free Histogram (and only if it actually answers an operational question).
+4. **Keep** `meridian_dead_letters{listener="network"}` — answers **Is something stuck?** and **Where?** with bounded cardinality (one label value per listener).
+5. **Cut** `meridian_cpu_temperature_celsius` — hardware telemetry does not belong on the disputes night-shift dashboard and has no dispute-level action.
+
+</Solution>
+
+</Exercise>
+
+<Exercise n={2} title="Find the missing bridge" level="medium">
+
+Suppose a teammate forgets to copy `m.TraceParent` into `toNATS(m)` inside `internal/messaging/broker.go`, while `outbox.Write` and `outbox.Forwarder` still work properly. Describe the exact span tree that `TestOneTraceThroughOutboxAndBroker` sees in `exp.GetSpans()`, and name which assertion catches it.
+
+<Solution>
+
+In `exp.GetSpans()`, you get **two separate `TraceID`s**:
+- **Trace A** contains `POST /disputes/{id}/evidence`, all `pgx` spans from saving the outbox row, and `publish command.network.pass_evidence_on` (because `outbox.Write` stored `traceparent` in PostgreSQL and `Forwarder` extracted it!).
+- **Trace B** contains `handle command.network.pass_evidence_on` and the handler's `pgx SELECT` spans, with an empty `ParentSpanID` (a brand-new root span) because `Broker.deliver` received an empty `traceparent` header from NATS.
+
+`TestOneTraceThroughOutboxAndBroker` fails immediately at two assertions: first `handlerTraceID != rootTraceID`, and second `conSpan.SpanContext.TraceID() != wantTrace` and `conSpan.Parent.SpanID() != pubSpan.SpanContext.SpanID()`. The bug never reaches production.
+
+</Solution>
+
+</Exercise>
+
+<Exercise n={3} title="Repair a pager-killer alert" level="medium">
+
+Your team has this Prometheus alert in production:
+
+```yaml
+- alert: CardNetworkError
+  expr: rate(meridian_handler_turns_total{listener="network",outcome="temporary"}[1m]) > 0
+  for: 0m
+```
+
+Last night the card network had three brief 2-second blips and your on-call engineer was woken three times, even though every single piece of evidence was delivered within five seconds on retry. Rewrite the alert (and say which second metric you pair it with) so it pages only when merchants' deadlines are actually threatened.
+
+<Solution>
+
+Replace the per-error alert with a sustained symptom alert checking both breaker state and line age:
+
+```yaml
+- alert: CardNetworkDeliveryStalled
+  expr: |
+    meridian_network_breaker_state == 2
+    or max(meridian_broker_line_oldest_seconds{listener="network"}) > 300
+  for: 5m
+  annotations:
+    summary: "Evidence delivery to the card network has been blocked or lagging >5m for 5 minutes."
+    action: "Check partner status, verify breaker state, and dial /ops/slowdown before recovery if needed."
+```
+
+Why this works: 2-second blips clear on retry long before `for: 5m` fires and never keep the breaker open or push oldest message age past 300 seconds. A real 5-minute outage or stalled network queue pages once, with a clear symptom and action.
+
+</Solution>
+
+</Exercise>
+
+<Exercise n={4} title="Why half-open needs a single probe" level="medium">
+
+A developer writes a circuit breaker where `allow()` checks `if now.After(openUntil) { b.state = StateHalfOpen; return nil }` — with no `probeInFlight` guard. Walk through what happens when `openUntil` passes while 50 goroutines are calling `Do()` every 10 ms against a still-sick card network.
+
+<Solution>
+
+The instant `now` passes `openUntil`:
+1. Goroutine 1 flips `state` to `StateHalfOpen` and enters `work()`.
+2. Goroutines 2 through 50 arrive during the 200 ms before Goroutine 1 finishes. Because `state` is `StateHalfOpen` and there is no `probeInFlight` guard, **all 49 also pass `allow()` and hit the card network simultaneously**.
+3. You fired a 50-request thundering herd at a fragile dependency you were trying to protect — and all 50 hold worker slots for 200 ms before failing and re-opening the breaker.
+
+Adding `probeInFlight bool` (set to `true` by the single goroutine that wins the lock, cleared in `record` and on panic) guarantees that Goroutine 1 probes alone while Goroutines 2 through 50 fail fast with `ErrBreakerOpen`.
+
+</Solution>
+
+</Exercise>
+
+<Exercise n={5} title="Three in the morning at a pharmacy fulfillment desk" level="hard">
+
+Step outside Meridian. A regional pharmacy runs an event-driven prescription fulfillment system: clinics submit prescriptions over HTTP -> PostgreSQL outbox -> broker (partitioned by `patient_id` into 16 lines so refill updates for one patient stay in order) -> an insurance-check listener (calling an external insurer API that occasionally returns 503 for ten minutes) and a label-printer listener -> a pharmacy counter status screen (a read model fed by events).
+
+Design the night-shift observability and safety plan in your own words:
+1. Name the **six metrics** you put on the night-shift screen (covering all four questions) and name **two fields you forbid** from Prometheus labels and OpenTelemetry span attributes.
+2. Explain how you keep one trace unbroken from `POST /prescriptions` to the insurer API call, and what automated test proves it stays unbroken.
+3. Explain what happens when the insurer API goes down for ten minutes: how a circuit breaker, a slow-down switch, and a stale-banner on the counter screen prevent a pharmacist from handing out unverified medication or hammering the insurer on recovery.
+
+<Solution>
+
+1. **Six metrics (all low-cardinality):**
+   - `rx_outbox_oldest_waiting_seconds` & `rx_outbox_refused_rows` (Stuck? / Since when?)
+   - `rx_broker_line_oldest_seconds{listener,line}` across all 16 patient partitions (Stuck? / Since when? / Where? — exposes one patient partition jammed behind a bad prescription while the other 15 stay at 0s)
+   - `rx_dead_letters{listener}` (Stuck? / Where?)
+   - `rx_insurer_breaker_state` & `rx_slowdown_delay_seconds` (What do I do?)
+   - `rx_counter_screen_lag_seconds` (Since when?)
+   - `rx_handler_turns_total{listener,outcome}` & `rx_handler_duration_seconds{listener}` (Where?)
+   - **Forbidden fields:** never put `patient_id` or `prescription_id` in Prometheus labels (cardinality explosion + PHI exposure), and never put patient names, dates of birth, medication names, or insurance member numbers on OpenTelemetry spans or `pgx` query arguments (use only opaque operational IDs like `rx_id` on spans, and strictly bounded listener/outcome labels in Prometheus).
+2. **Unbroken trace + automated test:** save the W3C `traceparent` string in a column of the prescription outbox table inside the same transaction as the prescription insert; have the outbox forwarder extract it, start a producer span, and inject the updated `traceparent` into broker message headers; have the insurance-check listener extract it into a consumer span and pass it into outbound HTTP calls. Write a unit/component test using `tracetest.NewInMemoryExporter()` asserting one shared `TraceID` across HTTP -> DB -> outbox publish -> insurer consumer, and asserting zero patient names or drug names appear in any recorded span attribute.
+3. **Ten-minute insurer outage:** after N consecutive 503/timeout failures (never tripping on valid insurer denials like "coverage expired"), the circuit breaker opens (`state=2`) and fails fast with a temporary error so broker backoff holds prescriptions cleanly instead of holding DB connections or sending them to `DEAD`. Meanwhile `rx_counter_screen_lag_seconds` triggers a banner at the top of the counter screen telling pharmacists that insurance statuses are delayed and to check the primary record before dispensing. Before or during recovery, operators can dial up the runtime slow-down switch so the 10-minute backlog drains at a pace the insurer API can handle, while single-probe half-open prevents a thundering herd the instant cooldown ends.
+
+</Solution>
+
+</Exercise>
+
+---
+
+## The Lab
+
+<Lab
+  title="Three in the Morning at the Ticket Gate"
+  archetype="fix-it"
+  difficulty="guided"
+  points={100}
+  hintCost={10}
+  verify="self-check"
+  expect="ALL CHECKS PASS"
+  objective="A concert venue's ticket gate has a circuit breaker around its payment gateway and a per-line lag checker across four entry lanes. The draft trips the breaker on customer card declines, lets a thundering herd through in HalfOpen, and hides a jammed lane behind a lane-wide average. Fix CircuitBreaker.Do and StuckLanes so all checks pass."
+  starter={`// Three in the morning at the ticket gate: fix the circuit breaker and the per-lane
+// lag checker so all checks pass.
+package main
+
+import (
+	"errors"
+	"fmt"
+	"sync"
+	"sync/atomic"
+	"time"
+)
+
+type State int
+
+const (
+	Closed   State = 0
+	HalfOpen State = 1
+	Open     State = 2
+)
+
+var (
+	ErrBreakerOpen = errors.New("circuit breaker is open")
+	ErrGatewayDown = errors.New("503 payment gateway unavailable")
+	ErrCardDecline = errors.New("402 card declined by bank")
+)
+
+// CircuitBreaker protects the external payment gateway.
+type CircuitBreaker struct {
+	Threshold  int
+	Cooldown   time.Duration
+	ShouldTrip func(error) bool
+	Now        func() time.Time
+
+	mu            sync.Mutex
+	state         State
+	failures      int
+	openUntil     time.Time
+	probeInFlight bool
+}
+
+func (b *CircuitBreaker) State() State {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if b.state == Open && !b.Now().Before(b.openUntil) {
+		return HalfOpen
+	}
+	return b.state
+}
+
+// Do runs work if the breaker allows it.
+//
+// TODO:
+// 1. Only errors where ShouldTrip(err) is true may increment failures or trip Open.
+//    Non-tripping errors (such as ErrCardDecline) must reset consecutive failures to 0.
+// 2. While Open and before openUntil, return ErrBreakerOpen without calling work.
+// 3. After openUntil, transition to HalfOpen and allow ONLY ONE concurrent probe
+//    (use probeInFlight). Other callers get ErrBreakerOpen until that probe finishes.
+// 4. If the probe succeeds (or returns a non-tripping error), return to Closed;
+//    if it fails with a trippable error, return to Open for another Cooldown.
+func (b *CircuitBreaker) Do(work func() error) error {
+	b.mu.Lock()
+	if b.state == Open && b.Now().Before(b.openUntil) {
+		b.mu.Unlock()
+		return ErrBreakerOpen
+	}
+	b.mu.Unlock()
+
+	err := work()
+
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if err != nil {
+		b.failures++
+		if b.failures >= b.Threshold {
+			b.state = Open
+			b.openUntil = b.Now().Add(b.Cooldown)
+		}
+	} else {
+		b.failures = 0
+		b.state = Closed
+	}
+	return err
+}
+
+// LaneLag reports the age of the oldest waiting ticket in one entry lane.
+type LaneLag struct {
+	Lane      string
+	Pending   int
+	OldestAge time.Duration
+}
+
+// StuckLanes returns the names of every lane whose OldestAge is strictly greater than
+// limit, in the order they appear.
+//
+// TODO: this draft averages OldestAge across all lanes, so one 180-second jammed lane
+// disappears behind three healthy 0-second lanes. Check each lane individually instead.
+func StuckLanes(lanes []LaneLag, limit time.Duration) []string {
+	if len(lanes) == 0 {
+		return nil
+	}
+	var sum time.Duration
+	for _, l := range lanes {
+		sum += l.OldestAge
+	}
+	if sum/time.Duration(len(lanes)) <= limit {
+		return nil
+	}
+	var out []string
+	for _, l := range lanes {
+		out = append(out, l.Lane)
+	}
+	return out
+}
+
+// ---- Nothing below this line has to change. ----
+
+func check() error {
+	var clockMu sync.Mutex
+	now := time.Date(2027, time.March, 5, 3, 0, 0, 0, time.UTC)
+	getNow := func() time.Time {
+		clockMu.Lock()
+		defer clockMu.Unlock()
+		return now
+	}
+	advance := func(d time.Duration) {
+		clockMu.Lock()
+		now = now.Add(d)
+		clockMu.Unlock()
+	}
+
+	cb := &CircuitBreaker{
+		Threshold:  3,
+		Cooldown:   30 * time.Second,
+		ShouldTrip: func(err error) bool { return errors.Is(err, ErrGatewayDown) },
+		Now:        getNow,
+	}
+
+	// 1. Customer card declines must never trip the breaker.
+	for range 6 {
+		if err := cb.Do(func() error { return ErrCardDecline }); !errors.Is(err, ErrCardDecline) {
+			return fmt.Errorf("card decline returned %v; want ErrCardDecline", err)
+		}
+	}
+	if cb.State() != Closed {
+		return fmt.Errorf("customer card declines tripped breaker to state %d; want Closed (0)", cb.State())
+	}
+
+	// 2. Three gateway 503s open the breaker; next call fails fast.
+	for range 3 {
+		_ = cb.Do(func() error { return ErrGatewayDown })
+	}
+	if cb.State() != Open {
+		return fmt.Errorf("after 3 gateway failures state is %d; want Open (2)", cb.State())
+	}
+	hits := 0
+	if err := cb.Do(func() error { hits++; return nil }); !errors.Is(err, ErrBreakerOpen) || hits != 0 {
+		return fmt.Errorf("open breaker returned err=%v hits=%d; want ErrBreakerOpen and hits=0", err, hits)
+	}
+
+	// 3. After cooldown, ONLY ONE concurrent probe may enter HalfOpen.
+	advance(30 * time.Second)
+	inProbe := make(chan struct{})
+	release := make(chan struct{})
+	var probes, fastRejected atomic.Int32
+	var wg sync.WaitGroup
+
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		_ = cb.Do(func() error {
+			probes.Add(1)
+			close(inProbe)
+			<-release
+			return ErrGatewayDown // probe fails -> must re-open
+		})
+	}()
+	<-inProbe
+
+	for range 12 {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			if err := cb.Do(func() error { probes.Add(1); return nil }); errors.Is(err, ErrBreakerOpen) {
+				fastRejected.Add(1)
+			}
+		}()
+	}
+	close(release)
+	wg.Wait()
+
+	if probes.Load() != 1 {
+		return fmt.Errorf("HalfOpen let %d concurrent probes through; want exactly 1", probes.Load())
+	}
+	if fastRejected.Load() != 12 {
+		return fmt.Errorf("HalfOpen rejected %d concurrent callers; want 12", fastRejected.Load())
+	}
+	if cb.State() != Open {
+		return fmt.Errorf("failed HalfOpen probe left state=%d; want Open (2)", cb.State())
+	}
+
+	// 4. Next cooldown expires and probe succeeds -> Closed.
+	advance(30 * time.Second)
+	if err := cb.Do(func() error { return nil }); err != nil {
+		return fmt.Errorf("healthy probe returned %v; want nil", err)
+	}
+	if cb.State() != Closed {
+		return fmt.Errorf("after healthy probe state=%d; want Closed (0)", cb.State())
+	}
+
+	// 5. Per-lane lag detection must catch one jammed lane hidden behind three healthy lanes.
+	lanes := []LaneLag{
+		{Lane: "lane-0", Pending: 0, OldestAge: 0},
+		{Lane: "lane-1", Pending: 0, OldestAge: 0},
+		{Lane: "lane-2", Pending: 5, OldestAge: 180 * time.Second},
+		{Lane: "lane-3", Pending: 0, OldestAge: 0},
+	}
+	stuck := StuckLanes(lanes, 60*time.Second)
+	if len(stuck) != 1 || stuck[0] != "lane-2" {
+		return fmt.Errorf("StuckLanes returned %v; want [lane-2]", stuck)
+	}
+	if none := StuckLanes([]LaneLag{{Lane: "lane-0", OldestAge: 10 * time.Second}}, 60*time.Second); len(none) != 0 {
+		return fmt.Errorf("healthy lane flagged as stuck: %v", none)
+	}
+	return nil
+}
+
+func main() {
+	if err := check(); err != nil {
+		fmt.Println("NOT YET:", err)
+		return
+	}
+	fmt.Println("ALL CHECKS PASS")
+}`}
+  verifier="Tests card-decline immunity, Open fast-fail, single-probe HalfOpen under 13 concurrent callers, recovery back to Closed, and per-lane lag isolation. Prints ALL CHECKS PASS."
+  hints={[
+    "Split Do into allow() and record(isProbe, tripped) guarded by b.mu, as in internal/ops/breaker.go.",
+    "In allow(), when b.state == Open and cooldown has expired, set b.state = HalfOpen and b.probeInFlight = true and return isProbe = true; if b.state == HalfOpen and b.probeInFlight is true, return ErrBreakerOpen.",
+    "In StuckLanes, loop over lanes and append l.Lane whenever l.OldestAge > limit — never average across lanes."
+  ]}
+  flag="GO{four_questions_at_three_am}"
+>
+
+Fix `CircuitBreaker.Do` first (separate `allow` and `record` under `b.mu` so `work()` runs unlocked), then replace the averaging bug in `StuckLanes`.
+
+</Lab>
+
+<Recap>
+
+- **Four night-shift questions rule the dashboard:** is something stuck, since when, where, and what do I do? Leave out every metric that answers none of the four.
+- **Measure age per individual line, never a listener average.** One jammed partition line (`notify-p2` at `180 s`) disappears inside an average across eight lines.
+- **Keep Prometheus labels bounded.** Never put dispute IDs or merchant IDs in Prometheus labels; put operational IDs on traces and structured logs, and never put card numbers, names, or evidence text on a span.
+- **Bridge the outbox with W3C `traceparent` — and test it in memory.** Store `traceparent` in the outbox row, restore it in `Forwarder` and `Broker`, record sanitized `pgx` DB spans, and run an in-memory `tracetest` assertion in `go test` so a broken trace fails the build.
+- **Alert on sustained merchant-visible symptoms, not single errors.** Pair every alert with one clear command, and give staff an honest lag banner on `GET /board`.
+- **Stop retry storms and pool starvation before they cascade.** Protect external partners with a circuit breaker (tripping only on availability failures, single-probe half-open) and a runtime slow-down switch, and guard `DEAD` replay with `--dry-run` and a canary `--limit 1`.
+- **Know when to skip the whole stack.** One Go binary with one PostgreSQL database gets far with structured `slog` logs and PostgreSQL's own views before needing Prometheus or OpenTelemetry.
+
+</Recap>
+
+<Scoreboard
+  streak={23}
+  items={[
+    { label: "Quick check: Prometheus cardinality", kind: "quiz", points: 10, done: false },
+    { label: "Quick check: traceparent in the outbox row", kind: "quiz", points: 10, done: false },
+    { label: "Quick check: 1:1 oldest-age slope", kind: "quiz", points: 10, done: false },
+    { label: "Quick check: ErrBreakerOpen failure class", kind: "quiz", points: 10, done: false },
+    { label: "Quick check: canary dead-letter replay", kind: "quiz", points: 10, done: false },
+    { label: "Quick check: single-DB logs vs full stack", kind: "quiz", points: 10, done: false },
+    { label: "Quick check: PII off spans", kind: "quiz", points: 10, done: false },
+    { label: "Quick check: 10-connection pool cascade", kind: "quiz", points: 10, done: false },
+    { label: "Exercise 1: four questions, ten metrics", kind: "exercise", points: 10, done: false },
+    { label: "Exercise 2: find the missing bridge", kind: "exercise", points: 15, done: false },
+    { label: "Exercise 3: repair a pager-killer alert", kind: "exercise", points: 15, done: false },
+    { label: "Exercise 4: why half-open needs a single probe", kind: "exercise", points: 15, done: false },
+    { label: "Exercise 5: three in the morning at a pharmacy desk", kind: "exercise", points: 25, done: false }
+  ]}
+  flag={{ label: "Lab: Three in the Morning at the Ticket Gate", captured: false, points: 100 }}
+/>
+
+<Narrator>
+Last night the `notify-p2` bulb blinked once. I checked the trace, saw a missing email address for Harbour, fixed it, sent back one canary letter, watched the bulb turn off, and went back to sleep in four minutes. The carpet is still dry.
+</Narrator>
+
+You can now instrument an event-driven Go service so that a 3:00 AM outage points straight to the stuck queue, partition line, or failing partner in under two minutes — while an automated test proves your traces never break across the outbox and circuit breakers keep one sick dependency from dragging the whole program down. Next, chapter 24 looks at event sourcing alongside our row-and-outbox design, and chapter 25 puts every promise in the track through a live `kill -9` exam.

@@ -8,6 +8,8 @@ import (
 	"fmt"
 	"time"
 	"uuid"
+
+	"meridian/internal/ops"
 )
 
 // An Event says that something has happened. Nobody can refuse it any more, and
@@ -44,6 +46,7 @@ type Message struct {
 	Time          time.Time // when it happened, not when it was sent
 	CorrelationID string    // the same in everything that one request set off
 	CausationID   string    // the message that led to this one, or empty
+	TraceParent   string    // W3C traceparent header carrying the active OpenTelemetry span
 	Data          json.RawMessage
 }
 
@@ -62,7 +65,14 @@ func newMessage(ctx context.Context, subject, about string, content any, at time
 	if err != nil {
 		return Message{}, fmt.Errorf("%s: %w", subject, err)
 	}
-	m := Message{ID: uuid.New().String(), Subject: subject, About: about, Time: at.UTC(), Data: data}
+	m := Message{
+		ID:          uuid.New().String(),
+		Subject:     subject,
+		About:       about,
+		Time:        at.UTC(),
+		TraceParent: ops.InjectTrace(ctx),
+		Data:        data,
+	}
 	t := threadIn(ctx)
 	m.CorrelationID, m.CausationID = t.correlation, t.cause
 	if m.CorrelationID == "" {

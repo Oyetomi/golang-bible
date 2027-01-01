@@ -14,7 +14,7 @@
   <img alt="Next.js" src="https://img.shields.io/badge/Next.js-15-000000?logo=nextdotjs&logoColor=white">
   <img alt="React" src="https://img.shields.io/badge/React-19-149ECA?logo=react&logoColor=white">
   <img alt="MDX" src="https://img.shields.io/badge/MDX-content-FCB32C?logo=mdx&logoColor=black">
-  <img alt="Chapters" src="https://img.shields.io/badge/chapters-167-0b83a8">
+  <img alt="Chapters" src="https://img.shields.io/badge/chapters-176-0b83a8">
 </p>
 
 <p align="center">
@@ -36,7 +36,7 @@
 - **Measured, not guessed.** Charts compare results from real runs, and a chart can't be built without saying how its numbers were measured.
 - **Runnable in the browser.** Code blocks run in a Go sandbox via [Codapi](https://codapi.org/); GoLens explains a line's syntax when you hover it.
 
-## The tracks (167 chapters)
+## The tracks (176 chapters)
 
 | Track | What you build and learn | Chapters |
 | :--- | :--- | :---: |
@@ -45,7 +45,7 @@
 | **Part 3: Fintech** | Exact money, double-entry ledgers, transactions and consistency, idempotency, messaging and event buses, Kafka, Watermill, external payment systems, auditability, batch processing, security, resilience under load, a capstone | **15** |
 | **Part 4: Infrastructure** | Containers, Linux, networking, IaC, Kubernetes, SRE, canaries, supply chains and AWS | **11** |
 | **Build Your Own Redis** | A store, tests, expiry, RESP, concurrency, shutdown, pub/sub and crash recovery | **15** |
-| **Domain-Driven and Event-Driven Go** | One card-disputes service, grown step by step: API contract, typed SQL, event storming, aggregates, bounded contexts, message handlers, outbox, event sourcing. 12 chapters are complete, 7 still get a second half, and 6 more are planned | **19** |
+| **Domain-Driven and Event-Driven Go** | One card-disputes service, grown step by step: API contract, typed SQL, event storming, aggregates, bounded contexts, message handlers, outbox, event sourcing, search. All 28 chapters are complete, up to a final project that kills its own database and proves that nothing was lost | **28** |
 | **Specialist tracks** | DS&A and interview prep, common Go mistakes, web security, eBPF, fencing locks, zero-allocation systems, Wasm/WASI, Kubernetes operators, ReBAC/OpenFGA, ent, SSH servers, geospatial dispatch, AI agents, MCP platforms, vector databases, Temporal, NATS JetStream, OpenTelemetry processors, LLM features in production | **55** |
 
 ## Practise with dojo
@@ -92,12 +92,34 @@ dojo auto
 | `dojo start disputes` | Starts a track, or goes to one exercise by its name |
 | `dojo hint`, `diff`, `solution`, `reset` | Help with the current exercise |
 | `dojo watch` | Runs the checks whenever you save |
+| `dojo book` | Starts the book, like `pnpm start`. With `-dev`, like `pnpm run dev` |
+| `dojo install` | Puts the book into your Applications (macOS) |
 | `dojo lesson`, `open` | Opens the chapter in your browser, or the exercise in your editor |
 | `dojo pair` | Works on it with your AI assistant |
 | `dojo run -v` | Runs the checks and shows every failing case |
 | `dojo help` | Shows everything else |
 
-### Set up your screen
+### Read and code on one page
+
+<p align="center">
+  <img src=".github/assets/dojo-page.png" width="860" alt="A chapter on the left, and the exercise that belongs to it on the right: the task, the Go code, and the checks">
+</p>
+
+```bash
+pnpm run dev           # starts the book together with dojo, and opens it in your browser
+```
+
+That's the only command you need. `pnpm start` does the same with finished pages: it takes longer to start, and then every page opens at once. When a chapter has taught you something you can try, it shows a card: **Your turn**. Click it, and the exercise opens next to the text, at the line you were reading.
+
+- **Nothing to run.** The checks start by themselves when you stop typing. What you write is saved as you go.
+- **You always see what's happening.** The corner at the bottom left says what dojo is doing. Click it for the details.
+- **It's your own Go.** The code runs on your computer, so it works without the internet. No other device and no website can reach it.
+- **Your editor works, too.** The page uses the same files as your workspace. Save in Zed, and the page checks it.
+- **47 short exercises have a card so far,** in Part 1 and one chapter of Part 2. The projects and the chapter labs run in the terminal, as below.
+
+On a Mac, `go run -C tools/dojo . install` puts The Go Bible into your Applications. After that, you open it with a click and need no command at all.
+
+### Or use your own editor
 
 You need three things next to each other, and dojo connects them:
 
@@ -107,12 +129,12 @@ You need three things next to each other, and dojo connects them:
 | Your editor, such as Zed or VS Code | The one file that you change |
 | dojo, in the editor's terminal | The task and the checks |
 
-1. In a terminal, start the book and leave it running: `pnpm build && pnpm start`.
-2. In a second terminal, run `dojo auto` and press <kbd>o</kbd>. Your editor opens with the exercise. In Zed, it opens the whole workspace, so you can jump to definitions.
-3. Open the terminal inside the editor and run `dojo watch`. You can close the second terminal now.
-4. Press <kbd>l</kbd> to read the lesson in your browser. Then change the file and save it. The checks run by themselves, and you never leave the editor.
+1. In a terminal, run `pnpm run dev` and leave it running.
+2. In a second terminal, run `dojo auto` and press <kbd>o</kbd>. Your editor opens with the exercise. You can close this terminal now.
+3. In the editor's own terminal, run `dojo watch`.
+4. Press <kbd>l</kbd> to read the lesson in your browser. Then change the file and save it. The checks run by themselves.
 
-If port 3000 is taken, start the book with `pnpm start -p 3001`. dojo looks for it on ports 3000 to 3005.
+**In Zed,** you don't have to type step 3. Zed asks once whether you trust the folder. After you say yes, open the command palette (<kbd>Cmd</kbd> <kbd>Shift</kbd> <kbd>P</kbd> on a Mac), choose `task: spawn` and type `dojo`. The menu has four entries: practise, open the lesson, start the book, and work with an AI. dojo writes this menu into its own workspace and doesn't change your Zed settings.
 
 ### Work with an AI, and still learn it
 
@@ -137,8 +159,8 @@ For an assistant inside your editor, run `dojo pair --files`. dojo then writes t
 | `disk-usage`, `shift-board` | Two small projects in five steps each: a disk-usage command and a café shift-board API |
 | `workshops` | Three longer workshops |
 | `interview-core` | 18 chapter labs on subjects such as concurrency, SQL, HTTP, errors and ledgers |
-| `disputes` | The card-disputes service in 75 steps, for the Domain-Driven and Event-Driven Go chapters |
-| `labs-part-1` to `labs-part-4`, `labs-redis`, `labs-disputes`, `labs-appendix` | The lab at the end of each of the 167 chapters |
+| `disputes` | The card-disputes service in 121 steps, for the Domain-Driven and Event-Driven Go chapters |
+| `labs-part-1` to `labs-part-4`, `labs-redis`, `labs-disputes`, `labs-appendix` | The lab at the end of each of the 176 chapters |
 
 **Without the repository:** the site's `/practice` page has a download with the exercises and a smaller runner, `tools/bible`. It doesn't include the chapter labs. To add an exercise, read [`exercises/README.md`](exercises/README.md).
 
@@ -165,28 +187,26 @@ pnpm audit:teaching                      # regenerates the structural review of 
 
 ## Getting started
 
-Requires Node.js 20+ and pnpm.
+Requires Node.js 20+, pnpm and Go 1.27+.
 
 ```bash
 git clone https://github.com/Oyetomi/golang-bible.git
 cd golang-bible
 pnpm install
-pnpm dev          # http://localhost:3000
+pnpm run dev      # opens the book in your browser, on port 3000 or the next free one
 ```
 
 ### Reading vs. editing
 
-`pnpm dev` is for editing. It compiles a chapter on its first visit and remembers
-it until its text changes, so it is slower than the built site. For reading, run
-the production build:
+`pnpm run dev` shows your changes at once. It compiles a chapter on its first visit and remembers
+it until its text changes, so it is slower than the built site. For reading, use
+`pnpm start`: it builds the book when something has changed and serves the
+finished pages. Both start dojo, too. `pnpm dev:site` starts the site alone,
+without Go.
 
-```bash
-pnpm build && pnpm start   # fast, pre-rendered chapters
-```
-
-A `next start` server keeps the build it booted with. If you run `pnpm build`
-again while it is running, stop the server and start it again — otherwise it
-serves stale chunks and chapter navigation becomes slow or broken.
+A running book keeps the build it started with. If you run `pnpm build`
+meanwhile, stop the book and start it again. Otherwise its pages become slow or
+break.
 
 ### Checks
 

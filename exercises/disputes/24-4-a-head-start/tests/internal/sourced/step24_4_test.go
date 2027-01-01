@@ -2,6 +2,8 @@ package sourced
 
 import (
 	"testing"
+
+	"meridian/internal/disputes"
 )
 
 // long is a dispute with n events: it's opened, and then gets credits of one cent.
@@ -14,12 +16,12 @@ func long(n int) []Event {
 }
 
 func TestSnapshot(t *testing.T) {
-	versionOf := func(t *testing.T, s *Store, id ID) (version, form int) {
+	versionOf := func(t *testing.T, s *Store, id disputes.ID) (version, form int) {
 		t.Helper()
 		must(t, s.pool.QueryRow(t.Context(), `SELECT coalesce(max(version), 0), coalesce(max(form), 0) FROM dispute_snapshots WHERE dispute_id = $1`, id).Scan(&version, &form))
 		return version, form
 	}
-	load := func(t *testing.T, s *Store, id ID) Dispute {
+	load := func(t *testing.T, s *Store, id disputes.ID) Dispute {
 		t.Helper()
 		d, err := s.Load(t.Context(), id)
 		must(t, err)

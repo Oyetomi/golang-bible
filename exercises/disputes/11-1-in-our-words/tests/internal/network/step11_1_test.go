@@ -18,9 +18,17 @@ func closed(decision string) string {
 	return `{"notice_id":"N-70950","st":"CLOSED","decision":"` + decision + `","case_ref":"88-1042","stage":"1","at":"270412 1130"}`
 }
 
+func mustAmount(minor int64, currency string) network.Amount {
+	a, err := network.NewAmount(minor, currency)
+	if err != nil {
+		panic(err)
+	}
+	return a
+}
+
 var d17 = network.Opened{
 	Ref:        network.Ref{Case: "88-1042", Round: 1},
-	MerchantID: "M-4", PaymentID: "P-88", AmountCents: 4250, Currency: "USD", Reason: "goods_not_received",
+	MerchantID: "M-4", PaymentID: "P-88", Amount: mustAmount(4250, "USD"), Reason: "goods_not_received",
 	At:       time.Date(2027, time.March, 1, 9, 0, 0, 0, time.UTC),
 	AnswerBy: time.Date(2027, time.March, 26, 5, 0, 0, 0, time.UTC), // the end of 25 March, five hours behind UTC
 }

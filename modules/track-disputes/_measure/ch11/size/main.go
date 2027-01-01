@@ -14,7 +14,7 @@ import (
 
 func main() {
 	sum := 0
-	for _, dir := range []string{"internal/network", "internal/network/fakenet"} {
+	for _, dir := range []string{"internal/network", "internal/network/pgrecords", "internal/network/fakenet"} {
 		files, err := filepath.Glob(filepath.Join(dir, "*.go"))
 		if err != nil || len(files) == 0 {
 			log.Fatal("run this in the system's folder: ", err)
@@ -30,7 +30,8 @@ func main() {
 			}
 		}
 	}
-	fmt.Printf("%4d  in internal/network, without the fake\n", sum)
+	fmt.Printf("%4d  in internal/network, without pgrecords or the fake\n", sum)
+	fmt.Printf("%4d  cmd/disputesd/network.go\n", lines("cmd/disputesd/network.go"))
 }
 
 // lines counts the lines that have at least one token on them.

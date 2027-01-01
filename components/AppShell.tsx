@@ -7,6 +7,7 @@ import { StatusBar } from "@/components/nav/StatusBar";
 import { Topbar } from "@/components/nav/Topbar";
 import { GopherCompanion } from "@/components/gamification/GopherCompanion";
 import { QuickScratchpad } from "@/components/course/QuickScratchpad";
+import { DojoDock } from "@/components/dojo/DojoDock";
 import { StickerToast } from "@/components/gamification/StickerToast";
 
 /* The frame: sidebar, top bar, status bar. Closing the sidebar hands its width
@@ -56,6 +57,7 @@ export function AppShell({ children }: { children: React.ReactNode }) {
           (CC BY 4.0).
         </footer>
       </main>
+      <DojoDock />
       <StatusBar />
       <GopherCompanion />
       <StickerToast />

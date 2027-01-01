@@ -1,7 +1,7 @@
 #!/bin/sh
 # Takes the measurements of chapter 17. measure.sh runs it inside a copy of the
-# system and says in OUT where the output goes. It takes about nine minutes, and three
-# of them are 4,000 kills. The broker is a Go module. PostgreSQL has to be installed.
+# system and says in OUT where the output goes. It takes about eleven minutes, and five
+# of them are kills. The broker is a Go module. PostgreSQL has to be installed.
 set -eu
 tmp=$(mktemp -d)
 trap 'rm -rf "$tmp"' EXIT
@@ -26,7 +26,7 @@ save() {
     echo "pg:      $postgres"
     echo "date:    $(date +%Y-%m-%d)"
     echo "load:    $(uptime | sed 's/.*averages*: *//' | cut -d' ' -f1 | tr -d ',') in the minute before (other programs were running too)"
-    echo "command: $*"
+    echo "command: $*" | sed "s#$tmp/##g"
     echo
   } > "$tmp/$name"
   if ! "$@" >> "$tmp/$name" 2>&1; then
@@ -38,8 +38,15 @@ save() {
 }
 
 # ONLY="killed cost" takes just those.
-for name in ${ONLY:-bookmark trusted window refused vanished killed delay cost size}; do
+for name in ${ONLY:-bookmark trusted window refused vanished killed delay cost size away finished}; do
   case $name in
+    finished)
+      # The program as it was one chapter earlier, and as it is now.
+      (cd "$OUT/../../../.." && node scripts/assemble-disputes.mjs --through 16 "$tmp/before")
+      (cd "$tmp/before" && go build -o "$tmp/disputesd-16" ./cmd/disputesd)
+      go build -o "$tmp/disputesd-17" ./cmd/disputesd
+      save finished.txt go run ./measure/finished "$tmp/disputesd-16" "$tmp/disputesd-17"
+      ;;
     bookmark | trusted | window | refused | vanished) save "$name.txt" go run ./measure/session "$name" ;;
     *) save "$name.txt" go run "./measure/$name" ;;
   esac

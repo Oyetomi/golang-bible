@@ -17,6 +17,8 @@ type DisputeOpened struct {
 	Currency      string    `json:"currency"`
 	Reason        string    `json:"reason"`
 	EvidenceDueAt time.Time `json:"evidence_due_at"`
+	AnswerBy      time.Time `json:"answer_by"`       // when the card network wants the evidence, some days later
+	Version       int64     `json:"dispute_version"` // which change of the dispute this was: 1, 2, 3
 }
 
 // EventName implements messaging.Event.
@@ -28,6 +30,8 @@ func (DisputeOpened) EventName() string { return "disputes.dispute_opened" }
 type EvidenceSent struct {
 	DisputeID  string `json:"dispute_id"`
 	MerchantID string `json:"merchant_id"`
+	Round      int    `json:"round"`           // 0 in events from before chapter 19
+	Version    int64  `json:"dispute_version"` // which change of the dispute this was: 1, 2, 3
 }
 
 // EventName implements messaging.Event.

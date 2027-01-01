@@ -15,6 +15,8 @@ import (
 
 	"github.com/jackc/pgx/v5/pgxpool"
 
+	"meridian/internal/disputes"
+	"meridian/internal/money"
 	"meridian/internal/sourced"
 	"meridian/measure/made"
 )
@@ -37,7 +39,7 @@ func measure(ctx context.Context, runs, tries int) error {
 	fmt.Printf("%d runs of %d disputes; Ana and Ben send evidence for each of them at the same moment\n", runs, tries)
 	for _, way := range []struct {
 		name   string
-		append func(context.Context, *pgxpool.Pool, sourced.ID, int, string) error
+		append func(context.Context, *pgxpool.Pool, disputes.ID, int, string) error
 	}{
 		{"the next free place", nextFreePlace},
 		{"the expected version", expectedVersion},
@@ -66,9 +68,9 @@ func measure(ctx context.Context, runs, tries int) error {
 }
 
 // once runs one race for each dispute, eight disputes at a time.
-func once(ctx context.Context, pool *pgxpool.Pool, name string, tries int, appendOne func(context.Context, *pgxpool.Pool, sourced.ID, int, string) error) (conflicts, refused int, err error) {
+func once(ctx context.Context, pool *pgxpool.Pool, name string, tries int, appendOne func(context.Context, *pgxpool.Pool, disputes.ID, int, string) error) (conflicts, refused int, err error) {
 	store := sourced.New(pool, func() time.Time { return made.D17 })
-	amount, err := sourced.NewMoney(4250, "USD")
+	amount, err := money.New(4250, "USD")
 	if err != nil {
 		return 0, 0, err
 	}
@@ -78,7 +80,7 @@ func once(ctx context.Context, pool *pgxpool.Pool, name string, tries int, appen
 	for w := range errs {
 		wg.Go(func() {
 			for i := w; i < tries; i += len(errs) {
-				id := sourced.ID(fmt.Sprintf("%s-%d", name, i))
+				id := disputes.ID(fmt.Sprintf("%s-%d", name, i))
 				if _, errs[w] = store.Handle(ctx, id, "network", sourced.OpenDispute{Merchant: "M-4", Payment: "P-88", Amount: amount, Reason: "goods_not_received"}); errs[w] != nil {
 					return
 				}
@@ -103,8 +105,8 @@ func once(ctx context.Context, pool *pgxpool.Pool, name string, tries int, appen
 }
 
 // send is Handle, taken apart so that conflicts can be counted.
-func send(ctx context.Context, pool *pgxpool.Pool, store *sourced.Store, id sourced.ID, who string,
-	appendOne func(context.Context, *pgxpool.Pool, sourced.ID, int, string) error, conflicts, refused *atomic.Int64) error {
+func send(ctx context.Context, pool *pgxpool.Pool, store *sourced.Store, id disputes.ID, who string,
+	appendOne func(context.Context, *pgxpool.Pool, disputes.ID, int, string) error, conflicts, refused *atomic.Int64) error {
 	for {
 		d, err := store.Load(ctx, id)
 		if err != nil {
@@ -127,13 +129,13 @@ func send(ctx context.Context, pool *pgxpool.Pool, store *sourced.Store, id sour
 	}
 }
 
-func expectedVersion(ctx context.Context, pool *pgxpool.Pool, id sourced.ID, expected int, who string) error {
+func expectedVersion(ctx context.Context, pool *pgxpool.Pool, id disputes.ID, expected int, who string) error {
 	return sourced.New(pool, time.Now).Append(ctx, id, expected, who, sourced.EvidenceSent{Text: who + "'s file"})
 }
 
 // nextFreePlace doesn't look at expected. When both writers find the same place free,
 // the table refuses one of them, and it tries the next place with the event it has.
-func nextFreePlace(ctx context.Context, pool *pgxpool.Pool, id sourced.ID, _ int, who string) error {
+func nextFreePlace(ctx context.Context, pool *pgxpool.Pool, id disputes.ID, _ int, who string) error {
 	for {
 		tag, err := pool.Exec(ctx, `
 			INSERT INTO dispute_events (dispute_id, version, name, form, data, who, at)

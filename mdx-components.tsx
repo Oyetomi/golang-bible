@@ -2,6 +2,7 @@ import { SliceWorkbench } from "@/components/course/SliceWorkbench";
 import { FundamentalsWorkbench } from "@/components/course/FundamentalsWorkbench";
 import { ConcurrencyWorkbench } from "@/components/course/ConcurrencyWorkbench";
 import { WorkshopCard } from "@/components/course/WorkshopCard";
+import { DojoCard } from "@/components/dojo/DojoCard";
 import * as S from "@/components/course/server";
 import * as C from "@/components/course/client";
 import * as A from "@/components/course/anim";
@@ -35,6 +36,7 @@ export const mdxComponents = {
   FundamentalsWorkbench,
   SliceWorkbench,
   ConcurrencyWorkbench,
+  DojoCard,
   WorkshopCard,
   // Layout / framing
   HeroCard: S.HeroCard,
@@ -134,6 +136,7 @@ export const mdxComponents = {
   UpcastAnim: AD.UpcastAnim,
   ReadModelAnim: AD.ReadModelAnim,
   ProcessManagerAnim: AD.ProcessManagerAnim,
+  KilledAnim: AD.KilledAnim,
   TraceAnim: AD.TraceAnim,
   // Measured results: bar and line charts with their numbers and source
   MeasuredChart,

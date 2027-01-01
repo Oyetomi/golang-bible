@@ -21,11 +21,20 @@ func main() {
 	lose := flag.Int("lose", 0, "how many requests to do after that, without giving the answer")
 	twice := flag.Bool("twice", false, "send each notice twice")
 	strange := flag.Bool("strange", false, "also send a notice with a reason that nobody knows")
+	decide := flag.String("decide", "", "close 88-1042 after -after with this decision (ACQ, ISS or WDR)")
+	after := flag.Duration("after", 5*time.Second, "how long to wait before sending -decide")
 	flag.Parse()
+
+	now := time.Now()
+	office := time.FixedZone("network time", -5*60*60)
+	days := 24
+	if !now.Before(time.Date(2027, time.April, 1, 5, 0, 0, 0, time.UTC)) {
+		days = 20
+	}
 
 	fake := fakenet.New(time.Now)
 	c := fakenet.Example
-	c.RspBy = time.Now().AddDate(0, 0, 24).Format("060102") // the example's own date would soon be over
+	c.RspBy = now.In(office).AddDate(0, 0, days).Format("060102") // matches the network's rulebook for today
 	fake.Chargeback(c)
 	if *strange {
 		c.Ref, c.AcqRef, c.RsnCd = "88-1077", "P-102", "77"
@@ -33,6 +42,13 @@ func main() {
 	}
 	if *twice {
 		fake.Repeat()
+	}
+	if *decide != "" {
+		go func() {
+			time.Sleep(*after)
+			fake.Close(fakenet.Example.Ref, "1", *decide)
+			log.Printf("closed %s with %s", fakenet.Example.Ref, *decide)
+		}()
 	}
 	for range *fail {
 		fake.Next(fakenet.Fail(http.StatusServiceUnavailable, "SYS"))

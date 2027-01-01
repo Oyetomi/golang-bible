@@ -51,7 +51,7 @@ PostgreSQL 17.6, nats-server v2.15.4, with other programs running.
 | `Remove` doesn't overwrite the bytes | unlink(2) on macOS, read: the resources "are reclaimed". It says nothing about overwriting |
 
 ## Measured (`modules/track-disputes/out/ch21`)
-Every number in the chapter is in `size.txt`, `questions.txt`, `writer.txt`, `kill.txt` or `erase.txt`. All events, disputes,
+Every number in the chapter is in `size.txt`, `questions.txt`, `writer.txt`, `kill.txt`, `erase.txt`, `lag.txt` or `story.txt`. `size` and `questions` were taken again on 31 December 2026, because the events have other names and more fields now. That was three runs. In the first two, other programs came and went, and the time for "every day, 1 at the same time" was 6.9 and 9.8 s. The third is in the file. `writer`, `kill` and `erase` are from 25 December, with the older and somewhat shorter events. All events, disputes,
 names and addresses in them are invented (`_measure/ch21/made`). DuckDB v2.0.1 was the official program for macOS from its release
 page on GitHub; its SHA-256 was the one that the release gives (7809dc1e…556aa). It isn't part of the repository.
 

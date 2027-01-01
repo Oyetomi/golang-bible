@@ -1,0 +1,255 @@
+package main
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"slices"
+	"strings"
+)
+
+type Handler[In, Out any] interface {
+	Handle(ctx context.Context, in In) (Out, error)
+}
+
+type HandlerFunc[In, Out any] func(ctx context.Context, in In) (Out, error)
+
+func (f HandlerFunc[In, Out]) Handle(ctx context.Context, in In) (Out, error) {
+	return f(ctx, in)
+}
+
+type Decorator[In, Out any] func(Handler[In, Out]) Handler[In, Out]
+
+var (
+	ErrBusy     = errors.New("busy: row locked")
+	ErrOutdated = errors.New("outdated: version changed")
+	ErrClosed   = errors.New("closed: ticket already done")
+)
+
+// Chain should apply decorators outermost first: Chain(base, first, second)
+// runs first before second, and second before base.
+func Chain[In, Out any](base Handler[In, Out], decs ...Decorator[In, Out]) Handler[In, Out] {
+	h := base
+	for _, d := range slices.Backward(decs) {
+		if d != nil {
+			h = d(h)
+		}
+	}
+	return h
+}
+
+// Retry should try up to tries times ONLY when shouldRetry(err) is true,
+// and stop right away if ctx is cancelled.
+func Retry[In, Out any](tries int, shouldRetry func(error) bool) Decorator[In, Out] {
+	return func(next Handler[In, Out]) Handler[In, Out] {
+		return HandlerFunc[In, Out](func(ctx context.Context, in In) (Out, error) {
+			var out Out
+			var err error
+			for range tries {
+				if ctx.Err() != nil {
+					return out, ctx.Err()
+				}
+				out, err = next.Handle(ctx, in)
+				if err == nil || !shouldRetry(err) {
+					return out, err
+				}
+			}
+			return out, err
+		})
+	}
+}
+
+type Ticket struct {
+	ID      string
+	ShopID  string
+	DueHour int
+	Open    bool
+	Notes   string // long mechanic notes — omitted from QueueItem
+}
+
+type QueueItem struct {
+	ID      string
+	ShopID  string
+	DueHour int
+}
+
+type QueueQuery struct {
+	Staff      bool
+	CallerShop string // non-empty for a shop caller
+	FilterShop string // optional filter for staff only
+	Limit      int
+	Offset     int
+	AfterDue   int
+	AfterID    string
+	HasCursor  bool
+}
+
+type QueuePage struct {
+	Items   []QueueItem
+	NextDue int
+	NextID  string
+	HasMore bool
+}
+
+type Board struct {
+	tickets []Ticket
+}
+
+// ListQueue returns open tickets sorted by (DueHour ASC, ID ASC).
+// A shop caller must ONLY see tickets for CallerShop (ignoring FilterShop).
+// When HasCursor is true, return only tickets strictly after (AfterDue, AfterID)
+// instead of using Offset, and set HasMore/NextDue/NextID using Limit+1.
+func (b *Board) ListQueue(q QueueQuery) QueuePage {
+	shop := q.FilterShop
+	if !q.Staff {
+		shop = q.CallerShop
+	}
+	var open []QueueItem
+	for _, t := range b.tickets {
+		if !t.Open {
+			continue
+		}
+		if shop != "" && t.ShopID != shop {
+			continue
+		}
+		if q.HasCursor && (t.DueHour < q.AfterDue || t.DueHour == q.AfterDue && t.ID <= q.AfterID) {
+			continue
+		}
+		open = append(open, QueueItem{ID: t.ID, ShopID: t.ShopID, DueHour: t.DueHour})
+	}
+	slices.SortFunc(open, func(a, b QueueItem) int {
+		if a.DueHour != b.DueHour {
+			return a.DueHour - b.DueHour
+		}
+		return strings.Compare(a.ID, b.ID)
+	})
+	if !q.HasCursor {
+		open = open[min(q.Offset, len(open)):]
+	}
+	page := QueuePage{Items: open[:min(q.Limit, len(open))], HasMore: len(open) > q.Limit}
+	if n := len(page.Items); page.HasMore && n > 0 {
+		page.NextDue, page.NextID = page.Items[n-1].DueHour, page.Items[n-1].ID
+	}
+	return page
+}
+
+// ── checks: do not edit. Run to verify your fix. ──
+
+func main() {
+	failed := false
+	check := func(rule string, good bool) {
+		if !good {
+			fmt.Println("FAIL", rule)
+			failed = true
+		}
+	}
+
+	// 1. Decorator order: Chain(base, log, retry) runs log outside retry.
+	var trace []string
+	rec := func(name string) Decorator[string, string] {
+		return func(next Handler[string, string]) Handler[string, string] {
+			return HandlerFunc[string, string](func(ctx context.Context, in string) (string, error) {
+				trace = append(trace, "before:"+name)
+				out, err := next.Handle(ctx, in)
+				trace = append(trace, "after:"+name)
+				return out, err
+			})
+		}
+	}
+	base := HandlerFunc[string, string](func(ctx context.Context, in string) (string, error) {
+		trace = append(trace, "base")
+		return "ok", nil
+	})
+	h := Chain[string, string](base, rec("log"), rec("metrics"))
+	_, _ = h.Handle(context.Background(), "T-1")
+	check("Chain runs outermost decorator first (log -> metrics -> base)",
+		slices.Equal(trace, []string{"before:log", "before:metrics", "base", "after:metrics", "after:log"}))
+
+	// 2. Retry retries ErrBusy, never ErrOutdated or ErrClosed, and respects context.
+	isRetryable := func(err error) bool { return errors.Is(err, ErrBusy) }
+	busyCalls := 0
+	busyH := Chain[string, string](
+		HandlerFunc[string, string](func(ctx context.Context, in string) (string, error) {
+			busyCalls++
+			if busyCalls < 3 {
+				return "", ErrBusy
+			}
+			return "saved", nil
+		}),
+		Retry[string, string](3, isRetryable),
+	)
+	got, err := busyH.Handle(context.Background(), "T-1")
+	check("Retry succeeds on attempt 3 for transient ErrBusy", err == nil && got == "saved" && busyCalls == 3)
+
+	outdatedCalls := 0
+	outdatedH := Chain[string, string](
+		HandlerFunc[string, string](func(ctx context.Context, in string) (string, error) {
+			outdatedCalls++
+			return "", ErrOutdated
+		}),
+		Retry[string, string](3, isRetryable),
+	)
+	_, err = outdatedH.Handle(context.Background(), "T-1")
+	check("Retry stops after 1 attempt on permanent ErrOutdated", errors.Is(err, ErrOutdated) && outdatedCalls == 1)
+
+	cancelledCtx, cancel := context.WithCancel(context.Background())
+	cancel()
+	cancelCalls := 0
+	cancelH := Chain[string, string](
+		HandlerFunc[string, string](func(ctx context.Context, in string) (string, error) {
+			cancelCalls++
+			return "", ErrBusy
+		}),
+		Retry[string, string](3, isRetryable),
+	)
+	_, err = cancelH.Handle(cancelledCtx, "T-1")
+	check("Retry aborts immediately when context is cancelled", errors.Is(err, context.Canceled) && cancelCalls <= 1)
+
+	// 3. Shop isolation + keyset pagination across live inserts.
+	board := &Board{tickets: []Ticket{
+		{ID: "T-1", ShopID: "S-1", DueHour: 10, Open: true},
+		{ID: "T-2", ShopID: "S-2", DueHour: 11, Open: true},
+		{ID: "T-3", ShopID: "S-1", DueHour: 12, Open: true},
+		{ID: "T-4", ShopID: "S-1", DueHour: 12, Open: true},
+		{ID: "T-5", ShopID: "S-1", DueHour: 15, Open: true},
+		{ID: "T-9", ShopID: "S-1", DueHour: 9, Open: false}, // closed, never shown
+	}}
+
+	// Shop S-1 tries to peek at S-2 via FilterShop: must still see only S-1.
+	leak := board.ListQueue(QueueQuery{CallerShop: "S-1", FilterShop: "S-2", Limit: 10})
+	onlyS1 := len(leak.Items) == 4
+	for _, it := range leak.Items {
+		if it.ShopID != "S-1" {
+			onlyS1 = false
+		}
+	}
+	check("shop caller ignores FilterShop and sees only its own open tickets", onlyS1)
+
+	// Page 1 for staff (limit 2): expects T-1 (10), T-2 (11), HasMore=true, Next=(11, T-2).
+	p1 := board.ListQueue(QueueQuery{Staff: true, Limit: 2})
+	check("page 1 returns first 2 open tickets and sets keyset cursor",
+		len(p1.Items) == 2 && p1.Items[0].ID == "T-1" && p1.Items[1].ID == "T-2" &&
+			p1.HasMore && p1.NextDue == 11 && p1.NextID == "T-2")
+
+	// A new urgent ticket arrives BEFORE page 2 is fetched!
+	board.tickets = append(board.tickets, Ticket{ID: "T-0", ShopID: "S-2", DueHour: 8, Open: true})
+
+	// Page 2 using keyset cursor: must NOT repeat T-2; must return T-3 (12), T-4 (12).
+	p2 := board.ListQueue(QueueQuery{
+		Staff: true, Limit: 2, HasCursor: true, AfterDue: p1.NextDue, AfterID: p1.NextID,
+	})
+	check("keyset page 2 does not duplicate T-2 when T-0 arrives at the top",
+		len(p2.Items) == 2 && p2.Items[0].ID == "T-3" && p2.Items[1].ID == "T-4" &&
+			p2.HasMore && p2.NextDue == 12 && p2.NextID == "T-4")
+
+	// Page 3 using cursor (12, T-4): must return T-5 (15) with HasMore=false.
+	p3 := board.ListQueue(QueueQuery{
+		Staff: true, Limit: 2, HasCursor: true, AfterDue: p2.NextDue, AfterID: p2.NextID,
+	})
+	check("keyset page 3 returns final ticket with HasMore false",
+		len(p3.Items) == 1 && p3.Items[0].ID == "T-5" && !p3.HasMore)
+
+	if !failed {
+		fmt.Println("ALL CHECKS PASS")
+	}
+}

@@ -11,6 +11,7 @@ import frontmatter from "@/lib/frontmatter.mjs";
 import { remarkLiteralDataKeys } from "@/lib/mdx-data-keys.mjs";
 import { remarkKeepIndent } from "@/lib/mdx-keep-indent.mjs";
 import { rehypeWholeCodes } from "@/lib/mdx-whole-codes.mjs";
+import { rehypeDojoCards } from "@/lib/dojo-places.mjs";
 
 export type Frontmatter = {
   title: string;
@@ -67,12 +68,12 @@ const compiled = new Map<string, Promise<Rendered>>();
 export async function renderChapter(relPath: string): Promise<Rendered> {
   const source = await fs.readFile(path.join(CONTENT_DIR, relPath), "utf8");
   const sourceHash = createHash("sha256").update(source).digest("hex");
-  if (!dev) return compileChapter(source, sourceHash);
+  if (!dev) return compileChapter(source, sourceHash, relPath);
 
   const key = `${relPath}:${sourceHash}`;
   const known = compiled.get(key);
   if (known) return known;
-  const fresh = compileChapter(source, sourceHash);
+  const fresh = compileChapter(source, sourceHash, relPath);
   compiled.set(key, fresh);
   fresh.catch(() => compiled.delete(key));
   if (compiled.size > KEEP) compiled.delete(compiled.keys().next().value!);
@@ -87,7 +88,7 @@ export function prepareChapters(relPaths: string[]) {
   }, 800);
 }
 
-async function compileChapter(source: string, sourceHash: string): Promise<Rendered> {
+async function compileChapter(source: string, sourceHash: string, relPath: string): Promise<Rendered> {
   const stats = proseStats(source);
   const parsed = frontmatter(source);
   const { content } = await compileMDX<Frontmatter>({
@@ -106,7 +107,7 @@ async function compileChapter(source: string, sourceHash: string): Promise<Rende
       mdxOptions: {
         remarkPlugins: [remarkGfm, remarkKeepIndent, remarkLiteralDataKeys],
         // eslint-disable-next-line @typescript-eslint/no-explicit-any
-        rehypePlugins: [rehypeSlug, [rehypePrettyCode, prettyCodeOptions], rehypeWholeCodes] as any,
+        rehypePlugins: [rehypeSlug, [rehypeDojoCards, { path: relPath }], [rehypePrettyCode, prettyCodeOptions], rehypeWholeCodes] as any,
       },
     },
   });

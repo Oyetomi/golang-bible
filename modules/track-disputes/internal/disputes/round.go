@@ -11,7 +11,7 @@ var (
 	// questioned again.
 	ErrNotWon = &Error{Kind: KindRefused, Code: "not_won", Text: "only a dispute that was won can get a second round"}
 	// ErrNoFurtherRound refuses a round that the network's rules don't have: a third
-	// one, or a second one for a reason that has none.
+	// one, a second one for a reason that has none, or one after a withdrawal without evidence.
 	ErrNoFurtherRound = &Error{Kind: KindRefused, Code: "no_further_round", Text: "the card network's rules give this dispute no further round"}
 	// ErrRoundOpened means that this very round is there already. Whoever asks for it has
 	// what they want, so the service doesn't pass it on as a refusal.
@@ -63,7 +63,8 @@ func (d *Dispute) OpenSecondRound(opened, now time.Time) error {
 		return err
 	}
 	days := edition.Rules[d.reason].SecondRoundDays // 0 also for a reason that no edition has
-	if d.Round() == 2 || days == 0 {
+	// A case withdrawn before any evidence was sent has nothing for first_evidence and cannot reopen.
+	if d.Round() == 2 || days == 0 || d.evidence == "" {
 		return ErrNoFurtherRound
 	}
 	answerBy := rulebook.Deadline(opened, days)

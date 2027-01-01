@@ -31,6 +31,7 @@ type Dispute struct {
 	id            ID // empty until the store gives it one
 	merchantID    MerchantID
 	paymentID     PaymentID
+	caseRef       string // the card network's case number, such as 88-1042; empty when typed by hand
 	amount        money.Money
 	reason        string
 	status        Status
@@ -53,6 +54,7 @@ type Dispute struct {
 func (d Dispute) ID() ID                   { return d.id }
 func (d Dispute) MerchantID() MerchantID   { return d.merchantID }
 func (d Dispute) PaymentID() PaymentID     { return d.paymentID }
+func (d Dispute) CaseRef() string          { return d.caseRef } // empty when staff typed it without a network notice
 func (d Dispute) Amount() money.Money      { return d.amount }
 func (d Dispute) Reason() string           { return d.reason }
 func (d Dispute) Status() Status           { return d.status }
@@ -71,7 +73,8 @@ func (d Dispute) Version() int64           { return d.version }
 type Details struct {
 	MerchantID  MerchantID
 	PaymentID   PaymentID
-	AmountMinor int64 // in the smallest unit of the currency
+	CaseRef     string // the network's case number; empty when opened by hand
+	AmountMinor int64  // in the smallest unit of the currency
 	Currency    string
 	Reason      string
 	CaseAt      time.Time // when the network opened the case; left out, it means now

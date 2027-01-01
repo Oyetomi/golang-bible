@@ -8,6 +8,9 @@ import (
 	"time"
 
 	"github.com/jackc/pgx/v5"
+
+	"meridian/internal/disputes"
+	"meridian/internal/money"
 )
 
 // snapshotAfter is how many events Load reads before it saves a snapshot.
@@ -34,7 +37,7 @@ type snapshotData struct {
 
 // snapshot returns the saved state of a dispute, or the zero Dispute when there is
 // none.
-func (s *Store) snapshot(ctx context.Context, id ID) (Dispute, error) {
+func (s *Store) snapshot(ctx context.Context, id disputes.ID) (Dispute, error) {
 	var version int
 	var data []byte
 	err := s.pool.QueryRow(ctx, `
@@ -50,18 +53,18 @@ func (s *Store) snapshot(ctx context.Context, id ID) (Dispute, error) {
 	if err := json.Unmarshal(data, &v); err != nil {
 		return Dispute{}, fmt.Errorf("the snapshot of %s: %w", id, err)
 	}
-	amount, err := NewMoney(v.AmountCents, v.Currency)
+	amount, err := money.New(v.AmountCents, v.Currency)
 	return Dispute{
-		version, MerchantID(v.MerchantID), v.PaymentID, amount, v.Reason,
+		version, disputes.MerchantID(v.MerchantID), disputes.PaymentID(v.PaymentID), amount, v.Reason,
 		v.Status, v.Round, v.EvidenceDueAt, v.Evidence, v.Credited,
 	}, err
 }
 
 // saveSnapshot keeps d, unless there's a newer one. Two programs of different
 // versions can run side by side for a while, so the higher form wins.
-func (s *Store) saveSnapshot(ctx context.Context, id ID, d Dispute) error {
+func (s *Store) saveSnapshot(ctx context.Context, id disputes.ID, d Dispute) error {
 	data, err := json.Marshal(snapshotData{
-		string(d.Merchant), d.Payment, d.Amount.Minor(), d.Amount.Currency(), d.Reason,
+		string(d.Merchant), string(d.Payment), d.Amount.Minor(), d.Amount.Currency(), d.Reason,
 		d.Status, d.Round, d.EvidenceDueAt, d.Evidence, d.Credited,
 	})
 	if err != nil {

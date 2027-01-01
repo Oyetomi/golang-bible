@@ -45,7 +45,14 @@ save() {
   echo "$OUT/$name"
 }
 
+# story plays inside the program, with its tests' clock, because its disputes take months.
+mv measure/story/story_test.go cmd/disputesd/story_test.go
+rmdir measure/story
+
 # ONLY="writer kill" takes just those. questions needs the archive that size makes.
-for name in ${ONLY:-size questions writer kill erase}; do
-  save "$name.txt" go run "./measure/$name"
+for name in ${ONLY:-size questions writer kill erase lag story}; do
+  case $name in
+  story) save story.txt go test -count=1 -v -run TestTheStory ./cmd/disputesd -story ;;
+  *) save "$name.txt" go run "./measure/$name" ;;
+  esac
 done

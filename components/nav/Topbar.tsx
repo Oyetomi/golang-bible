@@ -7,7 +7,7 @@ import { BookmarkButton } from "@/components/nav/BookmarkButton";
 import { ReadingProgress } from "@/components/nav/ReadingProgress";
 import { Icon } from "@/components/ui/Icon";
 
-const PAGES: Record<string, string> = { "/": "Home", "/practice": "Practice", "/glossary": "Glossary" };
+const PAGES: Record<string, string> = { "/": "Home", "/dojo": "Dojo", "/practice": "Practice", "/glossary": "Glossary" };
 
 /* Where you are on the left, what you can do here on the right. A chapter puts
    its own tools into #topbar-tools (components/course/ReaderBar.tsx). */

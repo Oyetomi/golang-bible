@@ -133,6 +133,7 @@ func everything(a *archive.Archive) (map[string]int, error) {
 		var f struct {
 			DisputeID string `json:"dispute_id"`
 			Reason    string `json:"reason"`
+			Won       bool   `json:"won"`
 		}
 		switch strings.TrimPrefix(r.Subject, "event.disputes.") {
 		case "dispute_opened":
@@ -140,11 +141,11 @@ func everything(a *archive.Archive) (map[string]int, error) {
 				return nil, err
 			}
 			reasons[f.DisputeID] = f.Reason
-		case "dispute_won":
+		case "dispute_decided":
 			if err := json.Unmarshal(r.Data, &f); err != nil {
 				return nil, err
 			}
-			if !r.Time.Before(spring) {
+			if f.Won && !r.Time.Before(spring) {
 				wins[f.DisputeID] = true
 			}
 		case "second_round_opened":
@@ -230,7 +231,7 @@ func duck(dir, want string) {
 	parquet := dir + ".parquet"
 	defer os.Remove(parquet)
 	version := strings.Fields(run("SELECT version()"))[0]
-	source := "read_json('" + dir + "/*/*.jsonl.gz', hive_partitioning = true, columns = {id: 'VARCHAR', subject: 'VARCHAR', time: 'TIMESTAMP', kept_at: 'TIMESTAMP', correlation_id: 'VARCHAR', data: 'STRUCT(dispute_id VARCHAR, merchant_id VARCHAR, payment_id VARCHAR, amount_cents BIGINT, currency VARCHAR, reason VARCHAR, evidence_due_at TIMESTAMP)'})"
+	source := "read_json('" + dir + "/*/*.jsonl.gz', hive_partitioning = true, columns = {id: 'VARCHAR', subject: 'VARCHAR', time: 'TIMESTAMP', kept_at: 'TIMESTAMP', correlation_id: 'VARCHAR', data: 'STRUCT(dispute_id VARCHAR, merchant_id VARCHAR, payment_id VARCHAR, amount_cents BIGINT, currency VARCHAR, reason VARCHAR, evidence_due_at TIMESTAMP, won BOOLEAN)'})"
 	ask := func(what, table, days string) {
 		var said string
 		times, err := made.Take(5, func() error { said = run(fmt.Sprintf(springDuck, table, days)); return nil })
@@ -246,16 +247,16 @@ func duck(dir, want string) {
 	info, err := os.Stat(parquet)
 	made.Check(err)
 	ask(fmt.Sprintf("DuckDB on one Parquet file of %.1f MB", float64(info.Size())/1e6),
-		"(SELECT *, {'dispute_id': dispute_id, 'reason': reason} AS data FROM '"+parquet+"')", "")
+		"(SELECT *, {'dispute_id': dispute_id, 'reason': reason, 'won': won} AS data FROM '"+parquet+"')", "")
 }
 
 const springDuck = `
 WITH events AS (SELECT * FROM %s %s),
 last AS (
     SELECT data.dispute_id AS id, arg_max(subject, time) AS subject FROM events
-    WHERE subject IN ('event.disputes.dispute_won', 'event.disputes.second_round_opened')
+    WHERE ((subject = 'event.disputes.dispute_decided' AND data.won) OR subject = 'event.disputes.second_round_opened')
       AND time >= '2027-03-01' AND time < '2027-06-01' GROUP BY data.dispute_id
 )
 SELECT o.data.reason, count(*) FROM last JOIN events o ON o.data.dispute_id = last.id
-WHERE last.subject = 'event.disputes.dispute_won' AND o.subject = 'event.disputes.dispute_opened' AND o.time < '2027-06-01'
+WHERE last.subject = 'event.disputes.dispute_decided' AND o.subject = 'event.disputes.dispute_opened' AND o.time < '2027-06-01'
 GROUP BY 1 ORDER BY 1`

@@ -31,11 +31,13 @@ func TestOutcomeMigration(t *testing.T) {
 	t.Run("a dispute with evidence can be won or lost, and keeps its evidence", func(t *testing.T) {
 		decide(t, lived(t))
 	})
-	t.Run("a dispute can't be won without evidence, or without the time when it ended", func(t *testing.T) {
+	t.Run("a withdrawn dispute can be won without evidence, while lost still requires evidence and both need closed_at", func(t *testing.T) {
 		pool := lived(t)
-		refused(t, pool, "status = 'won' without evidence", `UPDATE disputes SET status = 'won', closed_at = now() WHERE id = 'D-1'`)
+		if _, err := pool.Exec(t.Context(), `UPDATE disputes SET status = 'won', closed_at = now() WHERE id = 'D-1'`); err != nil {
+			t.Errorf("withdrawn dispute (status = 'won' without evidence) was refused: %v", err)
+		}
 		refused(t, pool, "status = 'won' without a closed_at", `UPDATE disputes SET status = 'won' WHERE id = 'D-2'`)
-		refused(t, pool, "status = 'lost' without evidence", `UPDATE disputes SET status = 'lost', closed_at = now() WHERE id = 'D-1'`)
+		refused(t, pool, "status = 'lost' without evidence", `UPDATE disputes SET status = 'lost', closed_at = now() WHERE id = 'D-5'`)
 		refused(t, pool, "status = 'lost' without a closed_at", `UPDATE disputes SET status = 'lost' WHERE id = 'D-2'`)
 	})
 	t.Run("the rules for the other statuses are as strict as before", func(t *testing.T) {
@@ -78,7 +80,7 @@ func TestOutcomeMigration(t *testing.T) {
 			if err := migrate(t.Context(), pool, only(t, names[:i+1])); err != nil {
 				t.Fatal(err)
 			}
-			// Which rules about the status are there now, and have they seen the old rows?
+			// convalidated is false for a rule that hasn't seen the old rows yet.
 			rows, _ := pool.Query(t.Context(), `SELECT conname::text, convalidated, pg_get_constraintdef(oid) AS says
 				FROM pg_constraint WHERE conrelid = 'disputes'::regclass AND contype = 'c'`)
 			rules, err := pgx.CollectRows(rows, pgx.RowToMap)

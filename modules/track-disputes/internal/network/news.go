@@ -5,8 +5,38 @@ package network
 
 import (
 	"fmt"
+	"strings"
 	"time"
 )
+
+// Typed ids and money keep a merchant from standing in for a payment, and cents from
+// mixing with plain counts. They live in package network so this package never has
+// to import disputes or money; cmd/ converts them at the border.
+type (
+	MerchantID string // the merchant that was paid, such as M-4
+	PaymentID  string // our payment id, carried back by the network as acq_ref
+)
+
+// Amount is money as the card network states it: whole minor units above zero and a
+// three-letter currency code. Its fields are unexported so nobody can build an invalid one.
+type Amount struct {
+	minor    int64
+	currency string
+}
+
+// NewAmount returns an Amount when minor is above zero and currency isn't blank.
+func NewAmount(minor int64, currency string) (Amount, error) {
+	if minor <= 0 || strings.TrimSpace(currency) == "" {
+		return Amount{}, fmt.Errorf("amount %d %q must be above zero with a currency", minor, currency)
+	}
+	return Amount{minor: minor, currency: currency}, nil
+}
+
+func (a Amount) Minor() int64     { return a.minor }
+func (a Amount) Currency() string { return a.currency }
+func (a Amount) String() string {
+	return fmt.Sprintf("%d.%02d %s", a.minor/100, a.minor%100, a.currency)
+}
 
 // News is one thing that the card network told us, in our words: an Opened, a
 // Confirmed, a Decided or a Withdrawn.
@@ -22,13 +52,12 @@ type Ref struct {
 // Opened: a round begins. The network has already taken the money from Meridian.
 type Opened struct {
 	Ref
-	MerchantID  string
-	PaymentID   string
-	AmountCents int64
-	Currency    string
-	Reason      string
-	At          time.Time // when the network opened the round
-	AnswerBy    time.Time // from this moment on, the network takes no evidence
+	MerchantID MerchantID
+	PaymentID  PaymentID
+	Amount     Amount
+	Reason     string
+	At         time.Time // when the network opened the round
+	AnswerBy   time.Time // from this moment on, the network takes no evidence
 }
 
 // Confirmed: the network has the evidence that we passed on. Nobody has decided

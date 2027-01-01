@@ -1,6 +1,7 @@
 package disputes
 
 import (
+	"strings"
 	"time"
 
 	"meridian/internal/money"
@@ -63,6 +64,7 @@ func Open(in Details, now time.Time) (Dispute, error) {
 	return Dispute{
 		merchantID:    in.MerchantID,
 		paymentID:     in.PaymentID,
+		caseRef:       strings.TrimSpace(in.CaseRef),
 		amount:        amount,
 		reason:        in.Reason,
 		status:        NeedsEvidence,

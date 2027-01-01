@@ -17,6 +17,7 @@ import (
 	"path/filepath"
 	"runtime"
 	"strings"
+	"time"
 )
 
 // sourceBook is the book that this dojo was built from: its code is in
@@ -44,6 +45,8 @@ Usage:
   dojo progress                  overall progress dashboard
   dojo run -v                    the same, with every failing case and every check
   dojo watch                     run the checks by themselves whenever you save
+  dojo book                      start the book, with exercises you can solve in the browser
+  dojo install                   put the book in your Applications, so that you can open it with a click (macOS)
   dojo lesson                    open the lesson in your browser
   dojo pair [assistant]          work with Claude Code, Codex, Antigravity or Gemini CLI: it asks, you decide
   dojo pair --files              only write the brief, for the assistant in your editor
@@ -80,9 +83,10 @@ type App struct {
 	catalog     *Catalog
 	work        Workspace
 	state       *State
-	verbose     bool   // print every failing case and every check
-	watching    bool   // run the checks on every save
-	siteURL     string // where the book runs, once it was looked up
+	verbose     bool          // print every failing case and every check
+	watching    bool          // run the checks on every save
+	limit       time.Duration // how long a check may run; zero is the usual limit
+	siteURL     string        // where the book runs, once it was looked up
 	inFile      *os.File
 	inBuf       *bufio.Reader
 	out         io.Writer
@@ -188,6 +192,15 @@ func (a *App) dispatch(ctx context.Context, cmd string, args []string) error {
 		return a.runTutorial(ctx)
 	case "start":
 		return a.cmdStart(ctx, args)
+	case "install":
+		return a.installApp()
+	case "book":
+		return a.serveBook(ctx, len(args) > 0 && args[0] == "-dev")
+	case "watch":
+		a.watching = true
+		if a.state.Current == "" {
+			return a.dispatch(ctx, "auto", nil)
+		}
 	}
 
 	e, err := a.currentExercise()
@@ -199,11 +212,12 @@ func (a *App) dispatch(ctx context.Context, cmd string, args []string) error {
 		a.verbose = len(args) > 0 && args[0] == "-v"
 		return a.interactiveLoop(ctx, e, true)
 	case "watch":
-		a.watching = true
 		a.printReady(e, nil, "")
 		return a.interactiveLoop(ctx, e, false)
-	case "lesson", "book":
-		a.openLesson(e)
+	case "lesson":
+		if !a.openLesson(e) {
+			return errNotPassing
+		}
 		return nil
 	case "pair", "ai":
 		solved, err := a.pair(ctx, e, strings.Join(args, " "))

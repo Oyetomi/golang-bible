@@ -1,7 +1,8 @@
 -- Each question starts with "-- ?". The program prints the question, the SQL and
 -- the answer.
 -- ? 1. How did D-17 come to be lost? The row says:
-SELECT status, round, updated_at FROM dispute_rows WHERE id = 'D-17';
+SELECT status, CASE WHEN second_opened_at IS NULL THEN 1 ELSE 2 END AS round, closed_at
+FROM disputes WHERE id = 'D-17';
 -- ? 1. How did D-17 come to be lost? The events say:
 SELECT version, at, who, name
 FROM dispute_events WHERE dispute_id = 'D-17' ORDER BY version;
@@ -9,7 +10,7 @@ FROM dispute_events WHERE dispute_id = 'D-17' ORDER BY version;
 SELECT count(*) AS waiting FROM (
     SELECT DISTINCT ON (dispute_id) name
     FROM dispute_events
-    WHERE at < '2027-07-01' AND name <> 'early_credit_given'
+    WHERE at < '2027-07-01 00:00:00+00' AND name <> 'early_credit_given'
     ORDER BY dispute_id, version DESC
 ) AS last
 WHERE name IN ('dispute_opened', 'second_round_opened');
